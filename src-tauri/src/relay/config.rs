@@ -1,0 +1,192 @@
+//! Persisted application configuration: relay preferences, API keys, provider
+//! entries and general settings. Stored as one JSON file in the app config
+//! directory; every mutation is written atomically.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+
+fn default_port() -> u16 {
+    15722
+}
+
+fn default_bind() -> String {
+    "127.0.0.1".into()
+}
+
+fn default_theme() -> String {
+    "dark".into()
+}
+
+fn default_language() -> String {
+    "zh-CN".into()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RelayPrefs {
+    pub port: u16,
+    pub bind: String,
+    /// Start the relay together with the desktop app.
+    pub start_on_launch: bool,
+}
+
+impl Default for RelayPrefs {
+    fn default() -> Self {
+        Self {
+            port: default_port(),
+            bind: default_bind(),
+            start_on_launch: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiKey {
+    pub id: String,
+    pub name: String,
+    pub key: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProviderConfig {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub auto_checkin: bool,
+    pub last_checkin_at: Option<String>,
+    /// Free-form adapter settings (base URL, port, work dir, timeout...).
+    pub options: serde_json::Value,
+    /// Model ids the user ticked for this provider.
+    pub selected_models: Vec<String>,
+}
+
+impl Default for ProviderConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            enabled: false,
+            auto_checkin: false,
+            last_checkin_at: None,
+            options: serde_json::json!({}),
+            selected_models: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Settings {
+    pub theme: String,
+    pub language: String,
+    pub launch_at_startup: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: default_theme(),
+            language: default_language(),
+            launch_at_startup: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppConfig {
+    pub relay: RelayPrefs,
+    pub keys: Vec<ApiKey>,
+    pub providers: Vec<ProviderConfig>,
+    pub settings: Settings,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            relay: RelayPrefs::default(),
+            keys: Vec::new(),
+            providers: vec![ProviderConfig {
+                id: "trae".into(),
+                name: "Trae".into(),
+                enabled: true,
+                options: serde_json::json!({
+                    "port": 15722,
+                    "workDir": "",
+                    "timeoutSeconds": 300,
+                }),
+                ..Default::default()
+            }],
+            settings: Settings::default(),
+        }
+    }
+}
+
+/// Shared, lock-guarded configuration with file persistence.
+pub struct ConfigStore {
+    path: PathBuf,
+    inner: Mutex<AppConfig>,
+}
+
+pub type SharedConfig = Arc<ConfigStore>;
+
+impl ConfigStore {
+    /// Load from `dir/config.json`, creating defaults when absent.
+    pub fn load(dir: &Path) -> Self {
+        let path = dir.join("config.json");
+        let config = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<AppConfig>(&text).ok())
+            .unwrap_or_default();
+        Self {
+            path,
+            inner: Mutex::new(config),
+        }
+    }
+
+    pub async fn get(&self) -> AppConfig {
+        self.inner.lock().await.clone()
+    }
+
+    pub async fn has_access_key(&self, matches: impl Fn(&str) -> bool) -> bool {
+        let config = self.inner.lock().await;
+        config.keys.iter().any(|item| matches(&item.key))
+    }
+
+    /// Apply a mutation and persist the result.
+    pub async fn update<T>(&self, mutate: impl FnOnce(&mut AppConfig) -> T) -> Result<T, String> {
+        let mut guard = self.inner.lock().await;
+        let mut next = guard.clone();
+        let output = mutate(&mut next);
+        self.save_locked(&next)?;
+        *guard = next;
+        Ok(output)
+    }
+
+    fn save_locked(&self, config: &AppConfig) -> Result<(), String> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let text = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())
+    }
+}
+
+/// Mask a secret for display: keep the first 3 and last 4 characters.
+pub fn mask_key(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() <= 8 {
+        return "•".repeat(chars.len().max(4));
+    }
+    let head: String = chars[..3].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}{}{tail}", "•".repeat(8))
+}
