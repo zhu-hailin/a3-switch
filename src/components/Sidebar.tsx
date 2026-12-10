@@ -4,7 +4,7 @@ import { ProviderMark } from "./icons";
 
 export type Theme = "light" | "dark";
 
-const appIcon = new URL("../../src-tauri/icons/icon.png", import.meta.url).href;
+const appIcon = new URL("../assets/a3switch-logo.svg", import.meta.url).href;
 
 type Props = {
   providers: ProviderConfig[];

@@ -68,7 +68,7 @@ export function ProviderPage({
     <div className="page-content">
       <header className="page-heading">
         <div className="page-title">
-          <ProviderMark id={provider.id} />
+          <ProviderMark id={provider.id} size={30} />
           <h1>{provider.name}</h1>
         </div>
         <label className="switch-field">
