@@ -1,8 +1,6 @@
-import { LayoutGrid, Moon, Sun } from "lucide-react";
+import { LayoutGrid, Settings } from "lucide-react";
 import type { ProviderConfig } from "../bindings";
 import { ProviderMark } from "./icons";
-
-export type Theme = "light" | "dark";
 
 const appIcon = new URL("../assets/a3switch-logo.svg", import.meta.url).href;
 
@@ -10,9 +8,6 @@ type Props = {
   providers: ProviderConfig[];
   current: string;
   onSelect: (target: string) => void;
-  theme: Theme;
-  onThemeChange: (theme: Theme) => void;
-  themeDisabled: boolean;
   demo: boolean;
 };
 
@@ -20,9 +15,6 @@ export function Sidebar({
   providers,
   current,
   onSelect,
-  theme,
-  onThemeChange,
-  themeDisabled,
   demo,
 }: Props) {
   return (
@@ -63,26 +55,15 @@ export function Sidebar({
 
       <div className="sidebar-footer">
         {demo && <p className="preview-label">浏览器预览</p>}
-        <div className="theme-picker" role="group" aria-label="界面主题">
-          <button
-            type="button"
-            aria-pressed={theme === "light"}
-            disabled={themeDisabled}
-            onClick={() => onThemeChange("light")}
-          >
-            <Sun size={14} aria-hidden="true" />
-            浅色
-          </button>
-          <button
-            type="button"
-            aria-pressed={theme === "dark"}
-            disabled={themeDisabled}
-            onClick={() => onThemeChange("dark")}
-          >
-            <Moon size={14} aria-hidden="true" />
-            深色
-          </button>
-        </div>
+        <button
+          type="button"
+          className="nav-item"
+          aria-current={current === "settings" ? "page" : undefined}
+          onClick={() => onSelect("settings")}
+        >
+          <Settings size={16} aria-hidden="true" />
+          <span>设置</span>
+        </button>
       </div>
     </aside>
   );

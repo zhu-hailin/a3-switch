@@ -133,6 +133,10 @@ export const relayPrefsUpdate = (patch: Partial<RelayPrefs>) =>
 export const settingsUpdate = (patch: Partial<Settings>) =>
   call<Settings>("settings_update", { patch });
 
+export const startupStatus = () => call<boolean>("startup_status");
+
+export const startupSet = (enabled: boolean) => call<boolean>("startup_set", { enabled });
+
 export const keysList = () => call<KeyView[]>("keys_list");
 
 export const keyCreate = (name: string) => call<CreatedKey>("key_create", { name });

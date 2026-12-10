@@ -18,7 +18,8 @@ import {
 } from "./bindings";
 import { OverviewPage } from "./components/OverviewPage";
 import { ProviderPage } from "./components/ProviderPage";
-import { Sidebar, type Theme } from "./components/Sidebar";
+import { SettingsPage, type Theme } from "./components/SettingsPage";
+import { Sidebar } from "./components/Sidebar";
 import {
   createPreviewKey,
   demoConfig,
@@ -206,24 +207,29 @@ export default function App() {
 
   const provider = config?.providers.find((p) => p.id === current) ?? null;
   const providers = config?.providers ?? [];
+  const page = current === "settings" ? "settings" : provider?.id ?? "overview";
 
   return (
     <div className="shell">
       <Sidebar
         providers={providers}
-        current={provider ? current : "overview"}
+        current={page}
         onSelect={open}
-        theme={theme}
-        onThemeChange={(next) => void changeTheme(next)}
-        themeDisabled={pendingTheme !== null || (!demo && !config)}
         demo={demo}
       />
 
       <main className="workspace">
-        <div className="workspace-scroll" key={provider ? provider.id : "overview"}>
+        <div className="workspace-scroll" key={page}>
           {error && <div className="notice" role="alert">{error}</div>}
           {!ready ? (
             <p className="empty" role="status">正在读取本机状态…</p>
+          ) : page === "settings" ? (
+            <SettingsPage
+              demo={demo}
+              theme={theme}
+              onThemeChange={(next) => void changeTheme(next)}
+              themeDisabled={pendingTheme !== null || (!demo && !config)}
+            />
           ) : provider ? (
             <ProviderPage
               provider={provider}

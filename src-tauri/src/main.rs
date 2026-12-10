@@ -6,7 +6,10 @@ use std::os::windows::process::CommandExt;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tauri::{Manager, State};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, State, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tokio::sync::{oneshot, Mutex};
 
 use a3_switch_lib::relay::{config, server};
@@ -428,6 +431,31 @@ async fn app_info() -> Result<AppInfo, String> {
     })
 }
 
+#[tauri::command]
+fn startup_status(app: tauri::AppHandle) -> Result<bool, String> {
+    app.autolaunch().is_enabled().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn startup_set(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
+    let startup = app.autolaunch();
+    if enabled {
+        startup.enable()
+    } else {
+        startup.disable()
+    }
+    .map_err(|error| error.to_string())?;
+    startup.is_enabled().map_err(|error| error.to_string())
+}
+
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
 pub fn run() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -437,7 +465,25 @@ pub fn run() {
         .init();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if !args.iter().any(|arg| arg == "--background") {
+                show_main(app);
+            }
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--background"]),
+        ))
         .plugin(tauri_plugin_shell::init())
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    if window.hide().is_ok() {
+                        api.prevent_close();
+                    }
+                }
+            }
+        })
         .setup(|app| {
             let config_dir = app.path().app_config_dir().unwrap_or_else(|_| {
                 std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
@@ -453,6 +499,35 @@ pub fn run() {
                 let _ = window.set_title("A3Switch");
                 sync_window_theme(&window, &theme);
             }
+
+            let open = MenuItem::with_id(app, "open", "打开 A3Switch", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &quit])?;
+            let tray = TrayIconBuilder::with_id("main")
+                .tooltip("A3Switch")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "open" => show_main(app),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main(tray.app_handle());
+                    }
+                });
+            let icon = app.default_window_icon().ok_or("缺少 A3Switch 托盘图标。")?;
+            tray.icon(icon.clone()).build(app)?;
+
+            if !std::env::args_os().any(|arg| arg == "--background") {
+                show_main(app.handle());
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -464,6 +539,8 @@ pub fn run() {
             config_get,
             relay_prefs_update,
             settings_update,
+            startup_status,
+            startup_set,
             keys_list,
             key_create,
             key_delete,

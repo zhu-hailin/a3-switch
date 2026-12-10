@@ -4,7 +4,9 @@ Windows 本地转接工具，支持浅色与深色主题、访问密钥管理，
 
 ## 安装
 
-在 [GitHub Releases](https://github.com/zhu-hailin/a3-switch/releases/tag/v0.1.0) 下载 Windows x64 安装包。
+在 [GitHub Releases](https://github.com/zhu-hailin/a3-switch/releases/latest) 下载 Windows x64 安装包。
+
+关闭窗口后，应用会留在系统托盘。开机自启和主题切换都在「设置」中。
 
 ## 构建
 

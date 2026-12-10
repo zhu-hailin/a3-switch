@@ -74,7 +74,7 @@ body {
     color var(--motion-surface) var(--motion-ease);
 }
 
-:where(.sidebar, .theme-picker, .settings-list, .settings-row, .provider-list,
+:where(.sidebar, .settings-list, .settings-row, .provider-list,
   .provider-row, .account-grid, .account-grid > div, .model-list,
   .model-table th, .model-table td, .search-field, .key-row, .notice) {
   transition: background-color var(--motion-surface) var(--motion-ease),
@@ -204,58 +204,21 @@ code {
   font-size: 11px;
 }
 
-.theme-picker {
-  position: relative;
-  isolation: isolate;
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--line);
-  border-radius: 7px;
-}
-
-.theme-picker::before {
-  content: "";
-  position: absolute;
-  z-index: -1;
-  inset-block: 2px;
-  inset-inline-start: 2px;
-  width: calc(50% - 3px);
-  border-radius: 4px;
-  background: var(--selected);
-  transition: transform var(--motion-surface) var(--motion-ease),
-    background-color var(--motion-surface) var(--motion-ease);
-}
-
-:root[data-theme="dark"] .theme-picker::before {
-  transform: translateX(calc(100% + 2px));
-}
-
-.theme-picker button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  min-height: 29px;
-  padding: 3px 4px;
-  border-radius: 4px;
-  color: var(--secondary);
-  font-size: 12px;
-  white-space: nowrap;
-  transition: color var(--motion-fast) var(--motion-ease),
-    background-color var(--motion-fast) var(--motion-ease);
-}
-
-.theme-picker button:hover {
-  background: var(--hover);
-  color: var(--ink);
-}
-
-.theme-picker button[aria-pressed="true"] {
+.button.theme-toggle {
+  width: 34px;
+  min-height: 34px;
+  padding: 0;
+  border: 0;
   background: transparent;
-  color: var(--selected-ink);
-  font-weight: 650;
+}
+
+.theme-toggle svg {
+  animation: theme-icon-in var(--motion-view) var(--motion-ease) both;
+}
+
+@keyframes theme-icon-in {
+  from { opacity: .45; transform: rotate(-12deg) scale(.86); }
+  to { opacity: 1; transform: rotate(0) scale(1); }
 }
 
 .workspace {
@@ -446,6 +409,10 @@ code {
   gap: 10px;
   min-height: 48px;
   padding: 8px 14px;
+}
+
+.settings-row.settings-control-row {
+  grid-template-columns: minmax(0, 1fr) auto;
 }
 
 .settings-row + .settings-row,
