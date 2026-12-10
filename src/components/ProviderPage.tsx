@@ -64,13 +64,42 @@ export function ProviderPage({
     onSelectModels(allIds.filter((candidate) => next.has(candidate)));
   }
 
+  const hasProviderData = credential !== null || models.length > 0;
+  const providerTitle = (
+    <div className="page-title">
+      <ProviderMark id={provider.id} size={30} />
+      <h1>{provider.name}</h1>
+    </div>
+  );
+
+  if (!hasProviderData) {
+    const host = status?.bind === "0.0.0.0" ? "127.0.0.1" : status?.bind;
+    return (
+      <div className="page-content">
+        <header className="page-heading">{providerTitle}</header>
+        <section className="section" aria-labelledby="connection-title">
+          <div className="section-heading">
+            <h2 id="connection-title">连接状态</h2>
+          </div>
+          <dl className="settings-list">
+            <div className="settings-row">
+              <dt>模型服务</dt>
+              <dd>未接入</dd>
+            </div>
+            <div className="settings-row">
+              <dt>本机接口</dt>
+              <dd>{status?.running ? <code>http://{host}:{status.port}/v1</code> : "服务已停止"}</dd>
+            </div>
+          </dl>
+        </section>
+      </div>
+    );
+  }
+
   return (
     <div className="page-content">
       <header className="page-heading">
-        <div className="page-title">
-          <ProviderMark id={provider.id} size={30} />
-          <h1>{provider.name}</h1>
-        </div>
+        {providerTitle}
         <label className="switch-field">
           <span>启用供应商</span>
           <input
