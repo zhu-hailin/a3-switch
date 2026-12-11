@@ -56,7 +56,7 @@ export const demoConfig: AppConfig = {
       selectedModels: [],
     },
   ],
-  settings: { theme: "light", language: "zh-CN", launchAtStartup: false },
+  settings: { theme: "light", language: "zh-CN", launchAtStartup: false, silentStart: false },
 };
 
 export const demoCredential: CredentialInfo = {

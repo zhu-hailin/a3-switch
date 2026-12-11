@@ -6,7 +6,8 @@ import { ProviderMark } from "./icons";
 type Props = {
   status: RelayStatus | null;
   config: AppConfig | null;
-  modelCount: number;
+  /** Model count per provider id; a missing entry means "not loaded yet". */
+  modelCounts: Record<string, number>;
   busy: string | null;
   onToggleRelay: () => void;
   onCreateKey: (name: string) => Promise<CreatedKey>;
@@ -23,7 +24,7 @@ function endpoint(status: RelayStatus | null, config: AppConfig | null) {
 export function OverviewPage({
   status,
   config,
-  modelCount,
+  modelCounts,
   busy,
   onToggleRelay,
   onCreateKey,
@@ -100,8 +101,8 @@ export function OverviewPage({
               >
                 <ProviderMark id={provider.id} />
                 <span className="provider-name">{provider.name}</span>
-                {provider.id === "trae" && modelCount > 0 && (
-                  <span className="muted">{modelCount} 个模型</span>
+                {modelCounts[provider.id] > 0 && (
+                  <span className="muted">{modelCounts[provider.id]} 个模型</span>
                 )}
                 <ChevronRight size={16} aria-hidden="true" />
               </button>

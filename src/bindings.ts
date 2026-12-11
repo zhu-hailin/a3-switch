@@ -68,6 +68,8 @@ export type Settings = {
   theme: string;
   language: string;
   launchAtStartup: boolean;
+  /** Come up in the tray without showing the window. */
+  silentStart: boolean;
 };
 
 export type ProviderConfig = {
@@ -124,6 +126,52 @@ export const relayStop = () => call<void>("relay_stop");
 export const listModels = () => call<ModelInfo[]>("list_models");
 
 export const credentialInfo = () => call<CredentialInfo | null>("credential_info");
+
+/** Raw commercial responses; the shape is Trae's, so callers read defensively. */
+export const checkinStatus = () => call<Record<string, unknown>>("checkin_status");
+export const checkinNow = () => call<Record<string, unknown>>("checkin_now");
+export const providerUsage = () => call<Record<string, unknown>>("provider_usage");
+
+export type WorkBuddyStatus = {
+  configured: boolean;
+  authFile: string;
+  authFileExists: boolean;
+  baseUrl: string;
+  models: number;
+  failure: string | null;
+};
+
+export const workbuddyStatus = () => call<WorkBuddyStatus>("workbuddy_status");
+export const workbuddyModels = () => call<ModelInfo[]>("workbuddy_models");
+
+export type WorkBuddyCheckin = {
+  credit: number;
+  streakDays: number;
+  cumulativeDays: number;
+  tomorrowCredit: number;
+  already: boolean;
+  message: string;
+};
+
+export const workbuddyCheckinNow = () =>
+  call<WorkBuddyCheckin>("workbuddy_checkin_now");
+export const workbuddyCheckinStatus = () =>
+  call<Record<string, unknown>>("workbuddy_checkin_status");
+
+export const workbuddySetAuth = (input: {
+  accessToken: string;
+  refreshToken: string;
+  uid?: string;
+  enterpriseId?: string;
+  domain?: string;
+}) =>
+  call<{ models: number }>("workbuddy_set_auth", {
+    accessToken: input.accessToken,
+    refreshToken: input.refreshToken,
+    uid: input.uid ?? null,
+    enterpriseId: input.enterpriseId ?? null,
+    domain: input.domain ?? null,
+  });
 
 export const configGet = () => call<AppConfig>("config_get");
 

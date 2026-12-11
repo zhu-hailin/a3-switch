@@ -31,6 +31,9 @@ pub struct RelayPrefs {
     pub bind: String,
     /// Start the relay together with the desktop app.
     pub start_on_launch: bool,
+    /// Bearer key clients present. Persisted so a client configured once keeps
+    /// working across restarts; minted on first start when empty.
+    pub key: String,
 }
 
 impl Default for RelayPrefs {
@@ -39,6 +42,7 @@ impl Default for RelayPrefs {
             port: default_port(),
             bind: default_bind(),
             start_on_launch: false,
+            key: String::new(),
         }
     }
 }
@@ -86,6 +90,8 @@ pub struct Settings {
     pub theme: String,
     pub language: String,
     pub launch_at_startup: bool,
+    /// Start into the tray without showing the window.
+    pub silent_start: bool,
 }
 
 impl Default for Settings {
@@ -94,6 +100,7 @@ impl Default for Settings {
             theme: default_theme(),
             language: default_language(),
             launch_at_startup: false,
+            silent_start: false,
         }
     }
 }
@@ -112,17 +119,31 @@ impl Default for AppConfig {
         Self {
             relay: RelayPrefs::default(),
             keys: Vec::new(),
-            providers: vec![ProviderConfig {
-                id: "trae".into(),
-                name: "Trae".into(),
-                enabled: true,
-                options: serde_json::json!({
-                    "port": 15722,
-                    "workDir": "",
-                    "timeoutSeconds": 300,
-                }),
-                ..Default::default()
-            }],
+            providers: vec![
+                ProviderConfig {
+                    id: "trae".into(),
+                    name: "Trae".into(),
+                    enabled: true,
+                    options: serde_json::json!({
+                        "port": 15722,
+                        "workDir": "",
+                        "timeoutSeconds": 300,
+                    }),
+                    ..Default::default()
+                },
+                // Off until credentials are pasted in; enabling it mounts the
+                // `/wb/v1` routes on the same listener.
+                ProviderConfig {
+                    id: "workbuddy".into(),
+                    name: "WorkBuddy".into(),
+                    enabled: false,
+                    options: serde_json::json!({
+                        "clientVersion": "5.7.6",
+                        "basePrefix": "/wb/v1",
+                    }),
+                    ..Default::default()
+                },
+            ],
             settings: Settings::default(),
         }
     }
@@ -140,10 +161,22 @@ impl ConfigStore {
     /// Load from `dir/config.json`, creating defaults when absent.
     pub fn load(dir: &Path) -> Self {
         let path = dir.join("config.json");
-        let config = std::fs::read_to_string(&path)
+        let mut config = std::fs::read_to_string(&path)
             .ok()
             .and_then(|text| serde_json::from_str::<AppConfig>(&text).ok())
             .unwrap_or_default();
+        // Configs written before a provider shipped would never see it, because
+        // the file always wins over the defaults. Backfill any missing entries.
+        if let Some(added) = ensure_known_providers(&mut config) {
+            let text = serde_json::to_string_pretty(&config).unwrap_or_default();
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::create_dir_all(dir).is_ok()
+                && std::fs::write(&tmp, text).is_ok()
+                && std::fs::rename(&tmp, &path).is_ok()
+            {
+                let _ = added;
+            }
+        }
         Self {
             path,
             inner: Mutex::new(config),
@@ -177,6 +210,28 @@ impl ConfigStore {
         let tmp = self.path.with_extension("json.tmp");
         std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())
+    }
+}
+
+/// Add provider entries that a newer build ships but this config predates.
+///
+/// Returns the ids appended, so a caller can decide whether to persist. New
+/// providers always land disabled: shipping a provider must never silently
+/// start routing traffic to an upstream the user has not set up.
+fn ensure_known_providers(config: &mut AppConfig) -> Option<Vec<String>> {
+    let defaults = AppConfig::default();
+    let mut added = Vec::new();
+    for candidate in defaults.providers {
+        if config.providers.iter().any(|p| p.id == candidate.id) {
+            continue;
+        }
+        added.push(candidate.id.clone());
+        config.providers.push(candidate);
+    }
+    if added.is_empty() {
+        None
+    } else {
+        Some(added)
     }
 }
 

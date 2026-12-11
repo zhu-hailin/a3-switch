@@ -1,0 +1,698 @@
+//! Protocol conversion: OpenAI <-> Trae native, Anthropic <-> OpenAI.
+//!
+//! Tool history keeps its native correlation: assistant `tool_calls` stay on
+//! the assistant turn and `tool` turns stay tool results, which is the shape
+//! the gateway accepts for a continued tool conversation.
+
+use serde_json::{json, Map, Value};
+
+use super::ApiError;
+
+/// Drop Claude Code's context annotation (`[1m]`, `[200k]`).
+pub fn strip_context_suffix(model: &str) -> String {
+    let mut value = model.trim().to_string();
+    while let Some(start) = value.rfind('[') {
+        if !value.ends_with(']') || start >= value.len() - 1 {
+            break;
+        }
+        let inner = &value[start + 1..value.len() - 1];
+        if !is_context_annotation(inner) {
+            break;
+        }
+        value.truncate(start);
+    }
+    value
+}
+
+fn is_context_annotation(inner: &str) -> bool {
+    let bytes = inner.as_bytes();
+    if bytes.len() < 2 {
+        return false;
+    }
+    let (num, unit) = bytes.split_at(bytes.len() - 1);
+    matches!(unit[0], b'k' | b'K' | b'm' | b'M') && num.iter().all(|b| b.is_ascii_digit())
+}
+
+/// Join the text blocks of an OpenAI-style content value.
+pub fn text_of(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(blocks)) => {
+            let parts: Vec<&str> = blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+                .collect();
+            parts.join("\n")
+        }
+        _ => String::new(),
+    }
+}
+
+/// Turn an Anthropic `image` block into the gateway's `image_url` block.
+///
+/// Dropping images used to be silent, which cost twice: the model answered as
+/// if no screenshot had been sent, and the base64 stayed in the request for
+/// nothing. The gateway accepts only the object form — a bare string is
+/// rejected with `invalid image_url content`.
+fn image_block(block: &Value) -> Option<Value> {
+    let source = block.get("source")?;
+    let url = match source.get("type").and_then(|v| v.as_str()) {
+        Some("base64") => {
+            let media = source
+                .get("media_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("image/png");
+            let data = source.get("data").and_then(|v| v.as_str())?;
+            if data.is_empty() {
+                return None;
+            }
+            format!("data:{media};base64,{data}")
+        }
+        Some("url") => source.get("url").and_then(|v| v.as_str())?.to_string(),
+        _ => return None,
+    };
+    Some(json!({
+        "type": "image_url",
+        "image_url": {"url": url}
+    }))
+}
+
+/// Build the gateway content list for one message: text first, then images.
+///
+/// Ordering matters for the vision models: a leading text instruction keeps the
+/// image attached to the question it belongs to.
+fn to_gateway_content(content: Option<&Value>) -> Option<Value> {
+    let blocks = match content {
+        Some(Value::Array(blocks)) => blocks.as_slice(),
+        _ => return None,
+    };
+    let mut out: Vec<Value> = Vec::new();
+    let text = text_of(content);
+    if !text.trim().is_empty() {
+        out.push(json!({"type": "text", "text": text}));
+    }
+    for block in blocks {
+        if block.get("type").and_then(|v| v.as_str()) == Some("image") {
+            if let Some(item) = image_block(block) {
+                out.push(item);
+            }
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(Value::Array(out))
+    }
+}
+
+/// Serialize tool-call arguments the way the gateway expects: a string.
+pub fn tool_arguments(arguments: Option<&Value>) -> String {
+    match arguments {
+        Some(Value::String(s)) => s.clone(),
+        Some(v @ (Value::Object(_) | Value::Array(_))) => {
+            serde_json::to_string(v).unwrap_or_default()
+        }
+        _ => String::new(),
+    }
+}
+
+/// Convert OpenAI tool definitions to the gateway's FunctionDefinition.
+/// `parameters` must be a serialized JSON string; the object shape is
+/// rejected with HTTP 400 before model dispatch.
+pub fn gateway_tools(tools: Option<&Value>) -> Vec<Value> {
+    let mut converted = Vec::new();
+    let Some(Value::Array(list)) = tools else {
+        return converted;
+    };
+    for tool in list {
+        let fn_def = match tool.get("function") {
+            Some(f @ Value::Object(_)) => f,
+            _ => tool,
+        };
+        let name = fn_def
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if name.is_empty() {
+            continue;
+        }
+        let parameters = match fn_def.get("parameters") {
+            Some(v @ Value::Object(_)) => serde_json::to_string(v).unwrap_or_default(),
+            Some(Value::String(s)) => s.clone(),
+            _ => json!({"type": "object"}).to_string(),
+        };
+        converted.push(json!({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": fn_def.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+                "parameters": parameters,
+            }
+        }));
+    }
+    converted
+}
+
+/// Build the gateway `tools`/`tool_choice` fields from an OpenAI body.
+pub fn tool_extra(body: &Value) -> Map<String, Value> {
+    let mut extra = Map::new();
+    let converted = gateway_tools(body.get("tools"));
+    if converted.is_empty() {
+        return extra;
+    }
+    extra.insert("tools".into(), Value::Array(converted));
+    match body.get("tool_choice") {
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            extra.insert("tool_choice".into(), json!(s.trim()));
+        }
+        Some(Value::Object(obj)) => {
+            let name = obj
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            extra.insert(
+                "tool_choice".into(),
+                json!(if name.is_empty() { "auto" } else { name }),
+            );
+        }
+        _ => {}
+    }
+    extra
+}
+
+/// Convert OpenAI-shaped messages into Trae's native message shape.
+pub fn to_trae_messages(messages: Option<&Value>) -> Result<Vec<Value>, ApiError> {
+    let Some(Value::Array(list)) = messages else {
+        return Err(ApiError::bad_request("messages 不能为空。"));
+    };
+    if list.is_empty() {
+        return Err(ApiError::bad_request("messages 不能为空。"));
+    }
+    let mut converted = Vec::new();
+    for message in list {
+        let Some(obj) = message.as_object() else {
+            return Err(ApiError::bad_request("消息格式无效。"));
+        };
+        let role = match obj.get("role").and_then(|v| v.as_str()).unwrap_or("") {
+            "developer" => "system",
+            r => r,
+        };
+        if role == "tool" {
+            let text = match obj.get("content") {
+                Some(Value::String(s)) => s.clone(),
+                other => text_of(other),
+            };
+            let mut item = Map::new();
+            item.insert("role".into(), json!("tool"));
+            item.insert(
+                "tool_call_id".into(),
+                json!(obj.get("tool_call_id").and_then(|v| v.as_str()).unwrap_or("")),
+            );
+            item.insert("content".into(), json!([{"type": "text", "text": text}]));
+            if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
+                if !name.is_empty() {
+                    item.insert("name".into(), json!(name));
+                }
+            }
+            converted.push(Value::Object(item));
+            continue;
+        }
+        if !matches!(role, "system" | "user" | "assistant") {
+            continue;
+        }
+        let mut item = Map::new();
+        item.insert("role".into(), json!(role));
+        // An image-only turn still needs its blocks forwarded; keying on text
+        // alone dropped every screenshot the user attached.
+        if let Some(content) = to_gateway_content(obj.get("content")) {
+            item.insert("content".into(), content);
+        }
+        if role == "assistant" {
+            if let Some(Value::Array(calls)) = obj.get("tool_calls") {
+                let mut native = Vec::new();
+                for call in calls {
+                    let fn_def = call.get("function").cloned().unwrap_or(Value::Null);
+                    let name = fn_def
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    native.push(json!({
+                        "id": call.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": tool_arguments(fn_def.get("arguments")),
+                        }
+                    }));
+                }
+                if !native.is_empty() {
+                    item.insert("tool_calls".into(), Value::Array(native));
+                }
+            }
+        }
+        if !item.contains_key("content") && !item.contains_key("tool_calls") {
+            continue;
+        }
+        converted.push(Value::Object(item));
+    }
+    if !converted
+        .iter()
+        .any(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
+    {
+        return Err(ApiError::bad_request("需要至少一条 user 消息。"));
+    }
+    Ok(converted)
+}
+
+// --- tool-call fragments -----------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct ToolFragment {
+    pub index: u32,
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// Normalize one upstream `tool_calls` event into relay fragments.
+pub fn tool_fragments(calls: &Value) -> Vec<ToolFragment> {
+    let mut fragments = Vec::new();
+    let Some(Value::Array(list)) = calls.as_array().map(|_| calls).cloned() else {
+        return fragments;
+    };
+    for call in &list {
+        let fn_def = call
+            .get("function_call")
+            .filter(|v| v.is_object())
+            .or_else(|| call.get("function"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let arguments = fn_def
+            .get("arguments")
+            .or_else(|| fn_def.get("input"));
+        fragments.push(ToolFragment {
+            index: call.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+            id: call.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            name: fn_def
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            arguments: tool_arguments(arguments),
+        });
+    }
+    fragments
+}
+
+/// Merge streamed fragments into complete OpenAI tool calls.
+pub fn aggregate_tool_calls(fragments: &[ToolFragment]) -> Vec<Value> {
+    let mut slots: Vec<(u32, String, String, String)> = Vec::new();
+    for fragment in fragments {
+        let pos = match slots.iter().position(|s| s.0 == fragment.index) {
+            Some(p) => p,
+            None => {
+                slots.push((fragment.index, String::new(), String::new(), String::new()));
+                slots.len() - 1
+            }
+        };
+        let slot = &mut slots[pos];
+        if !fragment.id.is_empty() && slot.1.is_empty() {
+            slot.1 = fragment.id.clone();
+        }
+        if !fragment.name.is_empty() && slot.2.is_empty() {
+            slot.2 = fragment.name.clone();
+        }
+        slot.3.push_str(&fragment.arguments);
+    }
+    slots
+        .into_iter()
+        .filter(|s| !s.2.is_empty())
+        .map(|(_, id, name, arguments)| {
+            let id = if id.is_empty() {
+                format!("call_{}", &uuid::Uuid::new_v4().simple().to_string()[..24])
+            } else {
+                id
+            };
+            json!({
+                "id": id,
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": if arguments.is_empty() { "{}".to_string() } else { arguments },
+                }
+            })
+        })
+        .collect()
+}
+
+/// One OpenAI `delta.tool_calls` entry for a streamed fragment.
+pub fn openai_tool_delta(fragment: &ToolFragment) -> Value {
+    let mut function = Map::new();
+    function.insert("arguments".into(), json!(fragment.arguments));
+    if !fragment.name.is_empty() {
+        function.insert("name".into(), json!(fragment.name));
+    }
+    let mut item = Map::new();
+    item.insert("index".into(), json!(fragment.index));
+    item.insert("type".into(), json!("function"));
+    item.insert("function".into(), Value::Object(function));
+    if !fragment.id.is_empty() {
+        item.insert("id".into(), json!(fragment.id));
+    }
+    Value::Object(item)
+}
+
+// --- Anthropic ---------------------------------------------------------------
+
+const ANTHROPIC_MODEL_FAMILY: &[(&str, &[&str])] = &[
+    ("claude-opus-5-5", &["deepseek-v4.1-flash", "deepseek-v4", "deepseek"]),
+    ("claude-opus-5", &["deepseek-v4.1-flash", "deepseek-v4", "deepseek"]),
+    ("claude-sonnet-5-5", &["glm-5.3", "glm-5", "glm"]),
+    ("claude-sonnet-5", &["glm-5.3", "glm-5", "glm"]),
+    ("claude-haiku-5-5", &["minimax-m4", "minimax", "doubao"]),
+    ("claude-haiku-5", &["minimax-m4", "minimax", "doubao"]),
+    ("claude-fable-5", &["deepseek-v4.1-flash", "deepseek-v4", "deepseek"]),
+    ("opus", &["deepseek-v4.1-flash", "deepseek-v4", "deepseek"]),
+    ("sonnet", &["glm-5.3", "glm-5", "glm"]),
+    ("haiku", &["minimax-m4", "minimax", "doubao"]),
+    ("fable", &["deepseek-v4.1-flash", "deepseek-v4", "deepseek"]),
+];
+
+/// Resolve a Claude Code model id to a live Trae config name.
+pub fn anthropic_alias(requested: &str, names: &[String]) -> String {
+    let stripped = strip_context_suffix(requested);
+    let lowered = stripped.to_lowercase();
+    let mut family: Option<&[&str]> = ANTHROPIC_MODEL_FAMILY
+        .iter()
+        .find(|(k, _)| *k == lowered)
+        .map(|(_, v)| *v);
+    if family.is_none() {
+        for word in ["opus", "sonnet", "haiku", "fable"] {
+            if lowered.contains(word) {
+                family = ANTHROPIC_MODEL_FAMILY
+                    .iter()
+                    .find(|(k, _)| *k == word)
+                    .map(|(_, v)| *v);
+                break;
+            }
+        }
+    }
+    let Some(patterns) = family else {
+        return stripped;
+    };
+    for pattern in patterns {
+        for name in names {
+            if name.to_lowercase().contains(pattern) {
+                return name.clone();
+            }
+        }
+    }
+    patterns[0].to_string()
+}
+
+/// Join text and tool_result content of an Anthropic content value.
+pub fn anthropic_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(blocks)) => {
+            let mut parts = Vec::new();
+            for block in blocks {
+                match block.get("type").and_then(|v| v.as_str()) {
+                    Some("text") => {
+                        if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+                            parts.push(text.to_string());
+                        }
+                    }
+                    Some("tool_result") => match block.get("content") {
+                        Some(Value::String(s)) if !s.is_empty() => parts.push(s.clone()),
+                        Some(inner @ Value::Array(_)) => {
+                            let text = anthropic_text(Some(inner));
+                            if !text.is_empty() {
+                                parts.push(text);
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            parts.join("\n")
+        }
+        _ => String::new(),
+    }
+}
+
+/// Translate Anthropic tool definitions into OpenAI function tools.
+pub fn anthropic_tools(tools: Option<&Value>) -> Vec<Value> {
+    let mut converted = Vec::new();
+    let Some(Value::Array(list)) = tools else {
+        return converted;
+    };
+    for tool in list {
+        let name = tool.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if name.is_empty() {
+            continue;
+        }
+        let schema = tool
+            .get("input_schema")
+            .cloned()
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| json!({"type": "object"}));
+        converted.push(json!({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": tool.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+                "parameters": schema,
+            }
+        }));
+    }
+    converted
+}
+
+pub fn anthropic_tool_choice(choice: Option<&Value>) -> Option<String> {
+    let choice = choice?;
+    let kind = choice.get("type").and_then(|v| v.as_str())?;
+    match kind {
+        "auto" | "none" | "required" => Some(kind.to_string()),
+        "any" => Some("required".to_string()),
+        "tool" => choice
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string()),
+        _ => None,
+    }
+}
+
+pub struct AnthropicRequest {
+    pub model: String,
+    pub messages: Vec<Value>,
+    pub stream: bool,
+    pub tools: Vec<Value>,
+    pub tool_choice: Option<String>,
+}
+
+/// Translate an Anthropic Messages request into OpenAI messages + model.
+pub fn from_anthropic(body: &Value, names: &[String]) -> Result<AnthropicRequest, ApiError> {
+    let requested = body.get("model").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let mut messages = Vec::new();
+    match body.get("system") {
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            messages.push(json!({"role": "system", "content": [{"type": "text", "text": s}]}));
+        }
+        Some(inner @ Value::Array(_)) => {
+            let text = anthropic_text(Some(inner));
+            if !text.trim().is_empty() {
+                messages.push(json!({"role": "system", "content": [{"type": "text", "text": text}]}));
+            }
+        }
+        _ => {}
+    }
+    if let Some(Value::Array(list)) = body.get("messages") {
+        for message in list {
+            let role = message.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            let content = message.get("content");
+            if role == "system" {
+                let text = anthropic_text(content);
+                if !text.trim().is_empty() {
+                    messages.insert(0, json!({"role": "system", "content": [{"type": "text", "text": text}]}));
+                }
+                continue;
+            }
+            if role != "user" && role != "assistant" {
+                continue;
+            }
+            let blocks = match content {
+                Some(Value::Array(b)) => b.as_slice(),
+                _ => &[],
+            };
+            let tool_uses: Vec<&Value> = blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_use"))
+                .collect();
+            let tool_results: Vec<&Value> = blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_result"))
+                .collect();
+            let text = anthropic_text(content);
+            if role == "assistant" {
+                let mut item = Map::new();
+                item.insert("role".into(), json!("assistant"));
+                if !text.trim().is_empty() {
+                    item.insert("content".into(), json!([{"type": "text", "text": text}]));
+                }
+                let calls: Vec<Value> = tool_uses
+                    .iter()
+                    .filter(|b| b.get("name").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false))
+                    .map(|block| {
+                        json!({
+                            "id": block.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                            "type": "function",
+                            "function": {
+                                "name": block.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                                "arguments": tool_arguments(block.get("input")),
+                            }
+                        })
+                    })
+                    .collect();
+                if !calls.is_empty() {
+                    item.insert("tool_calls".into(), Value::Array(calls));
+                }
+                if item.contains_key("content") || item.contains_key("tool_calls") {
+                    messages.push(Value::Object(item));
+                }
+                continue;
+            }
+            for block in &tool_results {
+                let inner_text = match block.get("content") {
+                    Some(Value::String(s)) => s.clone(),
+                    other => anthropic_text(other),
+                };
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": block.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or(""),
+                    "content": [{"type": "text", "text": inner_text}],
+                }));
+            }
+            let user_text = if blocks.is_empty() {
+                text
+            } else {
+                let filtered: Vec<Value> = blocks
+                    .iter()
+                    .filter(|b| b.get("type").and_then(|v| v.as_str()) != Some("tool_result"))
+                    .cloned()
+                    .collect();
+                anthropic_text(Some(&Value::Array(filtered)))
+            };
+            // Images ride along with the user turn. Without this the request
+            // still carried megabytes of base64 that never reached the model.
+            let images: Vec<Value> = blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("image"))
+                .filter_map(image_block)
+                .collect();
+            if !user_text.trim().is_empty() || !images.is_empty() {
+                let mut content = Vec::new();
+                if !user_text.trim().is_empty() {
+                    content.push(json!({"type": "text", "text": user_text}));
+                }
+                content.extend(images);
+                messages.push(json!({"role": "user", "content": content}));
+            }
+        }
+    }
+    if !messages
+        .iter()
+        .any(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
+    {
+        return Err(ApiError::bad_request("需要至少一条 user 消息。"));
+    }
+    Ok(AnthropicRequest {
+        model: anthropic_alias(requested, names),
+        messages,
+        stream: body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false),
+        tools: anthropic_tools(body.get("tools")),
+        tool_choice: anthropic_tool_choice(body.get("tool_choice")),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    /// Images used to be dropped by `text_of`, which only reads `text` blocks.
+    /// The model then answered as if no screenshot had been sent while the
+    /// base64 still travelled the whole way, so this locks the forwarding.
+    #[test]
+    fn image_blocks_reach_the_gateway() {
+        let messages = json!([{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "这张图是什么颜色？"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}
+            ]
+        }]);
+
+        let out = to_trae_messages(Some(&messages)).expect("conversion must succeed");
+        let content = out[0]["content"].as_array().expect("content must be an array");
+        assert_eq!(content.len(), 2, "text plus one image block");
+        assert_eq!(content[0]["type"], json!("text"));
+        assert_eq!(content[1]["type"], json!("image_url"));
+        // The gateway rejects a bare string here with `invalid image_url content`.
+        assert_eq!(
+            content[1]["image_url"]["url"],
+            json!(format!("data:image/png;base64,{PNG}"))
+        );
+    }
+
+    /// An image-only turn has no text at all; keying the message on text alone
+    /// dropped the entire message.
+    #[test]
+    fn image_only_turn_survives() {
+        let messages = json!([{
+            "role": "user",
+            "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}
+            ]
+        }]);
+
+        let out = to_trae_messages(Some(&messages)).expect("conversion must succeed");
+        let content = out[0]["content"].as_array().expect("content must be an array");
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["type"], json!("image_url"));
+    }
+
+    /// The Anthropic endpoint builds its own message list; it needs the same
+    /// treatment or `/v1/messages` keeps losing screenshots.
+    #[test]
+    fn anthropic_request_keeps_images() {
+        let body = json!({
+            "model": "deepseek-v4.1-flash",
+            "max_tokens": 64,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "描述这张图"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}
+                ]
+            }]
+        });
+
+        let req = from_anthropic(&body, &[]).expect("conversion must succeed");
+        let content = req.messages[0]["content"].as_array().expect("content array");
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[1]["type"], json!("image_url"));
+    }
+}

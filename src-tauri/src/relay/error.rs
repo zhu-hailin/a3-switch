@@ -3,6 +3,8 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
+use super::{auth::AuthError, gateway::GatewayError};
+
 #[derive(Debug)]
 pub struct ApiError {
     pub status: StatusCode,
@@ -26,11 +28,51 @@ impl ApiError {
     }
 
     pub fn upstream(message: impl Into<String>) -> Self {
+        let message = message.into();
+        // A context overflow is the caller's request being too large, not the
+        // relay or the upstream failing. Reporting it as 502 makes clients
+        // treat it as an outage and retry the same oversized turn forever.
+        if is_context_overflow(&message) {
+            return Self::new(StatusCode::BAD_REQUEST, message);
+        }
         Self::new(StatusCode::BAD_GATEWAY, message)
     }
 
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+    }
+}
+
+/// True when an upstream message reports the prompt exceeding the model window.
+///
+/// Both upstreams word this differently, so the check matches the phrases they
+/// actually use rather than one fixed string.
+fn is_context_overflow(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("context length")
+        || lower.contains("context_length")
+        || lower.contains("maximum limit")
+        || lower.contains("too many tokens")
+        || lower.contains("prompt is too long")
+        || message.contains("上下文长度")
+}
+
+impl From<AuthError> for ApiError {
+    fn from(e: AuthError) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, e.to_string())
+    }
+}
+
+impl From<GatewayError> for ApiError {
+    fn from(e: GatewayError) -> Self {
+        let status = match &e {
+            GatewayError::Http { status, .. } => {
+                StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY)
+            }
+            GatewayError::ModelNotFound(_) => StatusCode::NOT_FOUND,
+            _ => StatusCode::BAD_GATEWAY,
+        };
+        Self::new(status, e.to_string())
     }
 }
 

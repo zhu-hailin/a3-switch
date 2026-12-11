@@ -12,13 +12,37 @@ use tauri::{Manager, State, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tokio::sync::{oneshot, Mutex};
 
-use a3_switch_lib::relay::{config, server};
+use a3_switch_lib::relay::{
+    self,
+    auth::CredentialStore,
+    config,
+    gateway::{Gateway, GatewayConfig},
+    server,
+    workbuddy::WorkBuddy,
+};
 use config::{ApiKey, ConfigStore, ProviderConfig, RelayPrefs, Settings, SharedConfig};
 
 pub struct AppState {
     config: SharedConfig,
     relay: Mutex<Option<RelayHandle>>,
     relay_key: Mutex<String>,
+    /// Trae credential source (local storage + ExchangeToken refresh).
+    store: Arc<CredentialStore>,
+    /// Trae IDE gateway client (catalog + raw chat SSE).
+    gateway: Arc<Gateway>,
+    /// Second upstream, always constructed so token refresh keeps working once
+    /// the user pastes credentials; routes only mount when the provider is on.
+    workbuddy: Arc<WorkBuddy>,
+    /// Where `config.json` and the WorkBuddy credential file live.
+    config_dir: std::path::PathBuf,
+}
+
+/// Build the WorkBuddy client and decide whether it participates in routing.
+fn workbuddy_for(config: &config::AppConfig, dir: &std::path::Path) -> Option<Arc<WorkBuddy>> {
+    if !config.providers.iter().any(|p| p.id == "workbuddy" && p.enabled) {
+        return None;
+    }
+    Some(Arc::new(WorkBuddy::new(dir)))
 }
 
 struct RelayHandle {
@@ -107,6 +131,7 @@ pub struct SettingsPatch {
     theme: Option<String>,
     language: Option<String>,
     launch_at_startup: Option<bool>,
+    silent_start: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -203,23 +228,36 @@ async fn relay_start(
         .filter(|b| !b.is_empty())
         .unwrap_or(prefs.bind);
     let relay_key = match key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
-        Some(k) => k,
+        Some(k) => {
+            state.config.update(|cfg| cfg.relay.key = k.clone()).await?;
+            k
+        }
         None => {
             let current = state.relay_key.lock().await.clone();
-            if current.is_empty() {
-                uuid::Uuid::new_v4().simple().to_string()
-            } else {
+            if !current.is_empty() {
                 current
+            } else if !prefs.key.trim().is_empty() {
+                prefs.key.clone()
+            } else {
+                let generated = uuid::Uuid::new_v4().simple().to_string();
+                let value = generated.clone();
+                state.config.update(|cfg| cfg.relay.key = value).await?;
+                generated
             }
         }
     };
     let (tx, rx) = oneshot::channel();
-    let runner = {
-        let listener = tokio::net::TcpListener::bind((bind.as_str(), port))
-            .await
-            .map_err(|error| format!("无法监听 {bind}:{port}（{error}）。"))?;
-        server::serve(listener, relay_key.clone(), state.config.clone(), rx)
-    };
+    let workbuddy = workbuddy_for(&state.config.get().await, &state.config_dir);
+    let runner = server::serve(
+        bind.clone(),
+        port,
+        relay_key.clone(),
+        state.gateway.clone(),
+        state.store.clone(),
+        Some(state.config.clone()),
+        workbuddy,
+        rx,
+    );
     *state.relay_key.lock().await = relay_key.clone();
     tokio::spawn(async move {
         if let Err(e) = runner.await {
@@ -252,17 +290,209 @@ async fn relay_stop(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn list_models() -> Vec<ModelInfo> {
-    Vec::new()
+async fn list_models(state: State<'_, AppState>) -> Result<Vec<ModelInfo>, String> {
+    let cred = state.store.get().await.map_err(|e| e.to_string())?;
+    let entries = state
+        .gateway
+        .fetch_catalog(&cred.token, &cred.user_id, "chat_v3")
+        .await
+        .map_err(|e| e.to_string())?;
+    let models = relay::gateway::visible_models(&entries, state.gateway.config.context_profile);
+    Ok(models
+        .into_iter()
+        .map(|m| {
+            let supports_max = entries.iter().any(|e| {
+                e.get("config_name").and_then(|v| v.as_str()) == Some(m.config_name.as_str())
+                    && e.get("model_detail_list")
+                        .and_then(|v| v.as_array())
+                        .map(|list| {
+                            list.iter().any(|d| {
+                                d.get("model_name")
+                                    .and_then(|v| v.as_str())
+                                    .map(|w| w.ends_with("__max"))
+                                    .unwrap_or(false)
+                            })
+                        })
+                        .unwrap_or(false)
+            });
+            ModelInfo {
+                id: m.config_name,
+                display: m.display,
+                context_window: m.context,
+                max_output_tokens: m.max_output,
+                supports_max_profile: supports_max,
+            }
+        })
+        .collect())
 }
 
 #[tauri::command]
-fn credential_info() -> Option<CredentialInfo> {
-    None
+async fn credential_info(state: State<'_, AppState>) -> Result<CredentialInfo, String> {
+    let summary = state.store.describe().await.map_err(|e| e.to_string())?;
+    Ok(CredentialInfo {
+        source: summary.source,
+        user_id_present: summary.user_id_present,
+        expires_at: summary.expires_at,
+        expires_in_seconds: summary.expires_in_seconds,
+        refreshable: summary.refreshable,
+    })
+}
+
+#[tauri::command]
+async fn checkin_status(state: State<'_, AppState>) -> Result<serde_json::Value, String> {    let cred = state.store.get().await.map_err(|e| e.to_string())?;
+    state
+        .gateway
+        .checkin_status(&cred.token, &cred.user_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn checkin_now(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let cred = state.store.get().await.map_err(|e| e.to_string())?;
+    let result = state
+        .gateway
+        .checkin_claim(&cred.token, &cred.user_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let stamp = chrono::Utc::now().to_rfc3339();
+    let _ = state
+        .config
+        .update(|cfg| {
+            if let Some(provider) = cfg.providers.first_mut() {
+                provider.last_checkin_at = Some(stamp);
+            }
+        })
+        .await;
+    Ok(result)
+}
+
+#[tauri::command]
+async fn provider_usage(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let cred = state.store.get().await.map_err(|e| e.to_string())?;
+    state
+        .gateway
+        .usage(&cred.token, &cred.user_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// WorkBuddy's daily check-in state.
+#[tauri::command]
+async fn workbuddy_checkin_status(
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    state
+        .workbuddy
+        .checkin_status()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Claim WorkBuddy's daily credits and remember the attempt.
+#[tauri::command]
+async fn workbuddy_checkin_now(
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let outcome = state
+        .workbuddy
+        .claim_checkin()
+        .await
+        .map_err(|e| e.to_string())?;
+    // Only a real grant advances the marker; a duplicate claim means the day
+    // was already counted, so re-stamping it keeps the scheduler quiet.
+    let stamp = chrono::Utc::now().to_rfc3339();
+    let _ = state
+        .config
+        .update(|cfg| {
+            if let Some(provider) = cfg.providers.iter_mut().find(|p| p.id == "workbuddy") {
+                provider.last_checkin_at = Some(stamp);
+            }
+        })
+        .await;
+    serde_json::to_value(outcome).map_err(|e| e.to_string())
+}
+
+/// Credential status for the second upstream, shaped like `CredentialInfo`.
+#[tauri::command]
+async fn workbuddy_status(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let configured = state.workbuddy.configured().await;
+    let path = state.workbuddy.auth_path();
+    let base_url = state.workbuddy.base_url().await;
+    let (models, failure) = if configured {
+        match state.workbuddy.models(false).await {
+            Ok(list) => (list.len(), None),
+            Err(e) => (0, Some(e.to_string())),
+        }
+    } else {
+        (0, None)
+    };
+    Ok(serde_json::json!({
+        "configured": configured,
+        "authFile": path,
+        "authFileExists": state.workbuddy.auth_file_exists(),
+        "baseUrl": base_url,
+        "models": models,
+        "failure": failure,
+    }))
+}
+
+/// Save WorkBuddy credentials pasted in the UI and verify them immediately.
+#[tauri::command]
+async fn workbuddy_set_auth(
+    state: State<'_, AppState>,
+    access_token: String,
+    refresh_token: String,
+    uid: Option<String>,
+    enterprise_id: Option<String>,
+    domain: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let auth = relay::workbuddy::WorkBuddyAuth {
+        access_token: access_token.trim().to_string(),
+        refresh_token: refresh_token.trim().to_string(),
+        uid: uid.unwrap_or_default().trim().to_string(),
+        enterprise_id: enterprise_id.unwrap_or_default().trim().to_string(),
+        domain: domain.unwrap_or_default().trim().to_string(),
+    };
+    state
+        .workbuddy
+        .store_auth(auth)
+        .await
+        .map_err(|e| e.to_string())?;
+    // A save that silently fails to authenticate is worse than no save, so the
+    // model list is fetched right away and any error is returned to the caller.
+    let models = state
+        .workbuddy
+        .models(true)
+        .await
+        .map_err(|e| format!("凭据已保存，但验证失败：{e}"))?;
+    Ok(serde_json::json!({ "models": models.len() }))
+}
+
+/// Model list for the second upstream (empty when unconfigured).
+#[tauri::command]
+async fn workbuddy_models(state: State<'_, AppState>) -> Result<Vec<ModelInfo>, String> {
+    if !state.workbuddy.configured().await {
+        return Ok(Vec::new());
+    }
+    let models = state
+        .workbuddy
+        .models(false)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(models
+        .into_iter()
+        .map(|m| ModelInfo {
+            id: m.config_name,
+            display: m.display,
+            context_window: m.context,
+            max_output_tokens: m.max_output,
+            supports_max_profile: false,
+        })
+        .collect())
 }
 
 // --- configuration commands --------------------------------------------------
-
 #[tauri::command]
 async fn config_get(state: State<'_, AppState>) -> Result<ConfigView, String> {
     let cfg = state.config.get().await;
@@ -328,6 +558,9 @@ async fn settings_update(
             }
             if let Some(launch) = patch.launch_at_startup {
                 cfg.settings.launch_at_startup = launch;
+            }
+            if let Some(silent) = patch.silent_start {
+                cfg.settings.silent_start = silent;
             }
             cfg.settings.clone()
         })
@@ -489,11 +722,21 @@ pub fn run() {
                 std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
             });
             let config = Arc::new(ConfigStore::load(&config_dir));
-            let theme = tauri::async_runtime::block_on(config.get()).settings.theme;
+            // Transport failures otherwise reach the user as a bare
+            // "disconnected" with nothing recorded on this side.
+            relay::log::init(&config_dir);
+            let snapshot = tauri::async_runtime::block_on(config.get());
+            let theme = snapshot.settings.theme.clone();
+            let auto_start = snapshot.relay.start_on_launch;
+            let silent_start = snapshot.settings.silent_start;
             app.manage(AppState {
                 config,
                 relay: Mutex::new(None),
                 relay_key: Mutex::new(String::new()),
+                store: Arc::new(CredentialStore::new()),
+                gateway: Arc::new(Gateway::new(GatewayConfig::from_env())),
+                workbuddy: Arc::new(WorkBuddy::new(&config_dir)),
+                config_dir,
             });
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_title("A3Switch");
@@ -525,8 +768,133 @@ pub fn run() {
             let icon = app.default_window_icon().ok_or("缺少 A3Switch 托盘图标。")?;
             tray.icon(icon.clone()).build(app)?;
 
-            if !std::env::args_os().any(|arg| arg == "--background") {
+            // Silent start: come up in the tray and leave the window hidden.
+            if !silent_start && !std::env::args_os().any(|arg| arg == "--background") {
                 show_main(app.handle());
+            }
+
+            // "Stay in the tray" only means something if the relay comes back
+            // with it, so honour start_on_launch without waiting for a click.
+            if auto_start {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = handle.state::<AppState>();
+                    let prefs = state.config.get().await.relay;
+                    let key = if prefs.key.trim().is_empty() {
+                        let generated = uuid::Uuid::new_v4().simple().to_string();
+                        let value = generated.clone();
+                        if state
+                            .config
+                            .update(|cfg| cfg.relay.key = value)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        generated
+                    } else {
+                        prefs.key.clone()
+                    };
+                    let (tx, rx) = oneshot::channel();
+                    let workbuddy =
+                        workbuddy_for(&state.config.get().await, &state.config_dir);
+                    let runner = server::serve(
+                        prefs.bind.clone(),
+                        prefs.port,
+                        key.clone(),
+                        state.gateway.clone(),
+                        state.store.clone(),
+                        Some(state.config.clone()),
+                        workbuddy,
+                        rx,
+                    );
+                    *state.relay_key.lock().await = key;
+                    *state.relay.lock().await = Some(RelayHandle {
+                        port: prefs.port,
+                        bind: prefs.bind,
+                        shutdown: Some(tx),
+                    });
+                    if let Err(error) = runner.await {
+                        eprintln!("relay server exited: {}", error.message);
+                    }
+                });
+            }
+            // Auto check-in: once per local day, per provider that opted in.
+            let opted_in: Vec<String> = snapshot
+                .providers
+                .iter()
+                .filter(|p| p.enabled && p.auto_checkin)
+                .map(|p| p.id.clone())
+                .collect();
+            if !opted_in.is_empty() {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    let state = handle.state::<AppState>();
+                    for id in opted_in {
+                        let config = state.config.get().await;
+                        let Some(provider) =
+                            config.providers.iter().find(|p| p.id == id).cloned()
+                        else {
+                            continue;
+                        };
+                        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+                        if provider
+                            .last_checkin_at
+                            .as_deref()
+                            .map(|seen| seen.starts_with(&today))
+                            .unwrap_or(false)
+                        {
+                            continue;
+                        }
+                        // Each upstream has its own claim call and its own idea
+                        // of "already claimed"; only success re-stamps the day.
+                        let granted = if id == "workbuddy" {
+                            match state.workbuddy.claim_checkin().await {
+                                Ok(outcome) => {
+                                    relay::log::write(&format!(
+                                        "workbuddy auto checkin: credit={} streak={} already={} {}",
+                                        outcome.credit, outcome.streak_days, outcome.already, outcome.message
+                                    ));
+                                    true
+                                }
+                                Err(e) => {
+                                    relay::log::write(&format!("workbuddy auto checkin failed: {e}"));
+                                    false
+                                }
+                            }
+                        } else {
+                            match state.store.get().await {
+                                Ok(cred) => {
+                                    let ok = state
+                                        .gateway
+                                        .checkin_claim(&cred.token, &cred.user_id)
+                                        .await
+                                        .is_ok();
+                                    if !ok {
+                                        relay::log::write("trae auto checkin failed");
+                                    }
+                                    ok
+                                }
+                                Err(_) => false,
+                            }
+                        };
+                        if granted {
+                            let stamp = chrono::Utc::now().to_rfc3339();
+                            let target = id.clone();
+                            let _ = state
+                                .config
+                                .update(|cfg| {
+                                    if let Some(item) =
+                                        cfg.providers.iter_mut().find(|p| p.id == target)
+                                    {
+                                        item.last_checkin_at = Some(stamp);
+                                    }
+                                })
+                                .await;
+                        }
+                    }
+                });
             }
             Ok(())
         })
@@ -541,6 +909,14 @@ pub fn run() {
             settings_update,
             startup_status,
             startup_set,
+            checkin_status,
+            checkin_now,
+            provider_usage,
+            workbuddy_checkin_status,
+            workbuddy_checkin_now,
+            workbuddy_status,
+            workbuddy_models,
+            workbuddy_set_auth,
             keys_list,
             key_create,
             key_delete,

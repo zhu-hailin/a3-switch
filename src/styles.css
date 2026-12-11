@@ -239,7 +239,6 @@ code {
   gap: 22px;
   max-width: 800px;
   margin-inline: auto;
-  animation: view-in var(--motion-view) var(--motion-ease) both;
 }
 
 @keyframes view-in {
@@ -622,7 +621,11 @@ code {
 .switch::after {
   content: "";
   position: absolute;
-  top: 3px;
+  /* Centre against whichever box the engine uses as the containing block:
+     the visible track is the bordered box, so a fixed offset left the knob
+     one pixel high. */
+  top: 50%;
+  margin-top: -6px;
   left: 3px;
   width: 12px;
   height: 12px;
@@ -924,4 +927,128 @@ code {
   .button:active:not(:disabled), .nav-item:active {
     transform: none;
   }
+}
+
+/* --- theme choices (settings) --------------------------------------------- */
+
+.choice-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.choice-group .button {
+  gap: 6px;
+}
+
+.choice-group .button[aria-pressed="true"] {
+  border-color: var(--action);
+  background: var(--action);
+  color: var(--action-text);
+}
+
+.settings-hint {
+  display: block;
+  margin-top: 2px;
+  color: var(--secondary);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.choice-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.choice-group .button {
+  gap: 6px;
+}
+
+.choice-group .button[aria-pressed="true"] {
+  border-color: var(--action);
+  background: var(--action);
+  color: var(--action-text);
+}
+
+.settings-input {
+  width: 108px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--control-line);
+  border-radius: 7px;
+  background: var(--background);
+  color: var(--ink);
+  font-family: var(--font-code);
+  font-size: 12.5px;
+}
+
+.settings-input:focus {
+  outline: none;
+  border-color: var(--focus);
+}
+
+.settings-input:disabled {
+  opacity: 0.55;
+}
+.page-switches {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+
+.model-provider {
+  color: var(--secondary);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+/* --- credential form (WorkBuddy) ------------------------------------------- */
+
+.credential-form {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.credential-form label {
+  display: grid;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--secondary);
+}
+
+.credential-form input {
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--control-line);
+  border-radius: 7px;
+  background: var(--background);
+  color: var(--ink);
+  font-family: var(--font-code);
+  font-size: 12.5px;
+}
+
+.credential-form input:focus {
+  outline: none;
+  border-color: var(--focus);
+}
+
+.credential-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.credential-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.path-text {
+  overflow-wrap: anywhere;
 }

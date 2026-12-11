@@ -1,8 +1,12 @@
 mod access;
+pub mod auth;
 pub mod config;
+pub mod convert;
 pub mod error;
-#[path = "local_server.rs"]
+pub mod gateway;
+pub mod log;
 pub mod server;
+pub mod workbuddy;
 
 pub use config::SharedConfig;
 pub use error::ApiError;
