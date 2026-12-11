@@ -81,8 +81,17 @@ fn image_block(block: &Value) -> Option<Value> {
 /// Build the gateway content list for one message: text first, then images.
 ///
 /// Ordering matters for the vision models: a leading text instruction keeps the
-/// image attached to the question it belongs to.
+/// image attached to the question it belongs to. A plain string is the most
+/// common OpenAI shape and must not be dropped — treating only arrays as
+/// content silently deleted every string-content message and made the endpoint
+/// answer "no user message".
 fn to_gateway_content(content: Option<&Value>) -> Option<Value> {
+    if let Some(Value::String(text)) = content {
+        if text.trim().is_empty() {
+            return None;
+        }
+        return Some(json!([{ "type": "text", "text": text }]));
+    }
     let blocks = match content {
         Some(Value::Array(blocks)) => blocks.as_slice(),
         _ => return None,
@@ -696,3 +705,19 @@ mod tests {
         assert_eq!(content[1]["type"], json!("image_url"));
     }
 }
+    /// A plain string is the most common OpenAI content shape. Handling only
+    /// arrays dropped every such message, and the endpoint then answered
+    /// "需要至少一条 user 消息" for a perfectly valid request.
+    #[test]
+    fn string_content_messages_survive_conversion() {
+        let messages = json!([
+            {"role": "system", "content": "你是助手"},
+            {"role": "user", "content": "读取 README.md"}
+        ]);
+        let out = to_trae_messages(Some(&messages)).expect("conversion must succeed");
+        assert_eq!(out.len(), 2, "both messages must survive");
+        assert_eq!(out[1]["role"], json!("user"));
+        assert_eq!(out[1]["content"][0]["type"], json!("text"));
+        assert_eq!(out[1]["content"][0]["text"], json!("读取 README.md"));
+    }
+
