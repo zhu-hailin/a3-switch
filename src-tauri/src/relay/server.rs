@@ -2,10 +2,10 @@
 //! backed by a signed-in Trae CN account.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -188,11 +188,16 @@ pub fn router(state: RelayState) -> Router {
         .with_state(state)
 }
 
-/// Log every inbound request before routing, then its status afterwards.
+#[derive(Clone, Copy)]
+struct RequestStarted(Instant);
+
+/// Time request extraction and routing until the handler produces a response.
 async fn log_request(
-    request: axum::http::Request<axum::body::Body>,
+    mut request: axum::http::Request<axum::body::Body>,
     next: axum::middleware::Next,
 ) -> Response {
+    let started = Instant::now();
+    request.extensions_mut().insert(RequestStarted(started));
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     let declared = request
@@ -201,7 +206,6 @@ async fn log_request(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
         .unwrap_or_else(|| "-".to_string());
-    let started = std::time::Instant::now();
     let response = next.run(request).await;
     let status = response.status().as_u16();
     // Successful model listings and probes are noise; only record what could
@@ -309,37 +313,174 @@ fn collect_text(value: &Value, visit: &mut impl FnMut(&str)) {
     }
 }
 
+/// Split a model selector into an optional upstream hint and the bare id.
+///
+/// The merged model list has to name the upstream somewhere, and clients only
+/// echo back `id`, so the hint travels inside the selector itself. Both the
+/// full-width and ASCII parentheses are accepted because the annotation is
+/// rendered by whatever UI the user pastes it into.
+#[allow(dead_code)] // Provider dispatch is staged separately from model discovery.
+fn split_provider(model: &str) -> (Option<&'static str>, &str) {
+    let trimmed = model.trim();
+    for (suffix, provider) in [
+        ("（Trae）", "trae"),
+        ("（WorkBuddy）", "workbuddy"),
+        ("(Trae)", "trae"),
+        ("(WorkBuddy)", "workbuddy"),
+    ] {
+        if let Some(bare) = trimmed.strip_suffix(suffix) {
+            return (Some(provider), bare.trim());
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("workbuddy/") {
+        return (Some("workbuddy"), rest.trim());
+    }
+    if let Some(rest) = trimmed.strip_prefix("trae/") {
+        return (Some("trae"), rest.trim());
+    }
+    (None, trimmed)
+}
+
+fn provider_label(provider: &str) -> &'static str {
+    if provider == "workbuddy" {
+        "WorkBuddy"
+    } else {
+        "Trae"
+    }
+}
+
+#[allow(dead_code)]
+async fn trae_has_model(state: &RelayState, model: &str) -> bool {
+    let bare = convert::strip_context_suffix(model);
+    match state.catalog.models().await {
+        Ok(list) => list
+            .iter()
+            .any(|m| m.config_name.eq_ignore_ascii_case(&bare)),
+        Err(_) => false,
+    }
+}
+
+#[allow(dead_code)]
+async fn wb_has_model(state: &RelayState, model: &str) -> bool {
+    match state.workbuddy.as_ref() {
+        Some(wb) => wb.has_model(model).await,
+        None => false,
+    }
+}
+
+/// Which upstream serves `model`.
+///
+/// An explicit hint always wins, so a user can force a side for an id that both
+/// upstreams offer. Without a hint Trae is tried first — it is the primary
+/// upstream and the bare id has always meant Trae — and an id Trae does not
+/// publish falls through to WorkBuddy.
+#[allow(dead_code)]
+async fn route_provider(state: &RelayState, hint: Option<&str>, model: &str) -> &'static str {
+    match hint {
+        Some("workbuddy") => "workbuddy",
+        Some(_) => "trae",
+        None => {
+            if trae_has_model(state, model).await {
+                "trae"
+            } else if wb_has_model(state, model).await {
+                "workbuddy"
+            } else {
+                // Neither side claims it; let Trae produce the not-found error.
+                "trae"
+            }
+        }
+    }
+}
+
+/// One row of the merged model list, before ids are disambiguated.
+struct ModelRow {
+    id: String,
+    display: String,
+    provider: &'static str,
+    context: Option<i64>,
+    max_output: Option<i64>,
+}
+
 async fn models_handler(State(state): State<RelayState>, headers: HeaderMap) -> Response {
     if !authorized(&headers, &state.key, state.managed_keys.as_deref()).await {
         return ApiError::unauthorized().into_response();
     }
-    let models = match state.catalog.models().await {
+    let trae = match state.catalog.models().await {
         Ok(m) => m,
         Err(e) => return e.into_response(),
     };
-    let mut data = Vec::new();
-    for m in models {
-        let mut item = json!({
-            "id": m.config_name,
-            "object": "model",
-            "created": 0,
-            "owned_by": "trae",
-            "display_name": m.display,
-            "config_name": m.config_name,
-            "context_window": m.context,
-            "max_output_tokens": m.max_output,
+    // A disabled or misconfigured second upstream must not break the list: the
+    // primary models are still usable, so the merge degrades to Trae alone.
+    let workbuddy = match state.workbuddy.as_ref() {
+        Some(wb) => wb.models(false).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+
+    let mut rows: Vec<ModelRow> = Vec::new();
+    for m in &trae {
+        rows.push(ModelRow {
+            id: m.config_name.clone(),
+            display: m.display.clone(),
+            provider: "trae",
+            context: m.context,
+            max_output: m.max_output,
         });
-        if let Some(context) = m.context {
-            item["context_length"] = json!(context);
-        }
-        data.push(item.clone());
         if m.context.unwrap_or(0) >= 1_000_000 {
-            let mut variant = item;
-            variant["id"] = json!(format!("{}[1m]", m.config_name));
-            variant["display_name"] = json!(format!("{} (1M)", m.display));
-            data.push(variant);
+            rows.push(ModelRow {
+                id: format!("{}[1m]", m.config_name),
+                display: format!("{} (1M)", m.display),
+                provider: "trae",
+                context: m.context,
+                max_output: m.max_output,
+            });
         }
     }
+    for m in &workbuddy {
+        rows.push(ModelRow {
+            id: m.config_name.clone(),
+            display: m.display.clone(),
+            provider: "workbuddy",
+            context: m.context,
+            max_output: m.max_output,
+        });
+    }
+
+    // An id offered by both upstreams cannot stay bare: a client echoing it back
+    // would reach whichever upstream is checked first, silently. Those ids carry
+    // the provider in the id itself, which `split_provider` reverses on the way in.
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for row in &rows {
+        *counts.entry(row.id.as_str()).or_insert(0) += 1;
+    }
+
+    let data: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            let label = provider_label(row.provider);
+            let ambiguous = counts.get(row.id.as_str()).copied().unwrap_or(1) > 1;
+            let id = if ambiguous {
+                format!("{}（{label}）", row.id)
+            } else {
+                row.id.clone()
+            };
+            let mut item = json!({
+                "id": id,
+                "object": "model",
+                "created": 0,
+                "owned_by": row.provider,
+                "provider": row.provider,
+                "display_name": format!("{}（{label}）", row.display),
+                "config_name": row.id,
+                "context_window": row.context,
+                "max_output_tokens": row.max_output,
+            });
+            if let Some(context) = row.context {
+                item["context_length"] = json!(context);
+            }
+            item
+        })
+        .collect();
+
     (StatusCode::OK, axum::Json(json!({"object": "list", "data": data}))).into_response()
 }
 
@@ -451,12 +592,15 @@ async fn collect_stream(
             "output" => {
                 if let Some(piece) = ev.data.get("response").and_then(|v| v.as_str()) {
                     if !piece.is_empty() {
+                        let at = *result.first_text_at.get_or_insert_with(Instant::now);
+                        result.first_content_at.get_or_insert(at);
                         result.text_parts.push(piece.to_string());
                         on_event(StreamEvent::Text(piece.to_string()))?;
                     }
                 }
                 if let Some(thought) = ev.data.get("reasoning_content").and_then(|v| v.as_str()) {
                     if !thought.is_empty() {
+                        result.first_content_at.get_or_insert_with(Instant::now);
                         result.reasoning_parts.push(thought.to_string());
                         on_event(StreamEvent::Reasoning(thought.to_string()))?;
                     }
@@ -464,6 +608,7 @@ async fn collect_stream(
                 if let Some(calls) = ev.data.get("tool_calls") {
                     let fragments = convert::tool_fragments(calls);
                     if !fragments.is_empty() {
+                        result.first_content_at.get_or_insert_with(Instant::now);
                         result.tool_parts.extend(fragments.clone());
                         on_event(StreamEvent::ToolCalls(fragments))?;
                     }
@@ -490,10 +635,10 @@ async fn collect_stream(
             }
             "done" => {
                 saw_done = true;
-                if let Some(reason) = ev.data.get("finish_reason").and_then(|v| v.as_str()) {
-                    if !reason.is_empty() {
-                        result.finish = reason.to_string();
-                    }
+                let raw_finish = ev.raw_finish_reason();
+                result.raw_finish = raw_finish.map(str::to_owned);
+                if let Some(reason) = raw_finish.filter(|reason| !reason.is_empty()) {
+                    result.finish = reason.to_owned();
                 }
             }
             "error" => {
@@ -531,6 +676,9 @@ struct StreamResult {
     tool_parts: Vec<ToolFragment>,
     usage: Map<String, Value>,
     finish: String,
+    raw_finish: Option<String>,
+    first_content_at: Option<Instant>,
+    first_text_at: Option<Instant>,
 }
 
 impl StreamResult {
@@ -539,6 +687,114 @@ impl StreamResult {
             finish: "stop".into(),
             ..Default::default()
         }
+    }
+
+    fn completion_log_fields(&self) -> String {
+        format!(
+            "finish={} text={} reasoning={} tools={} raw_finish={} prompt_tokens={} completion_tokens={}",
+            self.finish.escape_debug(),
+            self.text_parts.len(),
+            self.reasoning_parts.len(),
+            self.tool_parts.len(),
+            json!(self.raw_finish.as_deref()),
+            self.usage.get("prompt_tokens").unwrap_or(&Value::Null),
+            self.usage.get("completion_tokens").unwrap_or(&Value::Null),
+        )
+    }
+
+    fn tool_drop_log(&self, protocol: &str, finished_without_tools: bool) -> Option<String> {
+        if finished_without_tools && !self.tool_parts.is_empty() {
+            Some(format!(
+                "{protocol}/trae tool_calls dropped fragments={}",
+                self.tool_parts.len(),
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn log_trae_done(
+        &self,
+        protocol: &str,
+        event: &str,
+        request_id: &str,
+        finished_without_tools: bool,
+    ) {
+        super::log::write(&format!(
+            "{protocol}/trae {event} {} request_id={request_id}",
+            self.completion_log_fields(),
+        ));
+        if let Some(line) = self.tool_drop_log(protocol, finished_without_tools) {
+            super::log::write(&format!("{line} request_id={request_id}"));
+        }
+    }
+
+    fn anthropic_delta_usage(&self) -> Value {
+        let output_tokens = self
+            .usage
+            .get("completion_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let mut usage = json!({"output_tokens": output_tokens});
+        if let Some(input_tokens) = self.usage.get("prompt_tokens").and_then(Value::as_i64) {
+            usage["input_tokens"] = json!(input_tokens);
+        }
+        usage
+    }
+}
+
+struct TraeRequestTiming {
+    started: Instant,
+    received: Instant,
+    input_bytes: usize,
+    catalog_wait: Duration,
+    credential_wait: Duration,
+}
+
+impl TraeRequestTiming {
+    fn new(started: Instant, input_bytes: usize) -> Self {
+        Self {
+            started,
+            received: Instant::now(),
+            input_bytes,
+            catalog_wait: Duration::ZERO,
+            credential_wait: Duration::ZERO,
+        }
+    }
+
+    fn log_fields(&self, upstream: &gateway::ChatTiming, result: &StreamResult) -> String {
+        let local = upstream
+            .sent_at
+            .duration_since(self.received)
+            .saturating_sub(self.catalog_wait + self.credential_wait);
+        let elapsed_ms = |at: Instant| at.duration_since(self.started).as_millis();
+        format!(
+            "input_bytes={} upstream_bytes={} read_body_ms={} local_prepare_ms={} catalog_ms={} credentials_ms={} upstream_headers_ms={} headers_ms={} first_content_ms={} first_text_ms={}",
+            self.input_bytes,
+            upstream.request_bytes,
+            elapsed_ms(self.received),
+            local.as_millis(),
+            self.catalog_wait.as_millis(),
+            self.credential_wait.as_millis(),
+            upstream.headers_at.duration_since(upstream.sent_at).as_millis(),
+            elapsed_ms(upstream.headers_at),
+            json!(result.first_content_at.map(elapsed_ms)),
+            json!(result.first_text_at.map(elapsed_ms)),
+        )
+    }
+
+    fn log(
+        &self,
+        protocol: &str,
+        request_id: &str,
+        wire: &str,
+        upstream: &gateway::ChatTiming,
+        result: &StreamResult,
+    ) {
+        super::log::write(&format!(
+            "{protocol}/trae timing request_id={request_id} wire={wire:?} {}",
+            self.log_fields(upstream, result),
+        ));
     }
 }
 
@@ -593,16 +849,19 @@ fn chunk(model: &str, request_id: &str, delta: Value, finish: Option<&str>, usag
 
 async fn openai_handler(
     State(state): State<RelayState>,
+    Extension(RequestStarted(started)): Extension<RequestStarted>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    raw_body: axum::body::Bytes,
 ) -> Response {
+    let mut timing = TraeRequestTiming::new(started, raw_body.len());
     if !authorized(&headers, &state.key, state.managed_keys.as_deref()).await {
         return ApiError::unauthorized().into_response();
     }
-    let body: Value = match serde_json::from_slice(&body) {
+    let body: Value = match serde_json::from_slice(&raw_body) {
         Ok(v) => v,
         Err(_) => return ApiError::bad_request("请求体不是有效 JSON。").into_response(),
     };
+    drop(raw_body);
     let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
     let Some(model_raw) = body.get("model").and_then(|v| v.as_str()).map(|s| s.trim()) else {
         return ApiError::bad_request("需要 model 字段。").into_response();
@@ -620,26 +879,31 @@ async fn openai_handler(
         Ok(m) => m,
         Err(e) => return e.into_response(),
     };
+    let catalog_started = Instant::now();
     let (config_name, wire_name) = match state.catalog.resolve(&model).await {
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
     let config_source = state.catalog.config_source(&config_name).await;
-    let extra = convert::tool_extra(&body);
+    timing.catalog_wait = catalog_started.elapsed();
+    let extra = convert::openai_gateway_extra(&body);
+    drop(body);
     let (upstream, _sid) = gateway::build_chat_body(
         &config_name,
         &wire_name,
-        &messages,
+        messages,
         config_source,
-        if extra.is_empty() { None } else { Some(&extra) },
+        extra,
     );
+    let credential_started = Instant::now();
     let cred = match state.store.get().await {
         Ok(c) => c,
         Err(e) => return ApiError::from(e).into_response(),
     };
-    let response = match state
+    timing.credential_wait = credential_started.elapsed();
+    let (response, upstream_timing) = match state
         .gateway
-        .stream_chat(&upstream, &cred.token, &cred.user_id)
+        .stream_chat(upstream, &cred.token, &cred.user_id)
         .await
     {
         Ok(r) => r,
@@ -673,11 +937,8 @@ async fn openai_handler(
             .await;
             match outcome {
                 Ok(()) => {
-                    let finish = if !result.tool_parts.is_empty() {
-                        "tool_calls"
-                    } else {
-                        result.finish.as_str()
-                    };
+                    let finish =
+                        normalize_finish_reason(&result.finish, !result.tool_parts.is_empty()).openai;
                     let usage = if result.usage.is_empty() {
                         None
                     } else {
@@ -685,13 +946,21 @@ async fn openai_handler(
                     };
                     let payload = chunk(&model_owned, &request_id_stream, json!({}), Some(finish), usage.as_ref());
                     let _ = tx.send(Ok(sse_bytes(&payload)));
-                    let _ = tx.send(Ok(b"data: [DONE]\n\n".to_vec()));
+                    let stopped = tx.send(Ok(b"data: [DONE]\n\n".to_vec()));
+                    let has_named_tool = result.tool_parts.iter().any(|part| !part.name.is_empty());
+                    result.log_trae_done(
+                        "openai",
+                        "stream done:",
+                        &request_id_stream,
+                        stopped.is_ok() && !has_named_tool,
+                    );
                 }
                 Err(e) => {
                     let payload = json!({"error": {"message": e.message, "type": "upstream_error"}});
                     let _ = tx.send(Ok(sse_bytes(&payload)));
                 }
             }
+            timing.log("openai", &request_id_stream, &wire_name, &upstream_timing, &result);
         });
         let stream = futures_util::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|item| (item, rx))
@@ -700,7 +969,9 @@ async fn openai_handler(
     }
 
     let mut result = StreamResult::new();
-    if let Err(e) = collect_stream(response, &mut result, |_| Ok(())).await {
+    let outcome = collect_stream(response, &mut result, |_| Ok(())).await;
+    timing.log("openai", &request_id, &wire_name, &upstream_timing, &result);
+    if let Err(e) = outcome {
         return e.into_response();
     }
     let mut message = Map::new();
@@ -709,12 +980,13 @@ async fn openai_handler(
     if !result.reasoning_parts.is_empty() {
         message.insert("reasoning_content".into(), json!(result.reasoning_parts.join("")));
     }
-    let mut finish = result.finish.clone();
     let calls = convert::aggregate_tool_calls(&result.tool_parts);
-    if !calls.is_empty() {
+    let has_tool_calls = !calls.is_empty();
+    if has_tool_calls {
         message.insert("tool_calls".into(), Value::Array(calls));
-        finish = "tool_calls".into();
     }
+    let finish = normalize_finish_reason(&result.finish, has_tool_calls).openai;
+    result.log_trae_done("openai", "response done:", &request_id, !has_tool_calls);
     let mut completion = json!({
         "id": request_id,
         "object": "chat.completion",
@@ -735,57 +1007,71 @@ fn sse_bytes(payload: &Value) -> Vec<u8> {
     text.into_bytes()
 }
 
-/// Translate an upstream finish reason into an Anthropic `stop_reason`.
-///
-/// A cut-off answer has to stay visible as one: reporting `end_turn` for it
-/// tells the client the turn was complete, which is what forces a manual
-/// "continue" on the next message.
-fn anthropic_stop_reason(finish: &str, has_tool_calls: bool) -> &'static str {
-    if has_tool_calls {
-        return "tool_use";
-    }
-    match finish {
-        "length" | "max_tokens" => "max_tokens",
-        "stop_sequence" => "stop_sequence",
-        "tool_calls" | "tool_use" => "tool_use",
-        _ => "end_turn",
+struct FinishReasons {
+    anthropic: &'static str,
+    openai: &'static str,
+}
+
+/// Map an upstream finish reason to legal values for both client protocols.
+fn normalize_finish_reason(finish: &str, has_tool_calls: bool) -> FinishReasons {
+    let (anthropic, openai) = if has_tool_calls {
+        ("tool_use", "tool_calls")
+    } else {
+        match finish {
+            "length" | "max_tokens" => ("max_tokens", "length"),
+            "stop_sequence" => ("stop_sequence", "stop"),
+            "tool_calls" | "tool_use" => ("tool_use", "tool_calls"),
+            "content_filter" => ("end_turn", "content_filter"),
+            "function_call" => ("end_turn", "function_call"),
+            _ => ("end_turn", "stop"),
+        }
+    };
+    FinishReasons {
+        anthropic,
+        openai,
     }
 }
 
 async fn anthropic_handler(
     State(state): State<RelayState>,
+    Extension(RequestStarted(started)): Extension<RequestStarted>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    raw_body: axum::body::Bytes,
 ) -> Response {
+    let mut timing = TraeRequestTiming::new(started, raw_body.len());
     if !authorized(&headers, &state.key, state.managed_keys.as_deref()).await {
         return ApiError::unauthorized().into_response();
     }
-    let body: Value = match serde_json::from_slice(&body) {
+    let body: Value = match serde_json::from_slice(&raw_body) {
         Ok(v) => v,
         Err(_) => return ApiError::bad_request("请求体不是有效 JSON。").into_response(),
     };
+    drop(raw_body);
     if !body.is_object() {
         return ApiError::bad_request("请求体须为 JSON 对象。").into_response();
     }
     // Record the shape of every turn. Without this a failure only reaches the
     // user as "disconnected", and the cause (size, tool count, model) is lost.
+    let request_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
     super::log::write(&format!(
-        "anthropic/trae enter body={}KB tools={} msgs={} stream={} model={}",
-        body.to_string().len() / 1024,
+        "anthropic/trae enter body={}KB tools={} msgs={} stream={} model={} request_id={request_id}",
+        timing.input_bytes / 1024,
         body.get("tools").and_then(|t| t.as_array()).map(|a| a.len()).unwrap_or(0),
         body.get("messages").and_then(|m| m.as_array()).map(|a| a.len()).unwrap_or(0),
         body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false),
         body.get("model").and_then(|v| v.as_str()).unwrap_or("")
     ));
+    let catalog_started = Instant::now();
     let names: Vec<String> = match state.catalog.models().await {
         Ok(models) => models.into_iter().map(|m| m.config_name).collect(),
         Err(e) => return e.into_response(),
     };
+    timing.catalog_wait = catalog_started.elapsed();
     let req = match convert::from_anthropic(&body, &names) {
         Ok(r) => r,
         Err(e) => {
             super::log::write(&format!(
-                "anthropic/trae convert rejected: {} (tools={} msgs={})",
+                "anthropic/trae convert rejected: {} (tools={} msgs={}) request_id={request_id}",
                 e.message,
                 body.get("tools").and_then(|t| t.as_array()).map(|a| a.len()).unwrap_or(0),
                 body.get("messages").and_then(|m| m.as_array()).map(|a| a.len()).unwrap_or(0)
@@ -793,14 +1079,20 @@ async fn anthropic_handler(
             return e.into_response();
         }
     };
+    drop(body);
+    let catalog_started = Instant::now();
     let (config_name, wire_name) = match state.catalog.resolve(&req.model).await {
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
     let config_source = state.catalog.config_source(&config_name).await;
-    let mut extra = Map::new();
-    if !req.tools.is_empty() {
-        extra.insert("tools".into(), Value::Array(convert::gateway_tools(Some(&Value::Array(req.tools.clone())))));
+    timing.catalog_wait += catalog_started.elapsed();
+    let mut extra = req.generation_extra;
+    let tool_count = req.tools.len();
+    let message_count = req.messages.len();
+    if tool_count > 0 {
+        let tools = Value::Array(req.tools);
+        extra.insert("tools".into(), Value::Array(convert::gateway_tools(Some(&tools))));
         if let Some(choice) = &req.tool_choice {
             extra.insert("tool_choice".into(), json!(choice));
         }
@@ -808,31 +1100,30 @@ async fn anthropic_handler(
     let (upstream, _sid) = gateway::build_chat_body(
         &config_name,
         &wire_name,
-        &req.messages,
+        req.messages,
         config_source,
-        if extra.is_empty() { None } else { Some(&extra) },
+        extra,
     );
+    let credential_started = Instant::now();
     let cred = match state.store.get().await {
         Ok(c) => c,
         Err(e) => return ApiError::from(e).into_response(),
     };
-    let response = match state
+    timing.credential_wait = credential_started.elapsed();
+    let (response, upstream_timing) = match state
         .gateway
-        .stream_chat(&upstream, &cred.token, &cred.user_id)
+        .stream_chat(upstream, &cred.token, &cred.user_id)
         .await
     {
         Ok(r) => r,
         Err(e) => {
             super::log::write(&format!(
-                "anthropic/trae upstream rejected: {e} (model={config_name} tools={} msgs={})",
-                req.tools.len(),
-                req.messages.len()
+                "anthropic/trae upstream rejected: {e} (model={config_name} tools={tool_count} msgs={message_count}) request_id={request_id}",
             ));
             return ApiError::from(e).into_response();
         }
     };
-    let request_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
-    let model_name = req.model.clone();
+    let model_name = req.model;
 
     if req.stream {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Vec<u8>, std::io::Error>>();
@@ -1008,7 +1299,7 @@ async fn anthropic_handler(
                 // A stream that dies mid-flight is what the client reports as
                 // "disconnected", so the reason has to be recorded here.
                 super::log::write(&format!(
-                    "anthropic/trae stream error: {} (text={} reasoning={} tools={})",
+                    "anthropic/trae stream error: {} (text={} reasoning={} tools={}) request_id={request_id}",
                     e.message,
                     result.text_parts.len(),
                     result.reasoning_parts.len(),
@@ -1017,6 +1308,7 @@ async fn anthropic_handler(
                 let _ = tx.send(Ok(anthropic_event("error", &json!({
                     "type": "error", "error": {"type": "api_error", "message": e.message}
                 }))));
+                timing.log("anthropic", &request_id, &wire_name, &upstream_timing, &result);
                 return;
             }
             if thinking_open {
@@ -1077,33 +1369,28 @@ async fn anthropic_handler(
                     block_index += 1;
                 }
             }
-            let output_tokens = result
-                .usage
-                .get("completion_tokens")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
+            let finish = normalize_finish_reason(&result.finish, !calls.is_empty()).anthropic;
             let sent = tx.send(Ok(anthropic_event("message_delta", &json!({
                 "type": "message_delta",
                 "delta": {
-                    "stop_reason": anthropic_stop_reason(&result.finish, !calls.is_empty()),
+                    "stop_reason": finish,
                     "stop_sequence": null
                 },
-                "usage": {"output_tokens": output_tokens}
+                "usage": result.anthropic_delta_usage()
             }))));
             let stopped = tx.send(Ok(anthropic_event("message_stop", &json!({"type": "message_stop"}))));
-            // A 200 only means the response started. This line is the proof the
-            // stream actually reached its terminal event and the client was
-            // still reading when it did — the difference between "delivered"
-            // and "disconnected".
-            super::log::write(&format!(
-                "anthropic/trae stream done: delta_sent={} stop_sent={} finish={} text={} reasoning={} tools={}",
-                sent.is_ok(),
-                stopped.is_ok(),
-                result.finish,
-                result.text_parts.len(),
-                result.reasoning_parts.len(),
-                result.tool_parts.len()
-            ));
+            let has_tool_blocks = !tool_blocks.is_empty() || !calls.is_empty();
+            result.log_trae_done(
+                "anthropic",
+                &format!(
+                    "stream done: delta_sent={} stop_sent={}",
+                    sent.is_ok(),
+                    stopped.is_ok(),
+                ),
+                &request_id,
+                stopped.is_ok() && !has_tool_blocks,
+            );
+            timing.log("anthropic", &request_id, &wire_name, &upstream_timing, &result);
         });
         let stream = futures_util::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|item| (item, rx))
@@ -1112,7 +1399,9 @@ async fn anthropic_handler(
     }
 
     let mut result = StreamResult::new();
-    if let Err(e) = collect_stream(response, &mut result, |_| Ok(())).await {
+    let outcome = collect_stream(response, &mut result, |_| Ok(())).await;
+    timing.log("anthropic", &request_id, &wire_name, &upstream_timing, &result);
+    if let Err(e) = outcome {
         return e.into_response();
     }
     let mut content = Vec::new();
@@ -1141,6 +1430,9 @@ async fn anthropic_handler(
     }
     let input_tokens = result.usage.get("prompt_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
     let output_tokens = result.usage.get("completion_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+    let has_tool_calls = !calls.is_empty();
+    let finish = normalize_finish_reason(&result.finish, has_tool_calls).anthropic;
+    result.log_trae_done("anthropic", "response done:", &request_id, !has_tool_calls);
     (
         StatusCode::OK,
         axum::Json(json!({
@@ -1149,7 +1441,7 @@ async fn anthropic_handler(
             "role": "assistant",
             "model": model_name,
             "content": content,
-            "stop_reason": anthropic_stop_reason(&result.finish, !calls.is_empty()),
+            "stop_reason": finish,
             "stop_sequence": null,
             "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
         })),
@@ -1470,7 +1762,7 @@ impl AnthropicStreamer {
             json!({
                 "type": "message_delta",
                 "delta": {
-                    "stop_reason": anthropic_stop_reason(&result.finish, !calls.is_empty()),
+                    "stop_reason": normalize_finish_reason(&result.finish, !calls.is_empty()).anthropic,
                     "stop_sequence": null
                 },
                 "usage": {"output_tokens": output_tokens}
@@ -1748,7 +2040,7 @@ async fn wb_anthropic_handler(
             "role": "assistant",
             "model": model_name,
             "content": content,
-            "stop_reason": anthropic_stop_reason(&result.finish, !calls.is_empty()),
+            "stop_reason": normalize_finish_reason(&result.finish, !calls.is_empty()).anthropic,
             "stop_sequence": null,
             "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
         })),
@@ -1808,6 +2100,237 @@ pub fn gateway_from_env() -> Arc<Gateway> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anthropic_stream_delta_reports_observed_input_usage() {
+        for prompt in [Some(441927), Some(0), None] {
+            let mut result = StreamResult::new();
+            result.usage.insert("completion_tokens".into(), json!(29));
+            if let Some(tokens) = prompt {
+                result.usage.insert("prompt_tokens".into(), json!(tokens));
+            }
+            let usage = result.anthropic_delta_usage();
+            assert_eq!(usage.get("input_tokens").and_then(Value::as_i64), prompt);
+            assert_eq!(usage["output_tokens"], json!(29));
+            assert_eq!(usage.get("input_tokens").is_some(), prompt.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn timing_distinguishes_headers_reasoning_and_text() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let gateway = Gateway::new(GatewayConfig {
+                base_url: format!("http://{address}"),
+                ide_version: "test".into(),
+                ide_version_code: "test".into(),
+                solo_version: "test".into(),
+                device_brand: "test".into(),
+                device_id: "test".into(),
+                machine_id: "test".into(),
+                lscbd_aid: "test".into(),
+                context_profile: gateway::ContextProfile::Max,
+            });
+            let request = json!({"messages": []});
+            let expected = serde_json::to_vec(&request).unwrap();
+            let request_len = expected.len();
+            let (request_seen, wait_request) = oneshot::channel();
+            let (release_headers, wait_headers) = oneshot::channel();
+            let (release_reasoning, wait_reasoning) = oneshot::channel();
+            let (release_text, wait_text) = oneshot::channel();
+            let upstream = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut received = Vec::new();
+                while !received.ends_with(&expected) {
+                    assert_ne!(socket.read_buf(&mut received).await.unwrap(), 0);
+                }
+                request_seen.send(()).unwrap();
+                wait_headers.await.unwrap();
+                socket
+                    .write_all(concat!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                        ": heartbeat\n\n",
+                        "event: token_usage\ndata: {\"prompt_tokens\":3}\n\n",
+                    ).as_bytes())
+                    .await
+                    .unwrap();
+                wait_reasoning.await.unwrap();
+                socket
+                    .write_all(b"event: output\ndata: {\"reasoning_content\":\"thinking\"}\n\n")
+                    .await
+                    .unwrap();
+                wait_text.await.unwrap();
+                socket
+                    .write_all(concat!(
+                        "event: output\ndata: {\"response\":\"hello\"}\n\n",
+                        "event: done\ndata: {\"finish_reason\":\"stop\"}\n\n",
+                    ).as_bytes())
+                    .await
+                    .unwrap();
+            });
+            let timing = TraeRequestTiming::new(Instant::now(), request_len);
+            let send = tokio::spawn(async move { gateway.stream_chat(request, "token", "user").await });
+            wait_request.await.unwrap();
+            assert!(!send.is_finished());
+            let headers_released_at = Instant::now();
+            release_headers.send(()).unwrap();
+            let (response, upstream_timing) = send.await.unwrap().unwrap();
+            assert_eq!(upstream_timing.request_bytes, request_len);
+            assert!(upstream_timing.sent_at <= headers_released_at);
+            assert!(upstream_timing.headers_at >= headers_released_at);
+
+            let pending = timing.log_fields(&upstream_timing, &StreamResult::new());
+            assert!(pending.ends_with("first_content_ms=null first_text_ms=null"));
+            let (reasoning_seen, wait_reasoning_seen) = oneshot::channel();
+            let collect = tokio::spawn(async move {
+                let mut result = StreamResult::new();
+                let mut reasoning_seen = Some(reasoning_seen);
+                collect_stream(response, &mut result, |event| {
+                    if matches!(event, StreamEvent::Reasoning(_)) {
+                        reasoning_seen.take().unwrap().send(()).unwrap();
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+                result
+            });
+            let reasoning_released_at = Instant::now();
+            release_reasoning.send(()).unwrap();
+            wait_reasoning_seen.await.unwrap();
+            assert!(!collect.is_finished());
+            let text_released_at = Instant::now();
+            release_text.send(()).unwrap();
+            let result = collect.await.unwrap();
+            upstream.await.unwrap();
+
+            let first_content = result.first_content_at.unwrap();
+            let first_text = result.first_text_at.unwrap();
+            assert!(first_content >= reasoning_released_at && first_content <= text_released_at);
+            assert!(first_text >= text_released_at);
+            assert_eq!(result.text_parts, ["hello"]);
+            assert_eq!(result.usage["prompt_tokens"], json!(3));
+            let recorded = timing.log_fields(&upstream_timing, &result);
+            assert!(recorded.ends_with(&format!(
+                "first_content_ms={} first_text_ms={}",
+                (first_content - timing.started).as_millis(),
+                (first_text - timing.started).as_millis(),
+            )));
+        })
+        .await
+        .expect("timing fixture stalled");
+    }
+
+    #[test]
+    fn finish_reasons_match_client_protocols() {
+        for (raw, anthropic, openai) in [
+            ("end_turn", "end_turn", "stop"),
+            ("stop", "end_turn", "stop"),
+            ("length", "max_tokens", "length"),
+            ("max_tokens", "max_tokens", "length"),
+            ("", "end_turn", "stop"),
+            ("upstream_cutoff", "end_turn", "stop"),
+            ("stop_sequence", "stop_sequence", "stop"),
+            ("tool_use", "tool_use", "tool_calls"),
+            ("tool_calls", "tool_use", "tool_calls"),
+            ("content_filter", "end_turn", "content_filter"),
+            ("function_call", "end_turn", "function_call"),
+        ] {
+            let finish = normalize_finish_reason(raw, false);
+            assert_eq!(
+                (finish.anthropic, finish.openai),
+                (anthropic, openai),
+                "{raw:?}",
+            );
+
+            let finish = normalize_finish_reason(raw, true);
+            assert_eq!(
+                (finish.anthropic, finish.openai),
+                ("tool_use", "tool_calls"),
+                "{raw:?}",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn trae_completion_log_preserves_raw_reason_and_usage() {
+        let output = "event: output\ndata: {\"response\":\"hello\"}\n\n";
+        for (ending, raw_finish, finish, log_fields) in [
+            (
+                concat!(
+                    "event: done\ndata: {\"finish_reason\":\"  upstream\\ncutoff  \"}\n\n",
+                    "event: token_usage\ndata: {\"prompt_tokens\":0,\"completion_tokens\":7}\n\n",
+                ),
+                Some("  upstream\ncutoff  "),
+                "  upstream\ncutoff  ",
+                r#"raw_finish="  upstream\ncutoff  " prompt_tokens=0 completion_tokens=7"#,
+            ),
+            (
+                "event: done\ndata: {\"finish_reason\":\"\"}\n\n",
+                Some(""),
+                "stop",
+                r#"raw_finish="" prompt_tokens=null completion_tokens=null"#,
+            ),
+            (
+                "event: done\ndata: {}\n\n",
+                None,
+                "stop",
+                "raw_finish=null prompt_tokens=null completion_tokens=null",
+            ),
+            (
+                "",
+                None,
+                "length",
+                "raw_finish=null prompt_tokens=null completion_tokens=null",
+            ),
+        ] {
+            let response = axum::http::Response::new(format!("{output}{ending}")).into();
+            let mut result = StreamResult::new();
+            collect_stream(response, &mut result, |_| Ok(()))
+                .await
+                .expect("fixture stream should have content");
+            assert_eq!(result.raw_finish.as_deref(), raw_finish);
+            assert_eq!(result.finish, finish);
+            assert_eq!(
+                result.completion_log_fields(),
+                format!(
+                    "finish={} text=1 reasoning=0 tools=0 {log_fields}",
+                    finish.escape_debug(),
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn tool_drop_log_counts_fragments_without_complete_calls() {
+        let args = json!({"index": 0, "function": {"arguments": "{}"}});
+        let named = json!({"index": 0, "id": "call_1", "function": {"name": "example"}});
+        for (calls, dropped) in [
+            (json!([]), None),
+            (json!([args, args]), Some(2)),
+            (json!([named, args]), None),
+        ] {
+            let result = StreamResult {
+                tool_parts: convert::tool_fragments(&calls),
+                ..StreamResult::new()
+            };
+            let has_aggregated_tool = !convert::aggregate_tool_calls(&result.tool_parts).is_empty();
+            let has_named_tool = result.tool_parts.iter().any(|part| !part.name.is_empty());
+            for (protocol, has_tools) in [
+                ("anthropic", has_aggregated_tool),
+                ("openai", has_named_tool),
+            ] {
+                let expected = dropped
+                    .map(|count| format!("{protocol}/trae tool_calls dropped fragments={count}"));
+                assert_eq!(result.tool_drop_log(protocol, !has_tools), expected);
+            }
+        }
+    }
 
     /// Measured against the live model: Chinese runs ~1.8 chars per token and
     /// English ~4.7. A flat divisor underestimated Chinese by half, which makes

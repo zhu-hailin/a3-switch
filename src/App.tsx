@@ -19,14 +19,12 @@ import {
   workbuddyModels,
   workbuddySetAuth,
   workbuddyStatus,
-  workbuddyCheckinNow,
   type AppConfig,
   type AppInfo,
   type CredentialInfo,
   type ModelInfo,
   type RelayPrefs,
   type RelayStatus,
-  type WorkBuddyCheckin,
   type WorkBuddyStatus,
 } from "./bindings";
 import { OverviewPage } from "./components/OverviewPage";
@@ -103,7 +101,6 @@ export default function App() {
   const [usage, setUsage] = useState<UsageView | null>(null);
   const [wb, setWb] = useState<WorkBuddyStatus | null>(null);
   const [wbModels, setWbModels] = useState<ModelInfo[]>([]);
-  const [wbCheckin, setWbCheckin] = useState<WorkBuddyCheckin | null>(null);
   const savedTheme = config?.settings.theme === "dark" ? "dark" : "light";
   const theme = pendingTheme ?? (demo ? previewTheme : savedTheme);
 
@@ -235,13 +232,6 @@ export default function App() {
     }
   };
 
-  /** Claim WorkBuddy credits now and reflect the result on the page. */
-  const runWorkbuddyCheckin = async () => {
-    const outcome = await workbuddyCheckinNow();
-    setWbCheckin(outcome);
-    return outcome;
-  };
-
   /** Save pasted WorkBuddy credentials; throws so the form can show the reason. */
   const saveWorkbuddyAuth = async (input: {
     accessToken: string;
@@ -317,8 +307,8 @@ export default function App() {
     setError(null);
     try {
       await providerUpdate(id, { autoCheckin });
-      // Turning the switch on should pay off right away, not next launch.
-      if (autoCheckin) {
+      // WorkBuddy's background task reads the current settings on each tick.
+      if (id === "trae" && autoCheckin) {
         try {
           await checkinNow();
         } catch (e) {
@@ -414,12 +404,10 @@ export default function App() {
               wb={wb}
               models={wbModels}
               busy={busy}
-              lastCheckin={wbCheckin}
               onToggleEnabled={(enabled) => void setProviderEnabled(provider.id, enabled)}
               onToggleCheckin={(autoCheckin) =>
                 void setProviderCheckin(provider.id, autoCheckin)
               }
-              onCheckinNow={runWorkbuddyCheckin}
               onSelectModels={(ids) => void setSelectedModels(provider.id, ids)}
               onSaveAuth={saveWorkbuddyAuth}
             />

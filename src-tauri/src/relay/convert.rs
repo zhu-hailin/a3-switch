@@ -193,6 +193,27 @@ pub fn tool_extra(body: &Value) -> Map<String, Value> {
     extra
 }
 
+fn generation_extra(body: &Value, stop_field: &str) -> Map<String, Value> {
+    let mut extra = Map::new();
+    for (input, output) in [
+        ("max_tokens", "max_tokens"),
+        ("temperature", "temperature"),
+        ("top_p", "top_p"),
+        (stop_field, "stop"),
+    ] {
+        if let Some(value) = body.get(input) {
+            extra.insert(output.into(), value.clone());
+        }
+    }
+    extra
+}
+
+pub(super) fn openai_gateway_extra(body: &Value) -> Map<String, Value> {
+    let mut extra = generation_extra(body, "stop");
+    extra.extend(tool_extra(body));
+    extra
+}
+
 /// Convert OpenAI-shaped messages into Trae's native message shape.
 pub fn to_trae_messages(messages: Option<&Value>) -> Result<Vec<Value>, ApiError> {
     let Some(Value::Array(list)) = messages else {
@@ -508,6 +529,7 @@ pub struct AnthropicRequest {
     pub stream: bool,
     pub tools: Vec<Value>,
     pub tool_choice: Option<String>,
+    pub(super) generation_extra: Map<String, Value>,
 }
 
 /// Translate an Anthropic Messages request into OpenAI messages + model.
@@ -631,15 +653,142 @@ pub fn from_anthropic(body: &Value, names: &[String]) -> Result<AnthropicRequest
         stream: body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false),
         tools: anthropic_tools(body.get("tools")),
         tool_choice: anthropic_tool_choice(body.get("tool_choice")),
+        generation_extra: generation_extra(body, "stop_sequences"),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relay::gateway::build_chat_body;
     use serde_json::json;
 
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn anthropic_generation_parameters_reach_gateway() {
+        let body = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 256,
+            "temperature": 0.0,
+            "top_p": 0.75,
+            "stop_sequences": ["END"]
+        });
+        let req = from_anthropic(&body, &[]).expect("conversion must succeed");
+        let (upstream, _) = build_chat_body(
+            "test-model",
+            "test-model",
+            req.messages,
+            1,
+            req.generation_extra,
+        );
+
+        assert_eq!(upstream["max_tokens"], json!(256));
+        assert_eq!(upstream["temperature"], json!(0.0));
+        assert_eq!(upstream["top_p"], json!(0.75));
+        assert_eq!(upstream["stop"], json!(["END"]));
+        assert!(upstream.get("stop_sequences").is_none());
+    }
+
+    #[test]
+    fn openai_generation_parameters_reach_gateway() {
+        for stop in [json!("END"), json!(["END", "DONE"])] {
+            let body = json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "max_tokens": 16000,
+                "temperature": 0.25,
+                "top_p": 0.9,
+                "stop": stop
+            });
+            let messages =
+                to_trae_messages(body.get("messages")).expect("conversion must succeed");
+            let extra = openai_gateway_extra(&body);
+            let (upstream, _) =
+                build_chat_body("test-model", "test-model", messages, 1, extra);
+
+            assert_eq!(upstream["max_tokens"], json!(16000));
+            assert_eq!(upstream["temperature"], json!(0.25));
+            assert_eq!(upstream["top_p"], json!(0.9));
+            assert_eq!(upstream["stop"], stop);
+        }
+    }
+
+    #[test]
+    fn omitted_or_null_generation_parameters_are_absent_from_gateway_body() {
+        let body = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}]
+        });
+        let mut with_nulls = body.clone();
+        for key in ["max_tokens", "temperature", "top_p", "stop", "stop_sequences"] {
+            with_nulls[key] = Value::Null;
+        }
+
+        for request in [body, with_nulls] {
+            let req = from_anthropic(&request, &[]).expect("conversion must succeed");
+            let openai_extra = openai_gateway_extra(&request);
+            for (protocol, extra) in [
+                ("OpenAI", openai_extra),
+                ("Anthropic", req.generation_extra),
+            ] {
+                let (upstream, _) =
+                    build_chat_body("test-model", "test-model", req.messages.clone(), 1, extra);
+                for key in ["max_tokens", "temperature", "top_p", "stop"] {
+                    assert!(
+                        upstream.get(key).is_none(),
+                        "unexpected {protocol} field: {key}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn owned_chat_body_matches_legacy_large_request_shape() {
+        let text = "example detail ".repeat(239);
+        let messages = (0..1001)
+            .map(|i| {
+                json!({
+                    "role": if i % 2 == 0 { "user" } else { "assistant" },
+                    "content": [{"type": "text", "text": text}],
+                })
+            })
+            .collect::<Vec<_>>();
+        let tools = (0..283)
+            .map(|i| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": format!("tool_{i}"),
+                        "description": "fixture",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut extra = tool_extra(&json!({"tools": tools, "tool_choice": "auto"}));
+        extra.insert("temperature".into(), json!(0));
+        extra.insert("stop".into(), Value::Null);
+
+        let mut expected = json!({
+            "config_name": "test-model",
+            "model_name": "test-model__max",
+            "config_source": 1,
+            "stream": true,
+            "messages": &messages,
+        });
+        for (key, value) in &extra {
+            if !value.is_null() {
+                expected[key] = value.clone();
+            }
+        }
+        let (actual, sid) = build_chat_body("test-model", "test-model__max", messages, 1, extra);
+        expected["session_id"] = json!(sid);
+        expected["conversation_id"] = json!(sid);
+        assert_eq!(actual, expected);
+    }
 
     /// Images used to be dropped by `text_of`, which only reads `text` blocks.
     /// The model then answered as if no screenshot had been sent while the

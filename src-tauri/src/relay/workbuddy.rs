@@ -599,7 +599,7 @@ impl WorkBuddy {
     /// `already: true` instead of an error.
     pub async fn claim_checkin(&self) -> Result<CheckinOutcome, WorkBuddyError> {
         let payload = self.billing("/billing/meter/daily-checkin").await?;
-        Ok(CheckinOutcome::from_payload(&payload))
+        CheckinOutcome::from_payload(&payload)
     }
 
     async fn billing(&self, path: &str) -> Result<Value, WorkBuddyError> {
@@ -622,7 +622,8 @@ impl WorkBuddy {
 }
 
 /// Result of one check-in attempt.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CheckinOutcome {
     /// Credits granted by this claim (0 when the day was already claimed).
     pub credit: i64,
@@ -635,7 +636,7 @@ pub struct CheckinOutcome {
 }
 
 impl CheckinOutcome {
-    fn from_payload(payload: &Value) -> Self {
+    fn from_payload(payload: &Value) -> Result<Self, WorkBuddyError> {
         let code = payload.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
         let message = payload
             .get("msg")
@@ -643,14 +644,21 @@ impl CheckinOutcome {
             .unwrap_or("")
             .to_string();
         if code == 10001 {
-            return Self {
+            return Ok(Self {
                 credit: 0,
                 streak_days: 0,
                 cumulative_days: 0,
                 tomorrow_credit: 0,
                 already: true,
                 message,
-            };
+            });
+        }
+        if code != 0 {
+            return Err(WorkBuddyError::Other(if message.is_empty() {
+                format!("WorkBuddy 签到失败（code {code}）")
+            } else {
+                format!("WorkBuddy 签到失败（code {code}）：{message}")
+            }));
         }
         let data = payload.get("data").cloned().unwrap_or(Value::Null);
         let pick = |key: &str| {
@@ -663,20 +671,14 @@ impl CheckinOutcome {
                 })
                 .unwrap_or(0)
         };
-        Self {
+        Ok(Self {
             credit: pick("credit"),
             streak_days: pick("streak_days"),
             cumulative_days: pick("cumulative_days"),
             tomorrow_credit: pick("tomorrow_credit"),
-            already: code != 0,
-            message: if code == 0 {
-                message
-            } else if message.is_empty() {
-                format!("签到失败（code {code}）")
-            } else {
-                message
-            },
-        }
+            already: false,
+            message,
+        })
     }
 }
 
@@ -1005,7 +1007,7 @@ mod tests {
             "msg": "今天已签到，请明天再来",
             "requestId": "x"
         });
-        let outcome = CheckinOutcome::from_payload(&payload);
+        let outcome = CheckinOutcome::from_payload(&payload).unwrap();
         assert!(outcome.already);
         assert_eq!(outcome.credit, 0);
         assert!(outcome.message.contains("已签到"));
@@ -1023,10 +1025,20 @@ mod tests {
                 "is_streak_day": false, "tomorrow_credit": 100
             }
         });
-        let outcome = CheckinOutcome::from_payload(&payload);
+        let outcome = CheckinOutcome::from_payload(&payload).unwrap();
         assert!(!outcome.already);
         assert_eq!(outcome.credit, 100);
         assert_eq!(outcome.streak_days, 2);
         assert_eq!(outcome.tomorrow_credit, 100);
+        let frontend = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(frontend["streakDays"], 2);
+        assert_eq!(frontend["tomorrowCredit"], 100);
+    }
+
+    #[test]
+    fn rejected_or_missing_checkin_code_is_an_error() {
+        for payload in [json!({"code": 10002, "msg": "not available"}), json!({})] {
+            assert!(CheckinOutcome::from_payload(&payload).is_err());
+        }
     }
 
