@@ -155,8 +155,12 @@ export type WorkBuddyCheckin = {
 
 export const workbuddyCheckinNow = () =>
   call<WorkBuddyCheckin>("workbuddy_checkin_now");
+export type WorkBuddyCheckinStatus = {
+  checkedIn: boolean;
+  outcome: WorkBuddyCheckin | null;
+};
 export const workbuddyCheckinStatus = () =>
-  call<Record<string, unknown>>("workbuddy_checkin_status");
+  call<WorkBuddyCheckinStatus>("workbuddy_checkin_status");
 
 export const workbuddySetAuth = (input: {
   accessToken: string;

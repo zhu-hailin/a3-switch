@@ -1,7 +1,8 @@
 //! Trae CN IDE gateway client: model catalog plus the raw chat SSE stream.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use axum::body::Bytes;
 use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 
@@ -135,6 +136,12 @@ impl GatewayConfig {
 pub struct Gateway {
     pub config: GatewayConfig,
     http: reqwest::Client,
+}
+
+pub struct ChatTiming {
+    pub request_bytes: usize,
+    pub sent_at: Instant,
+    pub headers_at: Instant,
 }
 
 impl Gateway {
@@ -350,11 +357,16 @@ impl Gateway {
     /// Open the raw chat SSE stream.
     pub async fn stream_chat(
         &self,
-        body: &Value,
+        body: Value,
         token: &str,
         user_id: &str,
-    ) -> Result<reqwest::Response, GatewayError> {
+    ) -> Result<(reqwest::Response, ChatTiming), GatewayError> {
+        let payload = serde_json::to_vec(&body)
+            .map(Bytes::from)
+            .map_err(|e| GatewayError::Other(format!("序列化上游请求失败: {e}")))?;
+        drop(body);
         let url = format!("{}{}", self.config.base_url, CHAT_PATH);
+        let sent_at = Instant::now();
         let resp = self
             .send_with_retry(|client| {
                 self.apply_headers(
@@ -364,9 +376,10 @@ impl Gateway {
                     "chat_v3",
                     "text/event-stream",
                 )
-                .json(body)
+                .body(payload.clone())
             })
             .await?;
+        let headers_at = Instant::now();
         let status = resp.status().as_u16();
         if status >= 400 {
             let text = resp.text().await.unwrap_or_default();
@@ -375,7 +388,14 @@ impl Gateway {
                 body: text.chars().take(400).collect(),
             });
         }
-        Ok(resp)
+        Ok((
+            resp,
+            ChatTiming {
+                request_bytes: payload.len(),
+                sent_at,
+                headers_at,
+            },
+        ))
     }
 }
 
@@ -572,9 +592,9 @@ pub fn config_source(entries: &[Value], config_name: &str) -> i64 {
 pub fn build_chat_body(
     config_name: &str,
     wire_name: &str,
-    messages: &[Value],
+    messages: Vec<Value>,
     config_source: i64,
-    extra: Option<&Map<String, Value>>,
+    extra: Map<String, Value>,
 ) -> (Value, String) {
     let sid = uuid::Uuid::new_v4().to_string();
     let mut body = Map::new();
@@ -584,14 +604,8 @@ pub fn build_chat_body(
     body.insert("conversation_id".into(), json!(sid));
     body.insert("session_id".into(), json!(sid));
     body.insert("stream".into(), json!(true));
-    body.insert("messages".into(), json!(messages));
-    if let Some(extra) = extra {
-        for (k, v) in extra {
-            if !v.is_null() {
-                body.insert(k.clone(), v.clone());
-            }
-        }
-    }
+    body.insert("messages".into(), Value::Array(messages));
+    body.extend(extra.into_iter().filter(|(_, value)| !value.is_null()));
     (Value::Object(body), sid)
 }
 
@@ -601,6 +615,13 @@ pub fn build_chat_body(
 pub struct SseEvent {
     pub event: String,
     pub data: Value,
+}
+
+impl SseEvent {
+    /// Read the original completion reason carried by a Trae `done` event.
+    pub(super) fn raw_finish_reason(&self) -> Option<&str> {
+        self.data.get("finish_reason").and_then(Value::as_str)
+    }
 }
 
 /// Split an SSE byte stream into (event, data) pairs.

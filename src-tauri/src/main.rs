@@ -5,6 +5,7 @@
 use std::os::windows::process::CommandExt;
 use std::sync::Arc;
 
+use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -18,7 +19,7 @@ use a3_switch_lib::relay::{
     config,
     gateway::{Gateway, GatewayConfig},
     server,
-    workbuddy::WorkBuddy,
+    workbuddy::{CheckinOutcome, WorkBuddy},
 };
 use config::{ApiKey, ConfigStore, ProviderConfig, RelayPrefs, Settings, SharedConfig};
 
@@ -33,6 +34,8 @@ pub struct AppState {
     /// Second upstream, always constructed so token refresh keeps working once
     /// the user pastes credentials; routes only mount when the provider is on.
     workbuddy: Arc<WorkBuddy>,
+    /// Serializes claims and remembers the day of this process's auto attempt.
+    workbuddy_auto_attempt: Mutex<Option<NaiveDate>>,
     /// Where `config.json` and the WorkBuddy credential file live.
     config_dir: std::path::PathBuf,
 }
@@ -377,40 +380,95 @@ async fn provider_usage(state: State<'_, AppState>) -> Result<serde_json::Value,
         .map_err(|e| e.to_string())
 }
 
-/// WorkBuddy's daily check-in state.
+fn checked_in_on<Tz: TimeZone>(provider: &ProviderConfig, now: &DateTime<Tz>) -> bool {
+    provider
+        .last_checkin_at
+        .as_deref()
+        .and_then(|stamp| DateTime::parse_from_rfc3339(stamp).ok())
+        .is_some_and(|stamp| stamp.with_timezone(&now.timezone()).date_naive() == now.date_naive())
+}
+
+fn workbuddy_auto_due<Tz: TimeZone>(
+    provider: &ProviderConfig,
+    last_attempt: Option<NaiveDate>,
+    now: &DateTime<Tz>,
+) -> bool {
+    provider.enabled
+        && provider.auto_checkin
+        && last_attempt != Some(now.date_naive())
+        && !checked_in_on(provider, now)
+}
+
+/// WorkBuddy's daily check-in state, based on a confirmed local claim.
 #[tauri::command]
 async fn workbuddy_checkin_status(
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
-    state
-        .workbuddy
-        .checkin_status()
-        .await
-        .map_err(|e| e.to_string())
+    let config = state.config.get().await;
+    let today = Local::now();
+    let provider = config
+        .providers
+        .iter()
+        .find(|p| p.id == "workbuddy" && checked_in_on(p, &today));
+    Ok(serde_json::json!({
+        "checkedIn": provider.is_some(),
+        "outcome": provider.and_then(|p| p.last_workbuddy_checkin.as_ref()),
+    }))
 }
 
 /// Claim WorkBuddy's daily credits and remember the attempt.
 #[tauri::command]
 async fn workbuddy_checkin_now(
     state: State<'_, AppState>,
-) -> Result<serde_json::Value, String> {
+) -> Result<CheckinOutcome, String> {
+    let _guard = state.workbuddy_auto_attempt.lock().await;
+    claim_workbuddy(&state, Local::now()).await
+}
+
+async fn claim_workbuddy(state: &AppState, now: DateTime<Local>) -> Result<CheckinOutcome, String> {
     let outcome = state
         .workbuddy
         .claim_checkin()
         .await
         .map_err(|e| e.to_string())?;
-    // Only a real grant advances the marker; a duplicate claim means the day
-    // was already counted, so re-stamping it keeps the scheduler quiet.
-    let stamp = chrono::Utc::now().to_rfc3339();
-    let _ = state
+    let stamp = now.with_timezone(&Utc).to_rfc3339();
+    state
         .config
         .update(|cfg| {
             if let Some(provider) = cfg.providers.iter_mut().find(|p| p.id == "workbuddy") {
+                let keep_previous = outcome.already
+                    && checked_in_on(provider, &now)
+                    && provider.last_workbuddy_checkin.is_some();
+                if !keep_previous {
+                    provider.last_workbuddy_checkin = Some(outcome.clone());
+                }
                 provider.last_checkin_at = Some(stamp);
             }
         })
-        .await;
-    serde_json::to_value(outcome).map_err(|e| e.to_string())
+        .await
+        .map_err(|e| format!("WorkBuddy 已签到，本机记录保存失败：{e}"))?;
+    Ok(outcome)
+}
+
+async fn auto_checkin_workbuddy(state: &AppState) {
+    let mut last_attempt = state.workbuddy_auto_attempt.lock().await;
+    let config = state.config.get().await;
+    let now = Local::now();
+    if !config.providers.iter().any(|p| {
+        p.id == "workbuddy" && workbuddy_auto_due(p, *last_attempt, &now)
+    })
+        || !state.workbuddy.configured().await
+    {
+        return;
+    }
+    *last_attempt = Some(now.date_naive());
+    match claim_workbuddy(state, now).await {
+        Ok(outcome) => relay::log::write(&format!(
+            "workbuddy auto checkin: credit={} streak={} already={} {}",
+            outcome.credit, outcome.streak_days, outcome.already, outcome.message
+        )),
+        Err(e) => relay::log::write(&format!("workbuddy auto checkin failed: {e}")),
+    }
 }
 
 /// Credential status for the second upstream, shaped like `CredentialInfo`.
@@ -454,11 +512,24 @@ async fn workbuddy_set_auth(
         enterprise_id: enterprise_id.unwrap_or_default().trim().to_string(),
         domain: domain.unwrap_or_default().trim().to_string(),
     };
-    state
-        .workbuddy
-        .store_auth(auth)
-        .await
-        .map_err(|e| e.to_string())?;
+    {
+        let mut last_attempt = state.workbuddy_auto_attempt.lock().await;
+        state
+            .workbuddy
+            .store_auth(auth)
+            .await
+            .map_err(|e| e.to_string())?;
+        *last_attempt = None;
+        state
+            .config
+            .update(|cfg| {
+                if let Some(provider) = cfg.providers.iter_mut().find(|p| p.id == "workbuddy") {
+                    provider.last_checkin_at = None;
+                    provider.last_workbuddy_checkin = None;
+                }
+            })
+            .await?;
+    }
     // A save that silently fails to authenticate is worse than no save, so the
     // model list is fetched right away and any error is returned to the caller.
     let models = state
@@ -736,6 +807,7 @@ pub fn run() {
                 store: Arc::new(CredentialStore::new()),
                 gateway: Arc::new(Gateway::new(GatewayConfig::from_env())),
                 workbuddy: Arc::new(WorkBuddy::new(&config_dir)),
+                workbuddy_auto_attempt: Mutex::new(None),
                 config_dir,
             });
             if let Some(window) = app.get_webview_window("main") {
@@ -819,11 +891,22 @@ pub fn run() {
                     }
                 });
             }
-            // Auto check-in: once per local day, per provider that opted in.
+            // WorkBuddy keeps checking while the app is in the tray, including after sleep.
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let state = handle.state::<AppState>();
+                loop {
+                    auto_checkin_workbuddy(&state).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                }
+            });
+
+            // Trae checks in at launch for providers that opted in.
             let opted_in: Vec<String> = snapshot
                 .providers
                 .iter()
-                .filter(|p| p.enabled && p.auto_checkin)
+                .filter(|p| p.id != "workbuddy" && p.enabled && p.auto_checkin)
                 .map(|p| p.id.clone())
                 .collect();
             if !opted_in.is_empty() {
@@ -838,46 +921,22 @@ pub fn run() {
                         else {
                             continue;
                         };
-                        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-                        if provider
-                            .last_checkin_at
-                            .as_deref()
-                            .map(|seen| seen.starts_with(&today))
-                            .unwrap_or(false)
-                        {
+                        if checked_in_on(&provider, &Local::now()) {
                             continue;
                         }
-                        // Each upstream has its own claim call and its own idea
-                        // of "already claimed"; only success re-stamps the day.
-                        let granted = if id == "workbuddy" {
-                            match state.workbuddy.claim_checkin().await {
-                                Ok(outcome) => {
-                                    relay::log::write(&format!(
-                                        "workbuddy auto checkin: credit={} streak={} already={} {}",
-                                        outcome.credit, outcome.streak_days, outcome.already, outcome.message
-                                    ));
-                                    true
+                        let granted = match state.store.get().await {
+                            Ok(cred) => {
+                                let ok = state
+                                    .gateway
+                                    .checkin_claim(&cred.token, &cred.user_id)
+                                    .await
+                                    .is_ok();
+                                if !ok {
+                                    relay::log::write("trae auto checkin failed");
                                 }
-                                Err(e) => {
-                                    relay::log::write(&format!("workbuddy auto checkin failed: {e}"));
-                                    false
-                                }
+                                ok
                             }
-                        } else {
-                            match state.store.get().await {
-                                Ok(cred) => {
-                                    let ok = state
-                                        .gateway
-                                        .checkin_claim(&cred.token, &cred.user_id)
-                                        .await
-                                        .is_ok();
-                                    if !ok {
-                                        relay::log::write("trae auto checkin failed");
-                                    }
-                                    ok
-                                }
-                                Err(_) => false,
-                            }
+                            Err(_) => false,
                         };
                         if granted {
                             let stamp = chrono::Utc::now().to_rfc3339();
@@ -930,4 +989,48 @@ pub fn run() {
 
 fn main() {
     run();
+}
+
+#[cfg(test)]
+mod checkin_tests {
+    use super::*;
+    use chrono::FixedOffset;
+
+    #[test]
+    fn saved_utc_checkin_is_compared_in_the_local_timezone() {
+        let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+        let now = tz.with_ymd_and_hms(2026, 12, 12, 0, 30, 0).unwrap();
+        let mut provider = ProviderConfig {
+            last_checkin_at: Some("2026-12-11T16:10:00+00:00".into()),
+            ..Default::default()
+        };
+        assert!(checked_in_on(&provider, &now));
+        provider.last_checkin_at = Some("2026-12-11T13:44:06+00:00".into());
+        assert!(!checked_in_on(&provider, &now));
+    }
+
+    #[test]
+    fn workbuddy_rechecks_at_midnight_and_respects_current_switches() {
+        let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+        let yesterday = tz.with_ymd_and_hms(2026, 12, 11, 23, 59, 0).unwrap();
+        let now = yesterday + chrono::Duration::minutes(2);
+        let attempted = Some(yesterday.date_naive());
+        let mut provider = ProviderConfig {
+            enabled: true,
+            auto_checkin: true,
+            last_checkin_at: Some("2026-12-11T13:44:06Z".into()),
+            ..Default::default()
+        };
+        assert!(!workbuddy_auto_due(&provider, attempted, &yesterday));
+        assert!(workbuddy_auto_due(&provider, attempted, &now));
+        assert!(!workbuddy_auto_due(&provider, Some(now.date_naive()), &now));
+        provider.enabled = false;
+        assert!(!workbuddy_auto_due(&provider, attempted, &now));
+        provider.enabled = true;
+        provider.auto_checkin = false;
+        assert!(!workbuddy_auto_due(&provider, attempted, &now));
+        provider.auto_checkin = true;
+        provider.last_checkin_at = Some("2026-12-11T16:00:10Z".into());
+        assert!(!workbuddy_auto_due(&provider, attempted, &now));
+    }
 }

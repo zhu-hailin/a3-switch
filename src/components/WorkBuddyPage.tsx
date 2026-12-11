@@ -1,10 +1,13 @@
-import { useState } from "react";
-import type {
-  ModelInfo,
-  ProviderConfig,
-  RelayStatus,
-  WorkBuddyCheckin,
-  WorkBuddyStatus,
+import { useEffect, useState } from "react";
+import {
+  inTauri,
+  workbuddyCheckinNow,
+  workbuddyCheckinStatus,
+  type ModelInfo,
+  type ProviderConfig,
+  type RelayStatus,
+  type WorkBuddyCheckinStatus,
+  type WorkBuddyStatus,
 } from "../bindings";
 import { ModelList } from "./ModelList";
 import { ProviderMark } from "./icons";
@@ -15,10 +18,8 @@ type Props = {
   wb: WorkBuddyStatus | null;
   models: ModelInfo[];
   busy: string | null;
-  lastCheckin: WorkBuddyCheckin | null;
   onToggleEnabled: (enabled: boolean) => void;
   onToggleCheckin: (enabled: boolean) => void;
-  onCheckinNow: () => Promise<WorkBuddyCheckin>;
   onSelectModels: (ids: string[]) => void;
   onSaveAuth: (input: {
     accessToken: string;
@@ -41,10 +42,8 @@ export function WorkBuddyPage({
   wb,
   models,
   busy,
-  lastCheckin,
   onToggleEnabled,
   onToggleCheckin,
-  onCheckinNow,
   onSelectModels,
   onSaveAuth,
 }: Props) {
@@ -62,6 +61,29 @@ export function WorkBuddyPage({
   const [failure, setFailure] = useState("");
   const [checkinBusy, setCheckinBusy] = useState(false);
   const [checkinNote, setCheckinNote] = useState("");
+  const [checkin, setCheckin] = useState<WorkBuddyCheckinStatus | null>(null);
+  const lastCheckin = checkin?.outcome;
+
+  useEffect(() => {
+    if (!inTauri() || checkinBusy) return;
+    let live = true;
+    let timer: number | undefined;
+    const sync = async () => {
+      try {
+        const result = await workbuddyCheckinStatus();
+        if (live) setCheckin(result);
+      } catch {
+        if (live) setCheckin(null);
+      } finally {
+        if (live) timer = window.setTimeout(() => void sync(), 3000);
+      }
+    };
+    void sync();
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
+  }, [checkinBusy]);
 
   const submit = async () => {
     setSaving(true);
@@ -86,12 +108,7 @@ export function WorkBuddyPage({
     setCheckinBusy(true);
     setCheckinNote("");
     try {
-      const outcome = await onCheckinNow();
-      setCheckinNote(
-        outcome.already
-          ? `今天已签到过（${outcome.message || "明天再来"}）`
-          : `签到成功：+${outcome.credit} 积分，连续 ${outcome.streakDays} 天`
-      );
+      await workbuddyCheckinNow();
     } catch (error) {
       setCheckinNote(String(error instanceof Error ? error.message : error));
     } finally {
@@ -148,11 +165,11 @@ export function WorkBuddyPage({
           <div className="settings-row">
             <dt>今日签到</dt>
             <dd>
-              {lastCheckin
-                ? lastCheckin.already
-                  ? <span className="muted">今天已签到过</span>
-                  : <span>签到成功 · +{lastCheckin.credit} 积分</span>
-                : <span className="muted">本次启动尚未签到</span>}
+              {checkin?.checkedIn
+                ? lastCheckin && !lastCheckin.already
+                  ? <span>签到成功 · +{lastCheckin.credit} 积分</span>
+                  : <span>今天已签到</span>
+                : <span className="muted">{checkin ? "今天尚未签到" : "签到状态待确认"}</span>}
             </dd>
           </div>
           <div className="settings-row">
@@ -166,7 +183,7 @@ export function WorkBuddyPage({
         </dl>
         {checkinNote ? <p className="notice">{checkinNote}</p> : null}
         <p className="muted">
-          开启后每次启动会在当天自动签到一次。签到接口本身不报告可靠状态，因此以实际领取结果为准。
+          开启后，应用启动时和托盘常驻跨日后会自动尝试签到。签到结果以服务端确认为准。
         </p>
       </section>
 
