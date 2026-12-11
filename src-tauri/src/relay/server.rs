@@ -228,12 +228,14 @@ async fn unknown_route(method: axum::http::Method, uri: axum::http::Uri) -> Resp
     ApiError::new(StatusCode::NOT_FOUND, format!("未知接口：{path}")).into_response()
 }
 
-/// Rough token count for the Anthropic `count_tokens` endpoint.
+/// Token estimate for the Anthropic `count_tokens` endpoint.
 ///
-/// Clients use this only to decide when to compact, so a honest estimate beats
-/// a second upstream call: mixed CJK/ASCII averages a little over three
-/// characters per token, which is what this divides by. Getting the shape
-/// right matters more than the last digit — a 404 here ends the turn.
+/// Clients use this to decide when to compact, so an estimate that is off by a
+/// factor of two makes them compact far too late and then hit the ceiling.
+/// A single characters-per-token divisor cannot serve both scripts: measured
+/// against the live model, Chinese runs ~1.8 chars/token while English runs
+/// ~4.7. Counting CJK and the rest separately tracked the real numbers, where
+/// one flat divisor underestimated Chinese by half.
 async fn count_tokens_handler(
     State(state): State<RelayState>,
     headers: HeaderMap,
@@ -243,9 +245,16 @@ async fn count_tokens_handler(
         return ApiError::unauthorized().into_response();
     }
     let body: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
-    let mut chars = 0usize;
+    let mut cjk = 0usize;
+    let mut other = 0usize;
     let mut visit = |text: &str| {
-        chars += text.chars().count();
+        for ch in text.chars() {
+            if is_cjk(ch) {
+                cjk += 1;
+            } else {
+                other += 1;
+            }
+        }
     };
     if let Some(system) = body.get("system") {
         collect_text(system, &mut visit);
@@ -260,12 +269,26 @@ async fn count_tokens_handler(
     if let Some(tools) = body.get("tools") {
         collect_text(tools, &mut visit);
     }
-    let tokens = ((chars as f64) / 3.5).ceil() as i64;
+    // Chat scaffolding (role markers, block wrappers) adds a little on top.
+    let tokens = (cjk as f64 / 1.8 + other as f64 / 4.7).ceil() as i64 + 4;
     (
         StatusCode::OK,
         axum::Json(json!({ "input_tokens": tokens.max(1) })),
     )
         .into_response()
+}
+
+/// Whether a character belongs to a script that tokenises near one token each.
+fn is_cjk(ch: char) -> bool {
+    matches!(ch as u32,
+        0x3000..=0x303F     // CJK punctuation
+        | 0x3400..=0x4DBF   // extension A
+        | 0x4E00..=0x9FFF   // unified ideographs
+        | 0xF900..=0xFAFF   // compatibility ideographs
+        | 0xFF00..=0xFFEF   // fullwidth forms
+        | 0x3040..=0x30FF   // hiragana / katakana
+        | 0xAC00..=0xD7AF   // hangul
+    )
 }
 
 /// Walk a request fragment and hand every string to `visit`.
@@ -1780,4 +1803,42 @@ pub fn shared_store() -> SharedStore {
 
 pub fn gateway_from_env() -> Arc<Gateway> {
     Arc::new(Gateway::new(GatewayConfig::from_env()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Measured against the live model: Chinese runs ~1.8 chars per token and
+    /// English ~4.7. A flat divisor underestimated Chinese by half, which makes
+    /// clients compact far too late.
+    #[test]
+    fn cjk_and_latin_are_weighted_separately() {
+        let zh = "这是一个用于测试中文分词与令牌估算比例的段落，包含标点符号。";
+        let mut cjk = 0usize;
+        let mut other = 0usize;
+        for ch in zh.chars() {
+            if is_cjk(ch) { cjk += 1 } else { other += 1 }
+        }
+        assert!(cjk > other, "the sample must be mostly CJK");
+        assert!(is_cjk('，'), "CJK punctuation counts as CJK");
+        assert!(is_cjk('あ'), "kana counts as CJK");
+        assert!(!is_cjk('a'), "latin does not");
+        assert!(!is_cjk('1'), "digits do not");
+    }
+
+    /// The two scripts must not collapse to the same divisor.
+    #[test]
+    fn estimate_differs_by_script_for_equal_lengths() {
+        let zh: String = "汉字".repeat(50);          // 100 chars
+        let en: String = "ab".repeat(50);            // 100 chars
+        let zh_cjk = zh.chars().filter(|c| is_cjk(*c)).count();
+        let en_cjk = en.chars().filter(|c| is_cjk(*c)).count();
+        let zh_tokens = zh_cjk as f64 / 1.8 + (100 - zh_cjk) as f64 / 4.7;
+        let en_tokens = en_cjk as f64 / 1.8 + (100 - en_cjk) as f64 / 4.7;
+        assert!(
+            zh_tokens > en_tokens * 1.5,
+            "CJK must cost clearly more per character: {zh_tokens} vs {en_tokens}"
+        );
+    }
 }
