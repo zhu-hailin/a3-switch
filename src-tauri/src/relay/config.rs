@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
+use super::effort::Effort;
 
 fn default_port() -> u16 {
     15722
@@ -68,8 +69,10 @@ pub struct ProviderConfig {
     pub last_workbuddy_checkin: Option<super::workbuddy::CheckinOutcome>,
     /// Free-form adapter settings (base URL, port, work dir, timeout...).
     pub options: serde_json::Value,
-    /// Model ids the user ticked for this provider.
+    /// Bare ids listed for clients. Existing empty selections mean all.
     pub selected_models: Vec<String>,
+    /// Distinguish an explicit "hide all" from the original empty default.
+    pub models_hidden: bool,
 }
 
 impl Default for ProviderConfig {
@@ -83,6 +86,7 @@ impl Default for ProviderConfig {
             last_workbuddy_checkin: None,
             options: serde_json::json!({}),
             selected_models: Vec::new(),
+            models_hidden: false,
         }
     }
 }
@@ -90,6 +94,7 @@ impl Default for ProviderConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
+    pub reasoning_effort: Effort,
     pub theme: String,
     pub language: String,
     pub launch_at_startup: bool,
@@ -100,6 +105,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            reasoning_effort: Effort::Auto,
             theme: default_theme(),
             language: default_language(),
             launch_at_startup: false,
@@ -134,8 +140,7 @@ impl Default for AppConfig {
                     }),
                     ..Default::default()
                 },
-                // Off until credentials are pasted in; enabling it mounts the
-                // `/wb/v1` routes on the same listener.
+                // Route requests only after the user enables the provider.
                 ProviderConfig {
                     id: "workbuddy".into(),
                     name: "WorkBuddy".into(),
@@ -193,6 +198,23 @@ impl ConfigStore {
     pub async fn has_access_key(&self, matches: impl Fn(&str) -> bool) -> bool {
         let config = self.inner.lock().await;
         config.keys.iter().any(|item| matches(&item.key))
+    }
+
+    pub async fn provider_enabled(&self, id: &str) -> bool {
+        let config = self.inner.lock().await;
+        config.providers.iter().any(|p| p.id == id && p.enabled)
+    }
+
+    pub async fn reasoning_effort(&self) -> Effort {
+        self.inner.lock().await.settings.reasoning_effort
+    }
+
+    /// Model discovery is a display preference, independent of chat routing.
+    pub async fn model_selection(&self, id: &str) -> Option<Vec<String>> {
+        let config = self.inner.lock().await;
+        config.providers.iter()
+            .find(|p| p.id == id && p.enabled && !p.models_hidden)
+            .map(|p| p.selected_models.clone())
     }
 
     /// Apply a mutation and persist the result.

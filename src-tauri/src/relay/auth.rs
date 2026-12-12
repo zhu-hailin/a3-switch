@@ -367,6 +367,17 @@ impl Default for CredentialStore {
 }
 
 impl CredentialStore {
+    #[cfg(test)]
+    pub(super) fn test_store() -> Self {
+        Self {
+            inner: Mutex::new(Some(Credential {
+                token: "local-test".into(),
+                ..Credential::default()
+            })),
+            ..Self::new()
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(None),

@@ -1,17 +1,17 @@
+import type { ReactNode } from "react";
 import type {
   CredentialInfo,
-  ModelInfo,
   ProviderConfig,
   RelayStatus,
 } from "../bindings";
 import type { CheckinView, UsageView } from "../App";
-import { ModelList } from "./ModelList";
+import { ProviderActivity } from "./ProviderActivity";
 import { ProviderMark } from "./icons";
 
 type Props = {
   provider: ProviderConfig;
   credential: CredentialInfo | null;
-  models: ModelInfo[];
+  modelList: ReactNode;
   status: RelayStatus | null;
   busy: string | null;
   checkin: CheckinView | null;
@@ -20,7 +20,6 @@ type Props = {
   onToggleEnabled: (enabled: boolean) => void;
   onToggleCheckin: (enabled: boolean) => void;
   onCheckinNow: () => void;
-  onSelectModels: (ids: string[]) => void;
 };
 
 function expiry(value: string | null | undefined) {
@@ -48,7 +47,7 @@ function money(value: number) {
 export function ProviderPage({
   provider,
   credential,
-  models,
+  modelList,
   status,
   busy,
   checkin,
@@ -57,7 +56,6 @@ export function ProviderPage({
   onToggleEnabled,
   onToggleCheckin,
   onCheckinNow,
-  onSelectModels,
 }: Props) {
   const providerTitle = (
     <div className="page-title">
@@ -70,7 +68,11 @@ export function ProviderPage({
     const host = status?.bind === "0.0.0.0" ? "127.0.0.1" : status?.bind;
     return (
       <div className="page-content">
-        <header className="page-heading">{providerTitle}</header>
+        <div className="provider-intro">
+          <header className="page-heading">{providerTitle}</header>
+          <ProviderActivity provider={provider.id} enabled={provider.enabled}
+            running={!!status?.running} connected={false} />
+        </div>
         <section className="section" aria-labelledby="connection-title">
           <div className="section-heading">
             <h2 id="connection-title">连接状态</h2>
@@ -100,6 +102,7 @@ export function ProviderPage({
 
   return (
     <div className="page-content">
+      <div className="provider-intro">
       <header className="page-heading">
         {providerTitle}
         <div className="page-switches">
@@ -127,6 +130,9 @@ export function ProviderPage({
           </label>
         </div>
       </header>
+      <ProviderActivity provider={provider.id} enabled={provider.enabled}
+        running={!!status?.running} connected={credential.userIdPresent} />
+      </div>
 
       <section className="section" aria-labelledby="account-title">
         <div className="section-heading">
@@ -165,7 +171,7 @@ export function ProviderPage({
             <dt>本机接口</dt>
             <dd>
               {status?.running ? (
-                <code>127.0.0.1:{status.port}</code>
+                <code>http://127.0.0.1:{status.port}/v1</code>
               ) : (
                 "服务已停止"
               )}
@@ -231,15 +237,7 @@ export function ProviderPage({
         </dl>
       </section>
 
-      <section className="section" aria-labelledby="models-title">
-        <ModelList
-          models={models}
-          selectedIds={provider.selectedModels}
-          onSelect={onSelectModels}
-          disabled={busy === "models"}
-          provider={provider.name}
-        />
-      </section>
+      {modelList}
     </div>
   );
 }

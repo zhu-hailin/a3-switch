@@ -33,7 +33,7 @@ export function ProviderMark({ id, size = 22 }: { id: string; size?: number }) {
   return <Box size={size} aria-hidden="true" />;
 }
 
-/** Windows file-manager path for a provider's credential file. */
+/** Stable labels used by the relay, independent of a display name override. */
 export function providerLabel(id: string) {
   if (id === "trae") return "Trae";
   if (id === "workbuddy") return "WorkBuddy";

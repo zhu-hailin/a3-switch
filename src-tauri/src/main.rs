@@ -1,6 +1,8 @@
 //! A3Switch desktop commands and local configuration.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod update;
+
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::sync::Arc;
@@ -25,30 +27,22 @@ use config::{ApiKey, ConfigStore, ProviderConfig, RelayPrefs, Settings, SharedCo
 
 pub struct AppState {
     config: SharedConfig,
+    activity: relay::activity::Activity,
     relay: Mutex<Option<RelayHandle>>,
     relay_key: Mutex<String>,
     /// Trae credential source (local storage + ExchangeToken refresh).
     store: Arc<CredentialStore>,
     /// Trae IDE gateway client (catalog + raw chat SSE).
     gateway: Arc<Gateway>,
-    /// Second upstream, always constructed so token refresh keeps working once
-    /// the user pastes credentials; routes only mount when the provider is on.
+    catalog: Arc<server::Catalog>,
+    /// The relay checks the current provider setting for each request.
     workbuddy: Arc<WorkBuddy>,
     /// Serializes claims and remembers the day of this process's auto attempt.
     workbuddy_auto_attempt: Mutex<Option<NaiveDate>>,
-    /// Where `config.json` and the WorkBuddy credential file live.
-    config_dir: std::path::PathBuf,
-}
-
-/// Build the WorkBuddy client and decide whether it participates in routing.
-fn workbuddy_for(config: &config::AppConfig, dir: &std::path::Path) -> Option<Arc<WorkBuddy>> {
-    if !config.providers.iter().any(|p| p.id == "workbuddy" && p.enabled) {
-        return None;
-    }
-    Some(Arc::new(WorkBuddy::new(dir)))
 }
 
 struct RelayHandle {
+    state: server::RelayState,
     port: u16,
     bind: String,
     shutdown: Option<oneshot::Sender<()>>,
@@ -70,8 +64,12 @@ pub struct RelayStatus {
 #[serde(rename_all = "camelCase")]
 pub struct ModelInfo {
     id: String,
+    client_id: String,
+    provider: &'static str,
     display: String,
     context_window: Option<i64>,
+    context_source: &'static str,
+    supported_efforts: Option<Vec<relay::effort::Effort>>,
     max_output_tokens: Option<i64>,
     supports_max_profile: bool,
 }
@@ -131,6 +129,7 @@ pub struct RelayPrefsPatch {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SettingsPatch {
+    reasoning_effort: Option<relay::effort::Effort>,
     theme: Option<String>,
     language: Option<String>,
     launch_at_startup: Option<bool>,
@@ -145,11 +144,15 @@ pub struct ProviderPatch {
     auto_checkin: Option<bool>,
     options: Option<serde_json::Value>,
     selected_models: Option<Vec<String>>,
+    models_hidden: Option<bool>,
 }
 
 // --- helpers -----------------------------------------------------------------
 
-fn lan_addresses(port: u16) -> Vec<String> {
+fn lan_addresses(bind: &str, port: u16) -> Vec<String> {
+    if bind != "0.0.0.0" {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut command = std::process::Command::new("ipconfig");
     #[cfg(windows)]
@@ -198,7 +201,7 @@ async fn relay_status(state: State<'_, AppState>) -> Result<RelayStatus, String>
             port: handle.port,
             bind: handle.bind.clone(),
             key,
-            lan_addresses: lan_addresses(handle.port),
+            lan_addresses: lan_addresses(&handle.bind, handle.port),
         }),
         None => {
             let prefs = state.config.get().await.relay;
@@ -230,6 +233,11 @@ async fn relay_start(
         .map(|b| b.trim().to_string())
         .filter(|b| !b.is_empty())
         .unwrap_or(prefs.bind);
+    // Bind before publishing a running handle or persisting a new key.
+    let listener = tokio::net::TcpListener::bind((bind.as_str(), port))
+        .await
+        .map_err(|e| format!("启动失败，无法监听 {bind}:{port}（{e}）。"))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let relay_key = match key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
         Some(k) => {
             state.config.update(|cfg| cfg.relay.key = k.clone()).await?;
@@ -250,35 +258,47 @@ async fn relay_start(
         }
     };
     let (tx, rx) = oneshot::channel();
-    let workbuddy = workbuddy_for(&state.config.get().await, &state.config_dir);
-    let runner = server::serve(
-        bind.clone(),
-        port,
+    let relay_state = server::RelayState::new(
         relay_key.clone(),
-        state.gateway.clone(),
-        state.store.clone(),
+        state.catalog.clone(),
         Some(state.config.clone()),
-        workbuddy,
-        rx,
+        Some(state.workbuddy.clone()),
+        state.activity.clone(),
     );
+    let runner = server::serve(listener, relay_state.clone(), rx);
     *state.relay_key.lock().await = relay_key.clone();
     tokio::spawn(async move {
         if let Err(e) = runner.await {
-            eprintln!("relay server exited: {}", e.message);
+            relay::log::write(&format!("relay server exited: {}", e.message));
         }
     });
     *guard = Some(RelayHandle {
+        state: relay_state,
         port,
         bind: bind.clone(),
         shutdown: Some(tx),
     });
+    drop(guard);
     Ok(RelayStatus {
         running: true,
         port,
+        lan_addresses: lan_addresses(&bind, port),
         bind,
         key: relay_key,
-        lan_addresses: lan_addresses(port),
     })
+}
+
+#[tauri::command]
+async fn relay_activity(state: State<'_, AppState>, after: Option<u64>) -> Result<relay::activity::Snapshot, String> {
+    Ok(state.activity.snapshot(after).await)
+}
+
+#[tauri::command]
+async fn test_model(state: State<'_, AppState>, model: String) -> Result<server::ProbeResult, String> {
+    let relay = state.relay.lock().await.as_ref()
+        .map(|handle| handle.state.clone())
+        .ok_or("请先启动转接服务。")?;
+    server::probe_model(relay, &model).await
 }
 
 #[tauri::command]
@@ -293,40 +313,23 @@ async fn relay_stop(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn list_models(state: State<'_, AppState>) -> Result<Vec<ModelInfo>, String> {
-    let cred = state.store.get().await.map_err(|e| e.to_string())?;
-    let entries = state
-        .gateway
-        .fetch_catalog(&cred.token, &cred.user_id, "chat_v3")
-        .await
-        .map_err(|e| e.to_string())?;
-    let models = relay::gateway::visible_models(&entries, state.gateway.config.context_profile);
-    Ok(models
-        .into_iter()
-        .map(|m| {
-            let supports_max = entries.iter().any(|e| {
-                e.get("config_name").and_then(|v| v.as_str()) == Some(m.config_name.as_str())
-                    && e.get("model_detail_list")
-                        .and_then(|v| v.as_array())
-                        .map(|list| {
-                            list.iter().any(|d| {
-                                d.get("model_name")
-                                    .and_then(|v| v.as_str())
-                                    .map(|w| w.ends_with("__max"))
-                                    .unwrap_or(false)
-                            })
-                        })
-                        .unwrap_or(false)
-            });
-            ModelInfo {
-                id: m.config_name,
-                display: m.display,
-                context_window: m.context,
-                max_output_tokens: m.max_output,
-                supports_max_profile: supports_max,
-            }
-        })
-        .collect())
+async fn list_models(state: State<'_, AppState>, force: Option<bool>) -> Result<Vec<ModelInfo>, String> {
+    let snapshot = if force.unwrap_or(false) {
+        state.catalog.reload().await
+    } else {
+        state.catalog.snapshot().await
+    }.map_err(|e| e.message)?;
+    Ok(snapshot.models.iter().map(|m| ModelInfo {
+        id: m.config_name.clone(),
+        client_id: server::model_id(&m.config_name, "trae"),
+        provider: "trae",
+        display: m.display.clone(),
+        context_window: m.context,
+        context_source: m.context_source,
+        supported_efforts: m.efforts.clone(),
+        max_output_tokens: m.max_output,
+        supports_max_profile: snapshot.supports_max(&m.config_name),
+    }).collect())
 }
 
 #[tauri::command]
@@ -542,21 +545,25 @@ async fn workbuddy_set_auth(
 
 /// Model list for the second upstream (empty when unconfigured).
 #[tauri::command]
-async fn workbuddy_models(state: State<'_, AppState>) -> Result<Vec<ModelInfo>, String> {
+async fn workbuddy_models(state: State<'_, AppState>, force: Option<bool>) -> Result<Vec<ModelInfo>, String> {
     if !state.workbuddy.configured().await {
         return Ok(Vec::new());
     }
     let models = state
         .workbuddy
-        .models(false)
+        .models(force.unwrap_or(false))
         .await
         .map_err(|e| e.to_string())?;
     Ok(models
         .into_iter()
         .map(|m| ModelInfo {
+            client_id: server::model_id(&m.config_name, "workbuddy"),
+            provider: "workbuddy",
             id: m.config_name,
             display: m.display,
             context_window: m.context,
+            context_source: m.context_source,
+            supported_efforts: m.efforts,
             max_output_tokens: m.max_output,
             supports_max_profile: false,
         })
@@ -623,6 +630,9 @@ async fn settings_update(
         .update(|cfg| {
             if let Some(theme) = patch.theme {
                 cfg.settings.theme = theme;
+            }
+            if let Some(effort) = patch.reasoning_effort {
+                cfg.settings.reasoning_effort = effort;
             }
             if let Some(language) = patch.language {
                 cfg.settings.language = language;
@@ -716,6 +726,7 @@ async fn provider_update(
                 provider.options = options;
             }
             if let Some(models) = patch.selected_models {
+                provider.models_hidden = models.is_empty() && patch.models_hidden.unwrap_or(false);
                 provider.selected_models = models;
             }
             Ok(provider.clone())
@@ -769,6 +780,7 @@ pub fn run() {
         .init();
 
     tauri::Builder::default()
+        .manage(update::Updates::default())
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             if !args.iter().any(|arg| arg == "--background") {
                 show_main(app);
@@ -800,15 +812,19 @@ pub fn run() {
             let theme = snapshot.settings.theme.clone();
             let auto_start = snapshot.relay.start_on_launch;
             let silent_start = snapshot.settings.silent_start;
+            let store = Arc::new(CredentialStore::new());
+            let gateway = Arc::new(Gateway::new(GatewayConfig::from_env()));
+            let catalog = server::Catalog::new(gateway.clone(), store.clone());
             app.manage(AppState {
                 config,
+                activity: relay::activity::Activity::default(),
                 relay: Mutex::new(None),
                 relay_key: Mutex::new(String::new()),
-                store: Arc::new(CredentialStore::new()),
-                gateway: Arc::new(Gateway::new(GatewayConfig::from_env())),
+                store,
+                gateway,
+                catalog,
                 workbuddy: Arc::new(WorkBuddy::new(&config_dir)),
                 workbuddy_auto_attempt: Mutex::new(None),
-                config_dir,
             });
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_title("A3Switch");
@@ -851,43 +867,8 @@ pub fn run() {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let state = handle.state::<AppState>();
-                    let prefs = state.config.get().await.relay;
-                    let key = if prefs.key.trim().is_empty() {
-                        let generated = uuid::Uuid::new_v4().simple().to_string();
-                        let value = generated.clone();
-                        if state
-                            .config
-                            .update(|cfg| cfg.relay.key = value)
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                        generated
-                    } else {
-                        prefs.key.clone()
-                    };
-                    let (tx, rx) = oneshot::channel();
-                    let workbuddy =
-                        workbuddy_for(&state.config.get().await, &state.config_dir);
-                    let runner = server::serve(
-                        prefs.bind.clone(),
-                        prefs.port,
-                        key.clone(),
-                        state.gateway.clone(),
-                        state.store.clone(),
-                        Some(state.config.clone()),
-                        workbuddy,
-                        rx,
-                    );
-                    *state.relay_key.lock().await = key;
-                    *state.relay.lock().await = Some(RelayHandle {
-                        port: prefs.port,
-                        bind: prefs.bind,
-                        shutdown: Some(tx),
-                    });
-                    if let Err(error) = runner.await {
-                        eprintln!("relay server exited: {}", error.message);
+                    if let Err(error) = relay_start(state, None, None, None).await {
+                        relay::log::write(&format!("relay auto-start failed: {error}"));
                     }
                 });
             }
@@ -958,8 +939,14 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            update::check_update,
+            update::download_update,
+            update::open_releases,
+            update::open_update_folder,
             relay_status,
             relay_start,
+            relay_activity,
+            test_model,
             relay_stop,
             list_models,
             credential_info,

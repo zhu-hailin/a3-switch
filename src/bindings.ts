@@ -21,10 +21,15 @@ export type RelayStatus = {
 };
 
 export type ModelInfo = {
+  /** Raw config id for saved selections and provider-qualified id for clients. */
   id: string;
+  clientId: string;
+  provider: string;
   display: string;
   /** Context window of the wire profile in use (tokens). */
   contextWindow: number | null;
+  contextSource: "catalog" | "workbuddy" | "reference";
+  supportedEfforts: ReasoningEffort[] | null;
   maxOutputTokens: number | null;
   /** True when the catalog offers a `__max` profile for this model. */
   supportsMaxProfile: boolean;
@@ -64,7 +69,10 @@ export type RelayPrefs = {
   startOnLaunch: boolean;
 };
 
+export type ReasoningEffort = "auto" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
 export type Settings = {
+  reasoningEffort: ReasoningEffort;
   theme: string;
   language: string;
   launchAtStartup: boolean;
@@ -82,6 +90,7 @@ export type ProviderConfig = {
   options: Record<string, unknown>;
   /** Model ids ticked in the UI. */
   selectedModels: string[];
+  modelsHidden: boolean;
 };
 
 export type AppConfig = {
@@ -123,7 +132,26 @@ export const relayStart = (opts?: { port?: number; bind?: string; key?: string }
 
 export const relayStop = () => call<void>("relay_stop");
 
-export const listModels = () => call<ModelInfo[]>("list_models");
+export type ActiveRequest = {
+  id: number;
+  provider: string;
+  model: string;
+  effort: ReasoningEffort | "light" | "extra_high" | null;
+  streaming: boolean;
+};
+
+export const relayActivity = (after: number | null) =>
+  call<{ revision: number; requests: ActiveRequest[] }>("relay_activity", { after });
+
+export type ProbeResult = {
+  firstTextMs: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+};
+
+export const testModel = (model: string) => call<ProbeResult>("test_model", { model });
+
+export const listModels = (force = false) => call<ModelInfo[]>("list_models", { force });
 
 export const credentialInfo = () => call<CredentialInfo | null>("credential_info");
 
@@ -142,7 +170,7 @@ export type WorkBuddyStatus = {
 };
 
 export const workbuddyStatus = () => call<WorkBuddyStatus>("workbuddy_status");
-export const workbuddyModels = () => call<ModelInfo[]>("workbuddy_models");
+export const workbuddyModels = (force = false) => call<ModelInfo[]>("workbuddy_models", { force });
 
 export type WorkBuddyCheckin = {
   credit: number;
@@ -203,3 +231,17 @@ export const providerUpdate = (
 ) => call<ProviderConfig>("provider_update", { id, patch });
 
 export const appInfo = () => call<AppInfo>("app_info");
+
+export type Release = {
+  tag: string;
+  prerelease: boolean;
+  publishedAt: string;
+  notes: string;
+  comparison: "newer" | "same" | "older";
+  asset: { id: number; name: string; size: number; digest: string | null };
+};
+
+export const checkUpdate = () => call<Release>("check_update");
+export const downloadUpdate = (id: number) => call<string>("download_update", { id });
+export const openReleases = () => call<void>("open_releases");
+export const openUpdateFolder = () => call<void>("open_update_folder");

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { RefreshCw } from "lucide-react";
 import {
   appInfo,
   checkinNow,
@@ -25,12 +26,15 @@ import {
   type ModelInfo,
   type RelayPrefs,
   type RelayStatus,
+  type Settings,
   type WorkBuddyStatus,
 } from "./bindings";
 import { OverviewPage } from "./components/OverviewPage";
+import { ModelList, type ModelSelection } from "./components/ModelList";
 import { ProviderPage } from "./components/ProviderPage";
 import { SettingsPage, type Theme } from "./components/SettingsPage";
-import { Sidebar } from "./components/Sidebar";
+import { Sidebar, isSettingsPage } from "./components/Sidebar";
+import { UpdatePage, useUpdates } from "./components/UpdatePage";
 import { WorkBuddyPage } from "./components/WorkBuddyPage";
 import {
   createPreviewKey,
@@ -38,6 +42,8 @@ import {
   demoCredential,
   demoModels,
   demoStatus,
+  demoWb,
+  demoWbModels,
 } from "./demo";
 
 const previewThemeKey = "a3switch.preview.theme";
@@ -80,6 +86,8 @@ function parseUsage(raw: Record<string, unknown>): UsageView {
 
 export default function App() {
   const demo = !inTauri();
+  const updates = useUpdates();
+  const returnTo = useRef("overview");
 
   const [status, setStatus] = useState<RelayStatus | null>(demo ? demoStatus : null);
   const [config, setConfig] = useState<AppConfig | null>(demo ? demoConfig : null);
@@ -99,8 +107,11 @@ export default function App() {
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [checkin, setCheckin] = useState<CheckinView | null>(null);
   const [usage, setUsage] = useState<UsageView | null>(null);
-  const [wb, setWb] = useState<WorkBuddyStatus | null>(null);
-  const [wbModels, setWbModels] = useState<ModelInfo[]>([]);
+  const [wb, setWb] = useState<WorkBuddyStatus | null>(demo ? demoWb : null);
+  const [wbModels, setWbModels] = useState<ModelInfo[]>(demo ? demoWbModels : []);
+  const allModels = useMemo(() => [...models, ...wbModels].sort(
+    (a, b) => a.id.localeCompare(b.id) || a.provider.localeCompare(b.provider)
+  ), [models, wbModels]);
   const savedTheme = config?.settings.theme === "dark" ? "dark" : "light";
   const theme = pendingTheme ?? (demo ? previewTheme : savedTheme);
 
@@ -134,13 +145,14 @@ export default function App() {
 
   /** Keep the hash in step so a view can be linked and reloaded. */
   const open = useCallback((target: string) => {
+    if (isSettingsPage(target) && !isSettingsPage(current)) returnTo.current = current;
     setCurrent(target);
     try {
       window.history.replaceState(null, "", `#${target}`);
     } catch {
       /* the Tauri window may not expose history state; the view still changes */
     }
-  }, []);
+  }, [current]);
 
   const refresh = useCallback(async () => {
     const [nextStatus, nextConfig] = await Promise.all([relayStatus(), configGet()]);
@@ -169,7 +181,7 @@ export default function App() {
     try {
       const status = await workbuddyStatus();
       setWb(status);
-      if (status.configured) {
+      if (status.configured && !status.failure) {
         setWbModels(await workbuddyModels());
       } else {
         setWbModels([]);
@@ -263,11 +275,11 @@ export default function App() {
     }
   };
 
-  const saveSilentStart = async (silentStart: boolean) => {
+  const saveSettings = async (patch: Partial<Settings>) => {
     setBusy("settings");
     setError(null);
     try {
-      const settings = await settingsUpdate({ silentStart });
+      const settings = demo && config ? { ...config.settings, ...patch } : await settingsUpdate(patch);
       setConfig((previous) => (previous ? { ...previous, settings } : previous));
     } catch (e) {
       setError(message(e));
@@ -339,30 +351,60 @@ export default function App() {
       : previous);
   }
 
-  const setSelectedModels = async (id: string, ids: string[]) => {
-    // Optimistic: the list is the thing being clicked, so it should move now.
-    setConfig((prev) =>
-      prev
-        ? {
-            ...prev,
-            providers: prev.providers.map((p) =>
-              p.id === id ? { ...p, selectedModels: ids } : p
-            ),
-          }
-        : prev
-    );
+  const setSelectedModels = useCallback(async (changes: ModelSelection[]) => {
+    setBusy("models");
     setError(null);
     try {
-      await providerUpdate(id, { selectedModels: ids });
+      if (!demo) {
+        await Promise.all(changes.map(({ id, ...patch }) => providerUpdate(id, patch)));
+      }
+      setConfig(prev => prev && {
+        ...prev,
+        providers: prev.providers.map(p => {
+          const change = changes.find(c => c.id === p.id);
+          return change ? { ...p, ...change } : p;
+        }),
+      });
     } catch (e) {
-      setError(message(e));
+      setError("保存模型选择失败。" + message(e));
       await refresh().catch(() => undefined);
+    } finally {
+      setBusy(null);
     }
-  };
+  }, [demo, refresh]);
+
+  async function refreshModels() {
+    setBusy("refreshModels");
+    setError(null);
+    try {
+      const [trae, workbuddy] = await Promise.allSettled([
+        listModels(true), workbuddyModels(true),
+      ]);
+      const failures: string[] = [];
+      if (trae.status === "fulfilled") {
+        setModels(trae.value);
+      } else {
+        failures.push("Trae 刷新失败。" + message(trae.reason));
+      }
+      if (workbuddy.status === "fulfilled") {
+        setWbModels(workbuddy.value);
+        setWb(prev => prev && { ...prev, models: workbuddy.value.length, failure: null });
+      } else {
+        failures.push("WorkBuddy 刷新失败。" + message(workbuddy.reason));
+      }
+      if (failures.length) setError(failures.join(" "));
+    } finally {
+      setBusy(null);
+    }
+  }
 
   const provider = config?.providers.find((p) => p.id === current) ?? null;
   const providers = config?.providers ?? [];
-  const page = current === "settings" ? "settings" : provider?.id ?? "overview";
+  const page = isSettingsPage(current) ? current : provider?.id ?? "overview";
+  const providerList = provider && (
+    <ModelList models={provider.id === "workbuddy" ? wbModels : models}
+      providers={providers} running={!!status?.running} onManage={open} />
+  );
 
   return (
     <div className="shell">
@@ -370,6 +412,7 @@ export default function App() {
         providers={providers}
         current={page}
         onSelect={open}
+        onBack={() => open(returnTo.current)}
         demo={demo}
       />
 
@@ -378,44 +421,60 @@ export default function App() {
           {error && <div className="notice" role="alert">{error}</div>}
           {!ready ? (
             <p className="empty" role="status">正在读取本机状态…</p>
-          ) : page === "settings" ? (
+          ) : page === "models" ? (
+            <div className="page-content model-settings">
+              <header className="page-heading">
+                <h1>管理模型</h1>
+                <button type="button" className="button" disabled={demo || busy !== null}
+                  onClick={() => void refreshModels()}>
+                  <RefreshCw size={14} aria-hidden="true" />
+                  {busy === "refreshModels" ? "刷新中…" : "刷新列表"}
+                </button>
+              </header>
+              <p className="muted">勾选的模型会显示在客户端列表中。取消勾选后，已有会话仍可使用。</p>
+              <ModelList models={allModels} providers={providers} running={!!status?.running}
+                saving={busy !== null} onChange={setSelectedModels} />
+            </div>
+          ) : page === "updates" ? (
+            <UpdatePage appInfo={info} updates={updates} demo={demo} />
+          ) : page === "settings" || page === "relay" ? (
             <SettingsPage
+              page={page}
               demo={demo}
               theme={theme}
               onThemeChange={(next) => void changeTheme(next)}
               themeDisabled={pendingTheme !== null || (!demo && !config)}
               silentStart={config?.settings.silentStart ?? false}
-              onSilentStartChange={(value) => void saveSilentStart(value)}
-              silentBusy={busy === "settings"}
+              onSilentStartChange={(silentStart) => void saveSettings({ silentStart })}
+              reasoningEffort={config?.settings.reasoningEffort ?? "auto"}
+              onEffortChange={(reasoningEffort) => void saveSettings({ reasoningEffort })}
+              settingsBusy={busy === "settings"}
               relay={config?.relay ?? null}
               onPrefsChange={(patch) => void savePrefs(patch)}
+              onManageModels={() => open("models")}
               relayBusy={busy === "prefs"}
-              appInfo={
-                info ??
-                (demo
-                  ? { name: "A3Switch", version: "预览", platform: "browser" }
-                  : null)
-              }
+              version={info?.version}
+              updateBusy={updates.busy}
+              onCheckUpdate={() => { open("updates"); void updates.check(); }}
             />
           ) : provider && provider.id === "workbuddy" ? (
             <WorkBuddyPage
               provider={provider}
               status={status}
               wb={wb}
-              models={wbModels}
+              modelList={providerList}
               busy={busy}
               onToggleEnabled={(enabled) => void setProviderEnabled(provider.id, enabled)}
               onToggleCheckin={(autoCheckin) =>
                 void setProviderCheckin(provider.id, autoCheckin)
               }
-              onSelectModels={(ids) => void setSelectedModels(provider.id, ids)}
               onSaveAuth={saveWorkbuddyAuth}
             />
           ) : provider ? (
             <ProviderPage
               provider={provider}
               credential={credential}
-              models={models}
+              modelList={providerList}
               status={status}
               busy={busy}
               onToggleEnabled={(enabled) => void setProviderEnabled(provider.id, enabled)}
@@ -426,7 +485,6 @@ export default function App() {
               usage={usage}
               checkinBusy={busy === "checkin" || busy === "provider"}
               onCheckinNow={() => void runCheckin()}
-              onSelectModels={(ids) => void setSelectedModels(provider.id, ids)}
             />
           ) : (
             <OverviewPage

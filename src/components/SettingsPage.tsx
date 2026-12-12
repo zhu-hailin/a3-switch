@@ -1,36 +1,49 @@
 import { useEffect, useState } from "react";
-import { Moon, Sun } from "lucide-react";
-import type { AppInfo, RelayPrefs } from "../bindings";
+import { ChevronRight, Moon, Sun } from "lucide-react";
+import type { ReasoningEffort, RelayPrefs } from "../bindings";
+import { effortLabels } from "./effort";
 import { startupSet, startupStatus } from "../bindings";
 
 export type Theme = "light" | "dark";
 
 type Props = {
+  page: "settings" | "relay";
   demo: boolean;
   theme: Theme;
   onThemeChange: (theme: Theme) => void;
   themeDisabled: boolean;
   silentStart: boolean;
   onSilentStartChange: (enabled: boolean) => void;
-  silentBusy: boolean;
+  reasoningEffort: ReasoningEffort;
+  onEffortChange: (level: ReasoningEffort) => void;
+  settingsBusy: boolean;
   relay: RelayPrefs | null;
   onPrefsChange: (patch: Partial<RelayPrefs>) => void;
+  onManageModels: () => void;
   relayBusy: boolean;
-  appInfo: AppInfo | null;
+  version?: string;
+  updateBusy: boolean;
+  onCheckUpdate: () => void;
 };
 
 export function SettingsPage({
+  page,
   demo,
   theme,
   onThemeChange,
   themeDisabled,
   silentStart,
   onSilentStartChange,
-  silentBusy,
+  reasoningEffort,
+  onEffortChange,
+  settingsBusy,
   relay,
   onPrefsChange,
+  onManageModels,
   relayBusy,
-  appInfo,
+  version,
+  updateBusy,
+  onCheckUpdate,
 }: Props) {
   const [enabled, setEnabled] = useState<boolean | null>(demo ? false : null);
   const [saving, setSaving] = useState(false);
@@ -38,7 +51,7 @@ export function SettingsPage({
   const [port, setPort] = useState(String(relay?.port ?? 15722));
 
   useEffect(() => {
-    if (demo) return;
+    if (demo || page !== "settings") return;
     let active = true;
     void startupStatus()
       .then((value) => {
@@ -50,7 +63,7 @@ export function SettingsPage({
     return () => {
       active = false;
     };
-  }, [demo]);
+  }, [demo, page]);
 
   useEffect(() => {
     setPort(String(relay?.port ?? 15722));
@@ -82,12 +95,13 @@ export function SettingsPage({
   return (
     <div className="page-content">
       <header className="page-heading">
-        <h1>设置</h1>
+        <h1>{page === "settings" ? "通用设置" : "转接服务"}</h1>
       </header>
 
+      {page === "settings" ? (
       <section className="section" aria-labelledby="general-title">
         <div className="section-heading">
-          <h2 id="general-title">通用</h2>
+          <h2 id="general-title">启动与外观</h2>
         </div>
         <div className="settings-list">
           <label className="settings-row settings-control-row">
@@ -114,7 +128,7 @@ export function SettingsPage({
               className="switch"
               role="switch"
               checked={silentStart}
-              disabled={silentBusy}
+              disabled={settingsBusy}
               onChange={(event) => onSilentStartChange(event.target.checked)}
             />
           </label>
@@ -145,13 +159,49 @@ export function SettingsPage({
             </div>
           </div>
         </div>
+        <div className="settings-list settings-update">
+          <div className="settings-row settings-control-row">
+            <span>软件更新
+              <small className="settings-hint">{version ? "当前版本 " + version + " · " : ""}包含 GitHub 测试版</small>
+            </span>
+            <button type="button" className="button" disabled={demo || updateBusy} onClick={onCheckUpdate}>
+              检查更新
+            </button>
+          </div>
+        </div>
       </section>
-
+      ) : (
       <section className="section" aria-labelledby="relay-title">
         <div className="section-heading">
-          <h2 id="relay-title">转接服务</h2>
+          <h2 id="relay-title">模型与连接</h2>
         </div>
         <div className="settings-list">
+          <label className="settings-row settings-control-row">
+            <span>
+              思考深度
+              <small className="settings-hint">
+                {reasoningEffort === "auto" ? "客户端未指定时，使用模型默认档位"
+                  : reasoningEffort === "none" ? "不支持关闭的模型使用最低档"
+                  : "覆盖客户端设置，按模型支持的档位生效"}
+              </small>
+            </span>
+            <span className="effort-control">
+              {reasoningEffort !== "auto" && (
+                <span className="effort-meter" aria-hidden="true">
+                  {[0, 1, 2, 3, 4, 5].map(i => (
+                    <i key={i} style={{ height: 4 + 2 * i }}
+                      data-lit={i < Object.keys(effortLabels).indexOf(reasoningEffort) - 1} />
+                  ))}
+                </span>
+              )}
+              <select className="settings-input" aria-label="思考深度" value={reasoningEffort}
+                disabled={settingsBusy} onChange={event => onEffortChange(event.target.value as ReasoningEffort)}>
+                {Object.entries(effortLabels).map(([key, label]) => (
+                  <option key={key} value={key}>{key === "auto" ? label : `${label}（${key}）`}</option>
+                ))}
+              </select>
+            </span>
+          </label>
           <label className="settings-row settings-control-row">
             <span>
               端口
@@ -213,31 +263,15 @@ export function SettingsPage({
               {relay?.port ?? 15722}/v1
             </code>
           </div>
-        </div>
-      </section>
-
-      <section className="section" aria-labelledby="about-title">
-        <div className="section-heading">
-          <h2 id="about-title">关于</h2>
-        </div>
-        <div className="settings-list">
           <div className="settings-row settings-control-row">
-            <span>版本</span>
-            <code>{appInfo ? `${appInfo.name} ${appInfo.version}` : "—"}</code>
-          </div>
-          <div className="settings-row settings-control-row">
-            <span>平台</span>
-            <code>{appInfo?.platform ?? "—"}</code>
-          </div>
-          <div className="settings-row settings-control-row">
-            <span>
-              配置文件
-              <small className="settings-hint">修改后重启应用生效</small>
-            </span>
-            <code>%APPDATA%\com.a3switch.desktop.local\config.json</code>
+            <span>客户端模型</span>
+            <button type="button" className="button" onClick={onManageModels}>
+              管理模型 <ChevronRight size={14} aria-hidden="true" />
+            </button>
           </div>
         </div>
       </section>
+      )}
 
       {failure && (
         <p className="notice" role="alert">

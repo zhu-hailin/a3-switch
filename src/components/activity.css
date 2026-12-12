@@ -1,0 +1,128 @@
+[data-provider="trae"] {
+  --pixel: #146e46;
+  --pixel-bg: #ecf8f1;
+  --pixel-spark: #c67212;
+}
+
+[data-provider="workbuddy"] {
+  --pixel: #086988;
+  --pixel-bg: #eaf6fa;
+  --pixel-spark: #a36313;
+}
+
+[data-theme="dark"] [data-provider="trae"] {
+  --pixel: #79e7a4;
+  --pixel-bg: #172f25;
+  --pixel-spark: #ffcc6b;
+}
+
+[data-theme="dark"] [data-provider="workbuddy"] {
+  --pixel: #7cd9f4;
+  --pixel-bg: #152d36;
+  --pixel-spark: #ffcc6b;
+}
+
+.provider-intro {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+
+.provider-traffic {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  min-height: 62px;
+  padding: 6px 16px;
+  background-color: var(--pixel-bg);
+  border: 1px solid color-mix(in srgb, var(--pixel) 24%, transparent);
+  color: var(--pixel);
+  border-radius: 8px;
+  transition: background-color var(--motion-surface), color var(--motion-surface);
+}
+
+.provider-traffic[data-phase="idle"] {
+  --pixel-bg: var(--subtle);
+  color: var(--secondary);
+  border-color: var(--line);
+}
+
+.traffic-summary {
+  min-width: 0;
+  font-size: 13px;
+}
+
+.traffic-summary strong { font-weight: 600; }
+.traffic-summary strong span {
+  margin-left: 10px;
+  color: var(--secondary);
+  font-weight: 400;
+  font-size: 12px;
+}
+.traffic-model {
+  display: flex;
+  align-items: baseline;
+  color: var(--ink);
+  font-size: 12px;
+}
+.traffic-model code {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.traffic-model span { flex: none; }
+
+.pixel-link {
+  width: 200px;
+  max-width: 42%;
+  flex: none;
+}
+
+.pixel-inset { fill: var(--pixel-bg); }
+.pixel-sleep { display: none; }
+.pixel-aerial, .pixel-stars { fill: var(--pixel-spark); }
+[data-phase="idle"] .pixel-link { opacity: .72; }
+[data-phase="idle"] .pixel-sleep { display: inline; }
+[data-phase="idle"] :is(.pixel-flight, .pixel-awake, .pixel-stars) { display: none; }
+[data-phase="idle"] .pixel-aerial { fill: currentColor; }
+[data-phase="waiting"] .pixel-flight { animation: packet 1.25s steps(18) infinite; }
+[data-phase="output"] .pixel-flight { animation: packet .8s steps(18) infinite reverse; }
+[data-phase="output"] .pixel-caret { animation: typing .95s steps(3) infinite; }
+[data-phase="output"] .pixel-bot { animation: bounce-bot .64s steps(2) infinite alternate; }
+[data-phase="waiting"] .pixel-stars { animation: spark .9s steps(2) infinite alternate; }
+
+.nav-item .traffic-signal {
+  margin-left: auto;
+  height: 16px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.traffic-signal i {
+  width: 3px;
+  height: 12px;
+  background: var(--pixel);
+  animation: signal .6s steps(3) infinite alternate;
+}
+.traffic-signal[data-phase="waiting"] i { animation-duration: 1.05s; }
+.traffic-signal i:nth-child(2) { animation-delay: -.32s; }
+.traffic-signal i:nth-child(3) { animation-delay: -.64s; }
+.traffic-signal i:nth-child(4) { animation-delay: -.96s; }
+
+@keyframes packet {
+  0% { transform: translateX(0); opacity: .35; }
+  12%, 88% { opacity: 1; }
+  100% { transform: translateX(36px); opacity: .35; }
+}
+@keyframes typing { to { transform: translateX(6px); } }
+@keyframes bounce-bot { to { transform: translateY(-2px); } }
+@keyframes spark { to { opacity: .15; } }
+@keyframes signal { to { height: 3px; } }
+
+@media (max-width: 600px) {
+  .provider-traffic { padding-inline: 10px; gap: 10px; }
+  .pixel-link { max-width: 33%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .provider-traffic *, .traffic-signal i { animation: none !important; }
+}
