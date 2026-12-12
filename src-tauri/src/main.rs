@@ -39,6 +39,7 @@ pub struct AppState {
     workbuddy: Arc<WorkBuddy>,
     /// Serializes claims and remembers the day of this process's auto attempt.
     workbuddy_auto_attempt: Mutex<Option<NaiveDate>>,
+    workbuddy_resume_error: Mutex<Option<String>>,
 }
 
 struct RelayHandle {
@@ -183,7 +184,7 @@ fn lan_addresses(bind: &str, port: u16) -> Vec<String> {
 fn key_view(key: &ApiKey) -> KeyView {
     KeyView {
         id: key.id.clone(),
-        name: key.name.clone(),
+        name: if key.legacy_scope.is_some() { format!("已停用 · {}", key.name) } else { key.name.clone() },
         masked: config::mask_key(&key.key),
         created_at: key.created_at.clone(),
     }
@@ -279,6 +280,17 @@ async fn relay_start(
         shutdown: Some(tx),
     });
     drop(guard);
+    // The listener is already running. A failed restoration must not take Trae down.
+    if state.config.provider_enabled("workbuddy").await
+        && !state.workbuddy.configured().await
+        && state.workbuddy.has_saved_auth()
+    {
+        let _attempt = state.workbuddy_auto_attempt.lock().await;
+        if !state.workbuddy.configured().await {
+            *state.workbuddy_resume_error.lock().await =
+                state.workbuddy.authorize().await.err().map(|e| e.to_string());
+        }
+    }
     Ok(RelayStatus {
         running: true,
         port,
@@ -402,20 +414,38 @@ fn workbuddy_auto_due<Tz: TimeZone>(
         && !checked_in_on(provider, now)
 }
 
-/// WorkBuddy's daily check-in state, based on a confirmed local claim.
+/// Regular UI polls read only local state. An explicit sync can recover a
+/// missing amount without issuing another claim.
 #[tauri::command]
 async fn workbuddy_checkin_status(
     state: State<'_, AppState>,
+    sync: Option<bool>,
 ) -> Result<serde_json::Value, String> {
+    // Serialize remote recovery with claims and account changes before taking
+    // the snapshot. The ordinary local poll does not wait for the network.
+    let _guard = if sync == Some(true) {
+        Some(state.workbuddy_auto_attempt.lock().await)
+    } else { None };
     let config = state.config.get().await;
     let today = Local::now();
     let provider = config
         .providers
         .iter()
         .find(|p| p.id == "workbuddy" && checked_in_on(p, &today));
+    let saved = provider.and_then(|p| p.last_workbuddy_checkin.as_ref());
+    if sync == Some(true) && !saved.is_some_and(|s| s.credit > 0)
+        && state.workbuddy.configured().await
+    {
+        if let Some(recovered) = state.workbuddy.checkin_status().await {
+            if today.date_naive() == Local::now().date_naive() {
+                let _ = remember_checkin(&state, today, &recovered).await;
+                return Ok(serde_json::json!({"checkedIn":true,"outcome":recovered}));
+            }
+        }
+    }
     Ok(serde_json::json!({
         "checkedIn": provider.is_some(),
-        "outcome": provider.and_then(|p| p.last_workbuddy_checkin.as_ref()),
+        "outcome": saved,
     }))
 }
 
@@ -434,6 +464,11 @@ async fn claim_workbuddy(state: &AppState, now: DateTime<Local>) -> Result<Check
         .claim_checkin()
         .await
         .map_err(|e| e.to_string())?;
+    remember_checkin(state, now, &outcome).await?;
+    Ok(outcome)
+}
+
+async fn remember_checkin(state: &AppState, now: DateTime<Local>, outcome: &CheckinOutcome) -> Result<(), String> {
     let stamp = now.with_timezone(&Utc).to_rfc3339();
     state
         .config
@@ -441,7 +476,7 @@ async fn claim_workbuddy(state: &AppState, now: DateTime<Local>) -> Result<Check
             if let Some(provider) = cfg.providers.iter_mut().find(|p| p.id == "workbuddy") {
                 let keep_previous = outcome.already
                     && checked_in_on(provider, &now)
-                    && provider.last_workbuddy_checkin.is_some();
+                    && provider.last_workbuddy_checkin.as_ref().is_some_and(|s| s.credit > 0);
                 if !keep_previous {
                     provider.last_workbuddy_checkin = Some(outcome.clone());
                 }
@@ -449,8 +484,7 @@ async fn claim_workbuddy(state: &AppState, now: DateTime<Local>) -> Result<Check
             }
         })
         .await
-        .map_err(|e| format!("WorkBuddy 已签到，本机记录保存失败：{e}"))?;
-    Ok(outcome)
+        .map_err(|e| format!("WorkBuddy 已签到，本机记录保存失败：{e}"))
 }
 
 async fn auto_checkin_workbuddy(state: &AppState) {
@@ -476,26 +510,40 @@ async fn auto_checkin_workbuddy(state: &AppState) {
 
 /// Credential status for the second upstream, shaped like `CredentialInfo`.
 #[tauri::command]
-async fn workbuddy_status(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+async fn workbuddy_status(state: State<'_, AppState>, force: Option<bool>) -> Result<serde_json::Value, String> {
+    let resume_error = state.workbuddy_resume_error.lock().await.clone();
     let configured = state.workbuddy.configured().await;
     let path = state.workbuddy.auth_path();
     let base_url = state.workbuddy.base_url().await;
     let (models, failure) = if configured {
-        match state.workbuddy.models(false).await {
+        match state.workbuddy.models(force.unwrap_or(false)).await {
             Ok(list) => (list.len(), None),
             Err(e) => (0, Some(e.to_string())),
         }
     } else {
-        (0, None)
+        (0, resume_error)
     };
+    let (expires_at, refreshable) = state.workbuddy.session_info().await;
     Ok(serde_json::json!({
         "configured": configured,
+        "expiresAt": expires_at,
+        "refreshable": refreshable,
         "authFile": path,
+        "savedAuth": state.workbuddy.has_saved_auth(),
+        "encrypted": state.workbuddy.encrypted(),
+        "warning": state.workbuddy.warning().await,
         "authFileExists": state.workbuddy.auth_file_exists(),
         "baseUrl": base_url,
         "models": models,
         "failure": failure,
     }))
+}
+
+#[tauri::command]
+async fn workbuddy_usage(state: State<'_, AppState>) -> Result<relay::workbuddy::CreditSummary, String> {
+    tokio::time::timeout(std::time::Duration::from_secs(25), state.workbuddy.usage())
+        .await.map_err(|_| "读取积分超时".to_string())?
+        .map_err(|_| "暂时无法读取积分".to_string())
 }
 
 /// Save WorkBuddy credentials pasted in the UI and verify them immediately.
@@ -515,29 +563,43 @@ async fn workbuddy_set_auth(
         enterprise_id: enterprise_id.unwrap_or_default().trim().to_string(),
         domain: domain.unwrap_or_default().trim().to_string(),
     };
+    connect_workbuddy(state, Some(auth)).await
+}
+
+#[tauri::command]
+async fn workbuddy_authorize(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    if state.relay.lock().await.is_none() {
+        return Err("请先启动转接服务。".into());
+    }
+    connect_workbuddy(state, None).await
+}
+
+async fn connect_workbuddy(state: State<'_, AppState>, auth: Option<relay::workbuddy::WorkBuddyAuth>) -> Result<serde_json::Value, String> {
     {
         let mut last_attempt = state.workbuddy_auto_attempt.lock().await;
-        state
-            .workbuddy
-            .store_auth(auth)
-            .await
-            .map_err(|e| e.to_string())?;
-        *last_attempt = None;
+        let replacing = auth.is_some() || !state.workbuddy.configured().await;
+        match auth {
+            Some(next) => state.workbuddy.store_auth(next).await,
+            None => state.workbuddy.authorize().await,
+        }.map_err(|e| e.to_string())?;
+        *state.workbuddy_resume_error.lock().await = None;
+        if replacing { *last_attempt = None; }
         state
             .config
             .update(|cfg| {
                 if let Some(provider) = cfg.providers.iter_mut().find(|p| p.id == "workbuddy") {
-                    provider.last_checkin_at = None;
-                    provider.last_workbuddy_checkin = None;
+                    provider.enabled = true;
+                    if replacing {
+                        provider.last_checkin_at = None;
+                        provider.last_workbuddy_checkin = None;
+                    }
                 }
             })
             .await?;
     }
-    // A save that silently fails to authenticate is worse than no save, so the
-    // model list is fetched right away and any error is returned to the caller.
     let models = state
         .workbuddy
-        .models(true)
+        .models(false)
         .await
         .map_err(|e| format!("凭据已保存，但验证失败：{e}"))?;
     Ok(serde_json::json!({ "models": models.len() }))
@@ -668,6 +730,7 @@ async fn key_create(state: State<'_, AppState>, name: String) -> Result<CreatedK
     };
     let secret = format!("sk-a3-{}", uuid::Uuid::new_v4().simple());
     let item = ApiKey {
+        legacy_scope: None,
         id: uuid::Uuid::new_v4().to_string(),
         name,
         key: secret.clone(),
@@ -825,6 +888,7 @@ pub fn run() {
                 catalog,
                 workbuddy: Arc::new(WorkBuddy::new(&config_dir)),
                 workbuddy_auto_attempt: Mutex::new(None),
+                workbuddy_resume_error: Mutex::new(None),
             });
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_title("A3Switch");
@@ -878,6 +942,9 @@ pub fn run() {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 let state = handle.state::<AppState>();
                 loop {
+                    if state.config.provider_enabled("workbuddy").await {
+                        state.workbuddy.renew_if_due().await;
+                    }
                     auto_checkin_workbuddy(&state).await;
                     tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 }
@@ -961,6 +1028,8 @@ pub fn run() {
             workbuddy_checkin_status,
             workbuddy_checkin_now,
             workbuddy_status,
+            workbuddy_usage,
+            workbuddy_authorize,
             workbuddy_models,
             workbuddy_set_auth,
             keys_list,

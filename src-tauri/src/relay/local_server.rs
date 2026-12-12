@@ -94,6 +94,7 @@ mod tests {
         config
             .update(|cfg| {
                 cfg.keys.push(ApiKey {
+                    legacy_scope: None,
                     id: "fixture".into(),
                     name: "Fixture".into(),
                     key: "sk-fixture-managed".into(),

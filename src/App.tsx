@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useUsage, useWorkbuddyCredits } from "./useCredits";
 import { RefreshCw } from "lucide-react";
 import {
   appInfo,
@@ -20,6 +21,7 @@ import {
   workbuddyModels,
   workbuddySetAuth,
   workbuddyStatus,
+  workbuddyAuthorize,
   type AppConfig,
   type AppInfo,
   type CredentialInfo,
@@ -39,6 +41,7 @@ import { WorkBuddyPage } from "./components/WorkBuddyPage";
 import {
   createPreviewKey,
   demoConfig,
+  demoCheckin,
   demoCredential,
   demoModels,
   demoStatus,
@@ -62,14 +65,15 @@ function message(error: unknown) {
   return "操作失败";
 }
 
-export type CheckinView = { checkedIn: boolean; credits: number; enable: boolean };
-export type UsageView = { balance: number | null; quota: number | null };
+export type CheckinView = { checkedIn: boolean; credits: number; streakDays?: number; enable: boolean };
+export type UsageView = { updatedAt?: number; stale?: boolean; balance: number | null; quota: number | null };
 
 /** Trae returns snake_case payloads; read them defensively. */
 function parseCheckin(raw: Record<string, unknown>): CheckinView {
   return {
     checkedIn: raw.checked_in === true,
     credits: Number(raw.credits ?? 0),
+    streakDays: Number(raw.streak_days ?? raw.consecutive_days ?? 0),
     enable: raw.enable !== false,
   };
 }
@@ -83,6 +87,8 @@ function parseUsage(raw: Record<string, unknown>): UsageView {
     quota: typeof first?.total_quota === "number" ? first.total_quota : null,
   };
 }
+
+const fetchTraeUsage = async () => parseUsage(await providerUsage());
 
 export default function App() {
   const demo = !inTauri();
@@ -105,9 +111,10 @@ export default function App() {
   const [previewTheme, setPreviewTheme] = useState(readPreviewTheme);
   const [pendingTheme, setPendingTheme] = useState<Theme | null>(null);
   const [info, setInfo] = useState<AppInfo | null>(null);
-  const [checkin, setCheckin] = useState<CheckinView | null>(null);
-  const [usage, setUsage] = useState<UsageView | null>(null);
+  const [checkin, setCheckin] = useState<CheckinView | null>(demo ? demoCheckin : null);
+  const traeBalance = useUsage("trae", fetchTraeUsage, current === "trae" && !!credential);
   const [wb, setWb] = useState<WorkBuddyStatus | null>(demo ? demoWb : null);
+  const wbCredits = useWorkbuddyCredits(current === "workbuddy" && !!wb?.configured && !wb.failure);
   const [wbModels, setWbModels] = useState<ModelInfo[]>(demo ? demoWbModels : []);
   const allModels = useMemo(() => [...models, ...wbModels].sort(
     (a, b) => a.id.localeCompare(b.id) || a.provider.localeCompare(b.provider)
@@ -160,16 +167,11 @@ export default function App() {
     setConfig(nextConfig);
   }, []);
 
-  const loadCommerce = useCallback(async () => {
+  const loadTraeCheckin = useCallback(async () => {
     try {
       setCheckin(parseCheckin(await checkinStatus()));
     } catch {
       setCheckin(null);
-    }
-    try {
-      setUsage(parseUsage(await providerUsage()));
-    } catch {
-      setUsage(null);
     }
   }, []);
 
@@ -177,9 +179,9 @@ export default function App() {
    * WorkBuddy keeps its own account, quota and model list. Loading it into the
    * same state as Trae's is what made its page display Trae's credits.
    */
-  const loadWorkbuddy = useCallback(async () => {
+  const loadWorkbuddy = useCallback(async (force = false) => {
     try {
-      const status = await workbuddyStatus();
+      const status = await workbuddyStatus(force);
       setWb(status);
       if (status.configured && !status.failure) {
         setWbModels(await workbuddyModels());
@@ -192,6 +194,12 @@ export default function App() {
     }
   }, []);
 
+  useEffect(() => {
+    if (demo || current !== "trae") return;
+    const timer = window.setInterval(() => void loadTraeCheckin(), 300000);
+    return () => window.clearInterval(timer);
+  }, [demo, current, loadTraeCheckin]);
+
   const loadSlow = useCallback(() => {
     void credentialInfo()
       .then(setCredential)
@@ -202,9 +210,9 @@ export default function App() {
     void appInfo()
       .then(setInfo)
       .catch(() => setInfo(null));
-    void loadCommerce();
+    void loadTraeCheckin();
     void loadWorkbuddy();
-  }, [loadCommerce, loadWorkbuddy]);
+  }, [loadTraeCheckin, loadWorkbuddy]);
 
   useEffect(() => {
     if (demo) return;
@@ -235,6 +243,7 @@ export default function App() {
           port: config?.relay.port,
           bind: config?.relay.bind,
         });
+        void loadWorkbuddy();
       }
       await refresh();
     } catch (e) {
@@ -245,20 +254,28 @@ export default function App() {
   };
 
   /** Save pasted WorkBuddy credentials; throws so the form can show the reason. */
-  const saveWorkbuddyAuth = async (input: {
+  const saveWorkbuddyAuth = async (input: null | {
     accessToken: string;
     refreshToken: string;
     uid?: string;
     domain?: string;
   }) => {
-    await workbuddySetAuth(input);
-    await loadWorkbuddy();
-    // A working WorkBuddy also means new models, and its routes only exist
-    // while the provider is enabled.
-    const entry = config?.providers.find((p) => p.id === "workbuddy");
-    if (entry && !entry.enabled) {
-      await providerUpdate("workbuddy", { enabled: true });
-      await refresh();
+    if (input) await workbuddySetAuth(input);
+    else await workbuddyAuthorize();
+    wbCredits.reset();
+    await Promise.all([loadWorkbuddy(), refresh()]);
+  };
+
+  const authorizeWorkbuddy = async () => {
+    setBusy("authorize");
+    setError(null);
+    try {
+      await saveWorkbuddyAuth(null);
+    } catch (e) {
+      setError(message(e));
+      open("workbuddy");
+    } finally {
+      setBusy(null);
     }
   };
 
@@ -306,7 +323,8 @@ export default function App() {
     setError(null);
     try {
       await checkinNow();
-      await loadCommerce();
+      void traeBalance.refresh();
+      await loadTraeCheckin();
     } catch (e) {
       setError("签到失败：" + message(e));
     } finally {
@@ -323,10 +341,11 @@ export default function App() {
       if (id === "trae" && autoCheckin) {
         try {
           await checkinNow();
+          void traeBalance.refresh();
         } catch (e) {
           setError("自动签到开启，但本次签到失败：" + message(e));
         }
-        await loadCommerce();
+        await loadTraeCheckin();
       }
       await refresh();
     } catch (e) {
@@ -462,12 +481,16 @@ export default function App() {
               provider={provider}
               status={status}
               wb={wb}
+              usage={wbCredits.usage}
+              checkin={wbCredits.checkin}
+              onClaimed={() => wbCredits.sync(true)}
               modelList={providerList}
               busy={busy}
               onToggleEnabled={(enabled) => void setProviderEnabled(provider.id, enabled)}
               onToggleCheckin={(autoCheckin) =>
                 void setProviderCheckin(provider.id, autoCheckin)
               }
+              onReconnect={loadWorkbuddy}
               onSaveAuth={saveWorkbuddyAuth}
             />
           ) : provider ? (
@@ -482,7 +505,7 @@ export default function App() {
                 void setProviderCheckin(provider.id, autoCheckin)
               }
               checkin={checkin}
-              usage={usage}
+              usage={traeBalance.usage}
               checkinBusy={busy === "checkin" || busy === "provider"}
               onCheckinNow={() => void runCheckin()}
             />
@@ -493,6 +516,8 @@ export default function App() {
               modelCounts={{ trae: models.length, workbuddy: wbModels.length }}
               busy={busy}
               onToggleRelay={() => void toggleRelay()}
+              wb={wb}
+              onAuthorize={() => void authorizeWorkbuddy()}
               onCreateKey={createAccessKey}
               onDeleteKey={deleteAccessKey}
               onOpenProvider={open}

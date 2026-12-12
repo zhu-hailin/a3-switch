@@ -1,0 +1,74 @@
+.credit-balance, .credit-meter {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+.credit-balance { gap: 8px 20px; flex-wrap: wrap; }
+.credit-amount { white-space: nowrap; }
+.credit-meter {
+  flex: 1 1 145px;
+  gap: 10px;
+  color: var(--pixel);
+}
+.credit-meter[data-low="true"] { color: var(--pixel-spark); }
+.credit-ratio {
+  min-width: 5ch;
+  text-align: right;
+  font: 600 12px var(--font-code);
+}
+.credit-track {
+  height: 12px;
+  flex: 1;
+  overflow: hidden;
+  background-color: color-mix(in srgb, currentColor 12%, var(--subtle));
+  -webkit-mask-image: repeating-linear-gradient(90deg, #000 0 8px, transparent 8px 10px);
+  mask-image: repeating-linear-gradient(90deg, #000 0 8px, transparent 8px 10px);
+}
+.credit-fill {
+  position: relative;
+  height: 100%;
+  overflow: hidden;
+  background: currentColor;
+  box-shadow: inset 0 2px #fff4, inset 0 -3px #0003;
+  transform-origin: left;
+  animation: credit-reveal .56s steps(24, end);
+  transition: width .55s ease-out;
+}
+.credit-fill::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 30px;
+  background: linear-gradient(90deg, #fff2 33%, #fff9 33% 66%, #fff3 66%);
+  animation: credit-glint 5s steps(32, end) infinite;
+}
+@keyframes credit-reveal { from { transform: scaleX(0); } }
+@keyframes credit-glint {
+  0% { left: -30px; }
+  36%, 100% { left: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .credit-fill { animation: none; transition: none; }
+  .credit-fill::after { display: none; }
+}
+
+.checkin-reward, .checkin-signed, .checkin-points {
+  display: flex;
+  align-items: center;
+  font-variant-numeric: tabular-nums;
+}
+.checkin-reward { flex-wrap: wrap; gap: 6px 16px; }
+.checkin-signed { gap: 5px; }
+.checkin-signed svg { color: var(--online); }
+.checkin-points {
+  gap: 4px;
+  color: var(--secondary);
+  font-size: 12px;
+}
+.checkin-points svg { margin-right: 2px; }
+.checkin-points strong { font-size: 14px; color: #935600; }
+[data-theme="dark"] .checkin-points strong { color: #ffce66; }
+.checkin-streak, .credit-cached { color: var(--secondary); font-size: 12px; }
+.checkin-streak { margin-left: auto; }
+.credit-cached { margin-right: 6px; }

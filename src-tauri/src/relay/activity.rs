@@ -1,12 +1,22 @@
-//! In-memory request state for the desktop. Only phase changes wake the UI.
+//! In-memory request state for the desktop. Progress updates are throttled per request.
 
 use serde::Serialize;
+use std::{collections::BTreeMap, time::Instant};
 use tokio::sync::watch;
+
+#[derive(Clone, Default, Serialize)]
+struct Stats {
+    success: u64,
+    failed: u64,
+    last: Option<Request>,
+    error: Option<String>,
+}
 
 #[derive(Clone, Default, Serialize)]
 pub struct Snapshot {
     revision: u64,
     requests: Vec<Request>,
+    stats: BTreeMap<&'static str, Stats>,
 }
 
 #[derive(Clone, Serialize)]
@@ -16,6 +26,12 @@ struct Request {
     model: String,
     effort: Option<&'static str>,
     streaming: bool,
+    started: i64,
+    source: &'static str,
+    tokens: u64,
+    estimated: bool,
+    elapsed: u64,
+    first_ms: Option<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -31,7 +47,17 @@ impl Activity {
         snapshot.clone()
     }
 
+    #[cfg(test)]
     pub(super) fn begin(&self, provider: &'static str, model: &str) -> Pending {
+        self.start(provider, model, "未知客户端")
+    }
+
+    pub(super) fn start(
+        &self,
+        provider: &'static str,
+        model: &str,
+        source: &'static str,
+    ) -> Pending {
         let mut id = 0;
         self.0.send_modify(|s| {
             s.revision += 1;
@@ -42,12 +68,22 @@ impl Activity {
                 model: model.chars().take(96).collect(),
                 effort: None,
                 streaming: false,
+                started: chrono::Utc::now().timestamp_millis(),
+                source,
+                tokens: 0,
+                estimated: true,
+                elapsed: 0,
+                first_ms: None,
             });
         });
         Pending {
             activity: self.clone(),
             id,
-            streaming: false,
+            started: Instant::now(),
+            published: None,
+            units: 0,
+            exact: None,
+            error: Some("请求中断或客户端取消".into()),
         }
     }
 }
@@ -56,7 +92,11 @@ impl Activity {
 pub(super) struct Pending {
     activity: Activity,
     id: u64,
-    streaming: bool,
+    started: Instant,
+    published: Option<Instant>,
+    units: u64,
+    exact: Option<u64>,
+    error: Option<String>,
 }
 
 impl Pending {
@@ -75,24 +115,75 @@ impl Pending {
         });
     }
 
-    pub fn first_output(&mut self) {
-        if self.streaming {
+    pub fn progress(&mut self, units: u64) {
+        self.units += units;
+        if self
+            .published
+            .is_some_and(|t| t.elapsed().as_millis() < 300)
+        {
             return;
         }
-        self.streaming = true;
+        self.published = Some(Instant::now());
         self.activity.0.send_modify(|s| {
             if let Some(request) = s.requests.iter_mut().find(|r| r.id == self.id) {
                 request.streaming = true;
+                request.elapsed = self.started.elapsed().as_millis() as u64;
+                request.first_ms.get_or_insert(request.elapsed);
+                request.tokens = self.units.div_ceil(4);
                 s.revision += 1;
             }
         });
+    }
+
+    pub fn complete(&mut self, tokens: Option<u64>) {
+        self.exact = tokens;
+        self.error = None;
+    }
+
+    pub fn fail(&mut self, error: &super::ApiError) {
+        // Do not copy upstream bodies, headers or prompts into the desktop feed.
+        let reason = match error.status.as_u16() {
+            _ if error.message.starts_with("未配置 WorkBuddy 凭据") => {
+                "WorkBuddy 未配置登录凭据"
+            }
+            _ if error.message.starts_with("WorkBuddy 连接失败") => "WorkBuddy 网关连接失败",
+            _ if error.message.starts_with("WorkBuddy HTTP 401:")
+                || error.message.starts_with("WorkBuddy HTTP 403:") =>
+            {
+                "WorkBuddy 登录已过期或权限不足"
+            }
+            _ if error.message.starts_with("WorkBuddy HTTP 429:") => {
+                "WorkBuddy 请求过于频繁或额度不足"
+            }
+            400 => "请求参数、模型或上下文不符合要求",
+            401 | 403 => "鉴权或权限检查失败",
+            429 => "请求过于频繁或额度不足",
+            503 => "供应商不可用",
+            504 => "上游响应超时",
+            _ => "上游请求或响应解析失败",
+        };
+        self.error = Some(format!("{} · {reason}", error.status.as_u16()));
     }
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
         self.activity.0.send_modify(|s| {
-            s.requests.retain(|r| r.id != self.id);
+            let Some(index) = s.requests.iter().position(|r| r.id == self.id) else {
+                return;
+            };
+            let mut request = s.requests.remove(index);
+            request.tokens = self.exact.unwrap_or_else(|| self.units.div_ceil(4));
+            request.estimated = self.exact.is_none();
+            request.elapsed = self.started.elapsed().as_millis() as u64;
+            let stats = s.stats.entry(request.provider).or_default();
+            stats.last = Some(request);
+            if let Some(error) = self.error.take() {
+                stats.failed += 1;
+                stats.error = Some(error);
+            } else {
+                stats.success += 1;
+            }
             s.revision += 1;
         });
     }
@@ -111,17 +202,22 @@ mod tests {
         let waiting = activity.snapshot(None).await;
         assert_eq!(waiting.requests.len(), 3);
         assert!(waiting.requests.iter().all(|r| !r.streaming));
-        first.first_output();
-        first.first_output();
+        first.progress(4);
+        first.progress(4);
         let next = activity.snapshot(Some(waiting.revision)).await;
         assert_eq!(next.revision, waiting.revision + 1);
         assert!(next.requests[0].streaming);
         assert!(!next.requests[1].streaming);
         drop(second);
+        first.complete(Some(17));
         drop(first);
         let remaining = activity.snapshot(None).await;
         assert_eq!(remaining.requests.len(), 1);
         assert_eq!(remaining.requests[0].provider, "workbuddy");
+        let stats = &remaining.stats["trae"];
+        assert_eq!((stats.success, stats.failed), (1, 1));
+        assert_eq!(stats.last.as_ref().unwrap().tokens, 17);
+        assert!(!stats.last.as_ref().unwrap().estimated);
         drop(wb);
         assert!(activity.snapshot(None).await.requests.is_empty());
     }

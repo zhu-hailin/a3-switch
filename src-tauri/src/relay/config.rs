@@ -51,6 +51,9 @@ impl Default for RelayPrefs {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiKey {
+    // Do not widen permissions of keys issued by the scoped-key preview.
+    #[serde(default, rename = "provider", skip_serializing_if = "Option::is_none")]
+    pub legacy_scope: Option<String>,
     pub id: String,
     pub name: String,
     pub key: String,
@@ -134,7 +137,7 @@ impl Default for AppConfig {
                     name: "Trae".into(),
                     enabled: true,
                     options: serde_json::json!({
-                        "port": 15722,
+                        "port": default_port(),
                         "workDir": "",
                         "timeoutSeconds": 300,
                     }),
@@ -147,7 +150,6 @@ impl Default for AppConfig {
                     enabled: false,
                     options: serde_json::json!({
                         "clientVersion": "5.7.6",
-                        "basePrefix": "/wb/v1",
                     }),
                     ..Default::default()
                 },
@@ -197,7 +199,7 @@ impl ConfigStore {
 
     pub async fn has_access_key(&self, matches: impl Fn(&str) -> bool) -> bool {
         let config = self.inner.lock().await;
-        config.keys.iter().any(|item| matches(&item.key))
+        config.keys.iter().any(|item| item.legacy_scope.is_none() && matches(&item.key))
     }
 
     pub async fn provider_enabled(&self, id: &str) -> bool {

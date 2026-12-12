@@ -9,6 +9,7 @@ pub mod gateway;
 pub mod log;
 pub mod server;
 pub mod workbuddy;
+mod wb_session;
 
 pub use config::SharedConfig;
 pub use error::ApiError;
