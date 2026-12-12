@@ -38,6 +38,10 @@ struct Request {
 pub struct Activity(watch::Sender<Snapshot>);
 
 impl Activity {
+    pub fn is_busy(&self) -> bool {
+        !self.0.borrow().requests.is_empty()
+    }
+
     pub async fn snapshot(&self, after: Option<u64>) -> Snapshot {
         let mut receiver = self.0.subscribe();
         let snapshot = receiver
@@ -199,6 +203,7 @@ mod tests {
         let mut first = activity.begin("trae", "first");
         let second = activity.begin("trae", "second");
         let wb = activity.begin("workbuddy", "other");
+        assert!(activity.is_busy());
         let waiting = activity.snapshot(None).await;
         assert_eq!(waiting.requests.len(), 3);
         assert!(waiting.requests.iter().all(|r| !r.streaming));
@@ -219,6 +224,7 @@ mod tests {
         assert_eq!(stats.last.as_ref().unwrap().tokens, 17);
         assert!(!stats.last.as_ref().unwrap().estimated);
         drop(wb);
+        assert!(!activity.is_busy());
         assert!(activity.snapshot(None).await.requests.is_empty());
     }
 }
