@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
 
-use super::gateway::ModelInfo;
+use super::{effort::Effort, gateway::ModelInfo};
 
 const CN_CHAT: &str = "https://copilot.tencent.com";
 const CN_ORIGIN: &str = "https://www.codebuddy.cn";
@@ -243,6 +243,23 @@ pub struct WorkBuddy {
 }
 
 impl WorkBuddy {
+    /// Tests must never resolve WB_AUTH_FILE or read credentials beside the exe.
+    #[cfg(test)]
+    pub(super) fn unconfigured_for_test() -> Self {
+        Self {
+            auth: Mutex::new(WorkBuddyAuth::default()),
+            path: PathBuf::new(),
+            http: reqwest::Client::new(),
+            version: DEFAULT_VERSION.into(),
+            models: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_for_test(models: Vec<ModelInfo>) -> Self {
+        Self { models: Mutex::new(Some(models)), ..Self::unconfigured_for_test() }
+    }
+
     pub fn new(config_dir: &Path) -> Self {
         let path = auth_path(config_dir);
         // Leave a filled-out template behind on first run. Without it the user
@@ -307,10 +324,11 @@ impl WorkBuddy {
                 "refreshToken 不能为空，否则 token 过期后无法自动续期。".into(),
             ));
         }
+        let mut models = self.models.lock().await;
         self.save(&auth);
         *self.auth.lock().await = auth;
         // A different account means a different model list.
-        *self.models.lock().await = None;
+        *models = None;
         Ok(())
     }
 
@@ -481,8 +499,8 @@ impl WorkBuddy {
     }
 
     /// Open the raw chat SSE stream (always streaming upstream).
-    pub async fn stream_chat(&self, body: &Value) -> Result<reqwest::Response, WorkBuddyError> {
-        let mut normalized = normalize(body.clone());
+    pub async fn stream_chat(&self, body: Value) -> Result<reqwest::Response, WorkBuddyError> {
+        let mut normalized = normalize(body);
         let response = self.post("/v2/chat/completions", Some(&normalized)).await?;
         let status = response.status().as_u16();
         if status < 400 {
@@ -517,7 +535,7 @@ impl WorkBuddy {
         }
         let url = format!("{}{}", self.chat_base().await, path);
         let attempt = |headers: Vec<(String, String)>| {
-            let mut builder = self.http.get(&url);
+            let mut builder = self.http.get(&url).timeout(Duration::from_secs(30));
             for (name, value) in headers {
                 builder = builder.header(name, value);
             }
@@ -541,31 +559,67 @@ impl WorkBuddy {
 
     /// Model ids advertised by the upstream config endpoint.
     pub async fn models(&self, force: bool) -> Result<Vec<ModelInfo>, WorkBuddyError> {
-        {
-            let cache = self.models.lock().await;
-            if !force {
-                if let Some(cached) = cache.as_ref() {
-                    if !cached.is_empty() {
-                        return Ok(cached.clone());
-                    }
-                }
+        // The desktop and relay can request the directory simultaneously at
+        // startup. Only one of them needs to perform the cold fetch.
+        let mut cache = self.models.lock().await;
+        if !force {
+            if let Some(cached) = cache.as_ref() {
+                return Ok(cached.clone());
             }
         }
         let response = self.get("/v3/config").await?;
         let status = response.status().as_u16();
-        let payload: Value = response.json().await.unwrap_or_else(|_| json!({}));
+        let payload: Value = response.json().await.map_err(|_| {
+            WorkBuddyError::Catalog(format!("HTTP {status}，模型目录未返回有效 JSON。"))
+        })?;
         if status >= 400 {
-            return Err(WorkBuddyError::Catalog(format!(
-                "HTTP {status}: {}",
-                payload.to_string().chars().take(200).collect::<String>()
-            )));
+            return Err(WorkBuddyError::Catalog(format!("模型目录请求失败（HTTP {status}）。")));
         }
-        let models = catalog_models(&payload);
-        if models.is_empty() {
-            return Err(WorkBuddyError::Catalog("上游没有返回任何模型。".into()));
-        }
-        *self.models.lock().await = Some(models.clone());
+        let global = self.auth.lock().await.global();
+        let product = tokio::task::spawn_blocking(move || {
+            let Some(home) = std::env::var_os("USERPROFILE") else { return Vec::new() };
+            catalog::product_models(&PathBuf::from(home).join(".workbuddy/product-snapshots"), global)
+        }).await.map_err(|e| WorkBuddyError::Catalog(e.to_string()))?;
+        let models = catalog::checked_catalog(&payload, &product, global)?;
+        *cache = Some(models.clone());
         Ok(models)
+    }
+
+    /// A literal chat request must not wait for a directory refresh.
+    pub(super) async fn apply_effort(&self, body: &mut Value, effort: Effort) -> Option<&'static str> {
+        if effort == Effort::Auto {
+            if matches!(body.get("reasoning_effort"), Some(Value::Null)) || body["reasoning_effort"] == "auto" {
+                if let Some(map) = body.as_object_mut() {
+                    map.remove("reasoning_effort");
+                }
+            }
+            return None;
+        }
+        let id = body["model"].as_str().unwrap_or_default();
+        let global = self.auth.lock().await.global();
+        let cache = self.models.try_lock().ok();
+        let options = cache.as_deref().and_then(Option::as_ref)
+            .and_then(|rows| rows.iter().find(|row| row.config_name == id))
+            .and_then(|row| row.efforts.as_deref())
+            .or_else(|| if global { None } else { catalog::known_efforts(id) });
+        let applied = effort.workbuddy(options);
+        if let Some(map) = body.as_object_mut() {
+            for key in ["reasoning_effort", "reasoning_effort_level", "thinking"] {
+                map.remove(key);
+            }
+            for key in ["output_config", "reasoning"] {
+                if let Some(options) = map.get_mut(key).and_then(Value::as_object_mut) {
+                    options.remove("effort");
+                    if options.is_empty() {
+                        map.remove(key);
+                    }
+                }
+            }
+            if let Some(value) = applied {
+                map.insert("reasoning_effort".into(), json!(value));
+            }
+        }
+        applied
     }
 
     /// True when `requested` names one of this upstream's models.
@@ -682,228 +736,64 @@ impl CheckinOutcome {
     }
 }
 
-/// Model ids this account can run even though `/v3/config` omits them.
-///
-/// The catalog lags the rollout: `deepseek-v4.1-flash` and `glm-5.4` answer
-/// `POST /v2/chat/completions` with 200 and a normal stream while being absent
-/// from `data.models`. These ids are the client's own agent configuration ids,
-/// verified against the live endpoint — not invented. Without them the relay
-/// hides the models people actually reach for.
-const AGENT_MODEL_SEED: [&str; 17] = [
-    "balanced-model",
-    "deep-model",
-    "deepseek-v4-pro",
-    "deepseek-v4.1-flash",
-    "fast-model",
-    "glm-5.2",
-    "glm-5.3",
-    "glm-5.3-flash",
-    "glm-5.4",
-    "hy4flash",
-    "hy4flash-free",
-    "hy4std",
-    "kimi-k2.8-preview",
-    "kimi-k3-1",
-    "minimax-m3.1-flash",
-    "mimo-v2.6-pro",
-    "step-5",
-];
+mod catalog;
+pub use catalog::models_from_config;
 
-/// Chat models from the config endpoint.
-///
-/// Two sources carry ids and they disagree. `data.models` is the catalog with
-/// token limits, but it is also full of completion and image models that the
-/// chat endpoint rejects, so entries must advertise tool calls. The agent list
-/// `data.agents[].models` is what this account may actually run, and
-/// `AGENT_MODEL_SEED` covers ids the catalog simply has not caught up with.
-/// Reading the catalog alone silently hid exactly the models people want.
-fn catalog_models(payload: &Value) -> Vec<ModelInfo> {
-    let data = payload.get("data").unwrap_or(payload);
-    let mut models: Vec<ModelInfo> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    if let Some(list) = data
-        .get("models")
-        .or_else(|| payload.get("models"))
-        .and_then(|v| v.as_array())
-    {
-        for entry in list {
-            let Some(id) = entry.get("id").and_then(|v| v.as_str()).map(str::trim) else {
-                continue;
-            };
-            if id.is_empty()
-                || entry.get("supportsToolCall").and_then(|v| v.as_bool()) != Some(true)
-                || is_auxiliary(id)
-            {
-                continue;
-            }
-            if !seen.insert(id.to_string()) {
-                continue;
-            }
-            models.push(ModelInfo {
-                config_name: id.to_string(),
-                display: entry
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or(id)
-                    .to_string(),
-                wire: id.to_string(),
-                context: entry.get("maxInputTokens").and_then(|v| v.as_i64()),
-                max_output: entry.get("maxOutputTokens").and_then(|v| v.as_i64()),
-            });
-        }
-    }
-
-    // Agent-visible models are already vetted by the upstream; token limits are
-    // simply unknown for the ones the catalog has not listed yet.
-    if let Some(agents) = data.get("agents").and_then(|v| v.as_array()) {
-        for agent in agents {
-            let Some(list) = agent.get("models").and_then(|v| v.as_array()) else {
-                continue;
-            };
-            for item in list {
-                let Some(id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                if is_auxiliary(id) || !seen.insert(id.to_string()) {
-                    continue;
-                }
-                models.push(ModelInfo {
-                    config_name: id.to_string(),
-                    display: id.to_string(),
-                    wire: id.to_string(),
-                    context: None,
-                    max_output: None,
-                });
-            }
-        }
-    }
-
-    // Seed ids the catalog has not listed yet. They are appended after the
-    // catalog so a future catalog entry wins and supplies real token limits.
-    for id in AGENT_MODEL_SEED {
-        if is_auxiliary(id) || !seen.insert(id.to_string()) {
-            continue;
-        }
-        models.push(ModelInfo {
-            config_name: id.to_string(),
-            display: id.to_string(),
-            wire: id.to_string(),
-            context: None,
-            max_output: None,
-        });
-    }
-
-    models.sort_by(|a, b| a.config_name.cmp(&b.config_name));
-    models
-}
-
-/// Endpoints the upstream exposes for IDE completion, not for chat. Offering
-/// them in a model list only produces confusing failures when a client picks
-/// one, so they are filtered out.
-fn is_auxiliary(id: &str) -> bool {
-    let lower = id.to_ascii_lowercase();
-    lower.starts_with("codewise-")
-        || lower.starts_with("completion-")
-        || lower.contains("-video")
-        || lower.starts_with("hunyuan-image")
-}
-
-/// Build the model list from a `/v3/config` payload.
-///
-/// Two places carry model ids and they disagree: `data.models` is the catalog
-/// with token limits, while `data.agents[].models` is what the agent is
-/// actually allowed to run, and that list contains newer ids the catalog has
-/// not been updated with (`deepseek-v4.1-flash` among them). Reading only the
-/// catalog silently hides those models, so both are merged with the catalog
-/// taking precedence for metadata.
-pub fn models_from_config(payload: &Value) -> Vec<ModelInfo> {
-    let data = payload.get("data").unwrap_or(payload);
-    let mut out: Vec<ModelInfo> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    if let Some(list) = data.get("models").and_then(|v| v.as_array()) {
-        for entry in list {
-            let Some(id) = entry
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            if is_auxiliary(id) || !seen.insert(id.to_string()) {
-                continue;
-            }
-            let display = entry
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(id)
-                .to_string();
-            out.push(ModelInfo {
-                config_name: id.to_string(),
-                display,
-                wire: id.to_string(),
-                context: entry.get("maxInputTokens").and_then(|v| v.as_i64()),
-                max_output: entry.get("maxOutputTokens").and_then(|v| v.as_i64()),
-            });
-        }
-    }
-
-    if let Some(agents) = data.get("agents").and_then(|v| v.as_array()) {
-        for agent in agents {
-            let Some(list) = agent.get("models").and_then(|v| v.as_array()) else {
-                continue;
-            };
-            for item in list {
-                let Some(id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                if is_auxiliary(id) || !seen.insert(id.to_string()) {
-                    continue;
-                }
-                out.push(ModelInfo {
-                    config_name: id.to_string(),
-                    display: id.to_string(),
-                    wire: id.to_string(),
-                    context: None,
-                    max_output: None,
-                });
-            }
-        }
-    }
-
-    out.sort_by(|a, b| a.config_name.cmp(&b.config_name));
-    out
-}
-
-/// Aggregate a non-stream request body from an OpenAI message list.
-pub fn chat_body(model: &str, messages: &[Value], extra: Option<&Map<String, Value>>) -> Value {
-    let mut body = json!({
-        "model": model,
-        "messages": messages,
-        "stream": true,
-    });
-    if let Some(extra) = extra {
-        for (key, value) in extra {
-            body[key] = value.clone();
-        }
-    }
-    body
+/// Move the converted messages and parameters into the upstream streaming request.
+pub fn chat_body(model: &str, messages: Vec<Value>, mut extra: Map<String, Value>) -> Value {
+    extra.insert("model".into(), json!(model));
+    extra.insert("messages".into(), Value::Array(messages));
+    extra.insert("stream".into(), json!(true));
+    Value::Object(extra)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use super::catalog::AGENT_MODEL_SEED;
+
+    fn checked_catalog(payload: &Value) -> Result<Vec<ModelInfo>, WorkBuddyError> {
+        catalog::checked_catalog(payload, &[], false)
+    }
 
     /// The catalog carries token limits but lags behind the agent list, and the
     /// agent list is where newer ids (`deepseek-v4.1-flash`) actually live.
     /// Reading either source alone silently drops models people rely on.
+    #[test]
+    fn error_payload_is_not_replaced_with_seed_models() {
+        for body in [json!({"error":"denied"}), json!({"data":{"models":[],"agents":[]}})] {
+            assert!(checked_catalog(&body).is_err());
+        }
+        let agents = json!({"data":{"agents":[{"models":["test-model"]}]}});
+        assert!(checked_catalog(&agents).unwrap().iter().any(|m| m.config_name == "test-model"));
+    }
+
+    #[test]
+    fn workbuddy_context_covers_seed_and_agent_only_ids_without_inflating_small_windows() {
+        let rows = checked_catalog(&json!({"data":{
+            "models":[
+                {"id":"kimi-k2-instruct-taiji","maxInputTokens":31000,"maxOutputTokens":8192,"supportsToolCall":true},
+                {"id":"glm-5.4","maxInputTokens":200000,"maxOutputTokens":null,"supportsToolCall":true}
+            ],
+            "agents":[{"models":["deepseek-v4.1-flash","new-unknown"]}]
+        }})).unwrap();
+        let caps = |name: &str| {
+            let row = rows.iter().find(|r| r.config_name == name).unwrap();
+            (row.context, row.max_output)
+        };
+        assert_eq!(caps("deepseek-v4.1-flash"), (Some(1_000_000), Some(128_000)));
+        assert_eq!(caps("hy4std"), (Some(960_000), Some(64_000)));
+        assert_eq!(caps("balanced-model"), (Some(300_000), Some(48_000)));
+        assert_eq!(caps("glm-5.4"), (Some(200_000), Some(32_768)));
+        assert_eq!(caps("kimi-k2-instruct-taiji"), (Some(31_000), Some(8_192)));
+        assert_eq!(caps("new-unknown"), (None, None));
+        for &(id, _, _, _) in AGENT_MODEL_SEED {
+            let (input, output) = caps(id);
+            assert!(input.unwrap() > 0 && output.unwrap() > 0);
+        }
+    }
+
     #[test]
     fn model_list_merges_catalog_and_agent_ids() {
         let payload = json!({
@@ -921,7 +811,7 @@ mod tests {
             }
         });
 
-        let models = catalog_models(&payload);
+        let models = checked_catalog(&payload).unwrap();
         let ids: Vec<&str> = models.iter().map(|m| m.config_name.as_str()).collect();
 
         assert!(ids.contains(&"deepseek-v4.1-flash"), "agent-only id must survive");
@@ -953,7 +843,7 @@ mod tests {
             }
         });
 
-        let models = catalog_models(&payload);
+        let models = checked_catalog(&payload).unwrap();
         let ids: Vec<&str> = models.iter().map(|m| m.config_name.as_str()).collect();
 
         assert!(ids.contains(&"deepseek-v4.1-flash"), "seed id must be offered");

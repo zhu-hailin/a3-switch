@@ -1,12 +1,15 @@
 //! Trae CN IDE gateway client: model catalog plus the raw chat SSE stream.
 
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
+use flate2::{write::GzEncoder, Compression};
 use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 
 use super::auth;
+use super::effort::Effort;
 
 pub const DEFAULT_GATEWAY: &str = "https://trae-api-cn.mchost.guru";
 /// Commercial host: entitlements, credits and the daily check-in.
@@ -14,6 +17,7 @@ pub const CHECKIN_BASE: &str = "https://api.trae.cn";
 pub const APP_ID: &str = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8";
 pub const CATALOG_PATH: &str = "/api/ide/v1/get_detail_param";
 pub const CHAT_PATH: &str = "/api/ide/v2/llm_raw_chat";
+const GZIP_MIN_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum GatewayError {
@@ -140,8 +144,89 @@ pub struct Gateway {
 
 pub struct ChatTiming {
     pub request_bytes: usize,
+    pub json_bytes: usize,
+    pub gzip_time: Duration,
     pub sent_at: Instant,
     pub headers_at: Instant,
+}
+
+struct ChatPayload {
+    bytes: Bytes,
+    json_bytes: usize,
+    gzip_time: Duration,
+}
+
+impl ChatPayload {
+    async fn encode(body: Value, base_url: &str) -> Result<Self, GatewayError> {
+        let json = serde_json::to_vec(&body)
+            .map_err(|e| GatewayError::Other(format!("序列化上游请求失败: {e}")))?;
+        drop(body);
+        let json_bytes = json.len();
+        // Request compression is verified only for the built-in Trae gateway.
+        if base_url != DEFAULT_GATEWAY || json_bytes < GZIP_MIN_BYTES {
+            return Ok(Self {
+                bytes: json.into(),
+                json_bytes,
+                gzip_time: Duration::ZERO,
+            });
+        }
+        let started = Instant::now();
+        let bytes = tokio::task::spawn_blocking(move || {
+            let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
+            gzip.write_all(&json)?;
+            let compressed = gzip.finish()?;
+            Ok::<_, std::io::Error>(if compressed.len() < json_bytes { compressed } else { json })
+        })
+        .await
+        .map_err(|e| GatewayError::Other(format!("压缩任务失败: {e}")))?
+        .map_err(|e| GatewayError::Other(format!("压缩上游请求失败: {e}")))?;
+        Ok(Self {
+            bytes: bytes.into(),
+            json_bytes,
+            gzip_time: started.elapsed(),
+        })
+    }
+
+    fn attach(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let mut request = request.body(self.bytes.clone());
+        if self.bytes.len() < self.json_bytes {
+            request = request.header(reqwest::header::CONTENT_ENCODING, "gzip");
+        }
+        request
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn chat_encoding_preserves_json_and_reuses_bytes_only_for_supported_requests() {
+    use std::io::Read;
+    let client = reqwest::Client::new();
+    let large = json!({"messages": [{"content": "示例 data ".repeat(12_000)}]});
+    for (body, base_url, gzip) in [
+        (json!({"messages": []}), DEFAULT_GATEWAY, false),
+        (large.clone(), "http://127.0.0.1:8080", false),
+        (large, DEFAULT_GATEWAY, true),
+    ] {
+        let expected = serde_json::to_vec(&body).unwrap();
+        let payload = ChatPayload::encode(body, base_url).await.unwrap();
+        assert_eq!(payload.json_bytes, expected.len());
+        for _ in 0..2 {
+            let request = payload.attach(client.post(base_url)).build().unwrap();
+            let bytes = request.body().unwrap().as_bytes().unwrap();
+            assert_eq!(bytes.as_ptr(), payload.bytes.as_ptr());
+            let header = request.headers().get(reqwest::header::CONTENT_ENCODING);
+            if gzip {
+                assert_eq!(header.unwrap(), "gzip");
+                assert!(bytes.len() < expected.len());
+                let mut decoded = Vec::new();
+                flate2::read::GzDecoder::new(bytes).read_to_end(&mut decoded).unwrap();
+                assert_eq!(decoded, expected);
+            } else {
+                assert!(header.is_none());
+                assert_eq!(bytes, expected);
+            }
+        }
+    }
 }
 
 impl Gateway {
@@ -334,7 +419,7 @@ impl Gateway {
                 body: text.chars().take(400).collect(),
             });
         }
-        let data: Value = serde_json::from_str(&text)
+        let mut data: Value = serde_json::from_str(&text)
             .map_err(|_| GatewayError::Other("模型目录返回非 JSON。".into()))?;
         let code = data.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
         if code != 0 {
@@ -347,11 +432,10 @@ impl Gateway {
                     .to_string(),
             });
         }
-        let entries = data
-            .get("config_info_list")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| GatewayError::Other("模型目录缺少 config_info_list。".into()))?;
-        Ok(entries.clone())
+        match data.get_mut("config_info_list").map(Value::take) {
+            Some(Value::Array(entries)) => Ok(entries),
+            _ => Err(GatewayError::Other("模型目录缺少 config_info_list。".into())),
+        }
     }
 
     /// Open the raw chat SSE stream.
@@ -361,22 +445,19 @@ impl Gateway {
         token: &str,
         user_id: &str,
     ) -> Result<(reqwest::Response, ChatTiming), GatewayError> {
-        let payload = serde_json::to_vec(&body)
-            .map(Bytes::from)
-            .map_err(|e| GatewayError::Other(format!("序列化上游请求失败: {e}")))?;
-        drop(body);
+        let payload = ChatPayload::encode(body, &self.config.base_url).await?;
         let url = format!("{}{}", self.config.base_url, CHAT_PATH);
         let sent_at = Instant::now();
         let resp = self
             .send_with_retry(|client| {
-                self.apply_headers(
+                let request = self.apply_headers(
                     client.post(&url),
                     token,
                     user_id,
                     "chat_v3",
                     "text/event-stream",
-                )
-                .body(payload.clone())
+                );
+                payload.attach(request)
             })
             .await?;
         let headers_at = Instant::now();
@@ -391,7 +472,9 @@ impl Gateway {
         Ok((
             resp,
             ChatTiming {
-                request_bytes: payload.len(),
+                request_bytes: payload.bytes.len(),
+                json_bytes: payload.json_bytes,
+                gzip_time: payload.gzip_time,
                 sent_at,
                 headers_at,
             },
@@ -416,6 +499,9 @@ pub struct ModelInfo {
     pub wire: String,
     pub context: Option<i64>,
     pub max_output: Option<i64>,
+    pub context_source: &'static str,
+    /// None means the catalog declares no list. An empty list disables effort.
+    pub efforts: Option<Vec<Effort>>,
 }
 
 fn detail_wires(entry: &Value) -> Vec<String> {
@@ -519,12 +605,22 @@ pub fn visible_models(entries: &[Value], profile: ContextProfile) -> Vec<ModelIn
             .unwrap_or(&name)
             .to_string();
         let (context, max_output) = wire_limits(entry, &wire);
+        let reasoning = &entry["reasoning_effort_config"];
+        let efforts = if reasoning["support_thinking"] == false {
+            Some(Vec::new())
+        } else {
+            reasoning["options"].as_array().map(|options| {
+                options.iter().filter_map(|item| Effort::parse(item.as_str()?)).collect()
+            })
+        };
         result.push(ModelInfo {
             config_name: name,
             display,
             wire,
             context,
             max_output,
+            context_source: "catalog",
+            efforts,
         });
     }
     result
@@ -536,36 +632,37 @@ pub fn resolve_model(
     requested: &str,
     profile: ContextProfile,
 ) -> Result<(String, String), GatewayError> {
+    resolve_cached_model(entries, &visible_models(entries, profile), requested, profile)
+}
+
+pub(super) fn resolve_cached_model(
+    entries: &[Value],
+    models: &[ModelInfo],
+    requested: &str,
+    profile: ContextProfile,
+) -> Result<(String, String), GatewayError> {
     let wanted = requested.trim();
     if wanted.is_empty() {
         return Err(GatewayError::ModelNotFound("(空)".into()));
     }
     let wanted_lower = wanted.to_lowercase();
-    let models = visible_models(entries, profile);
-    let mut lookup: Vec<(String, String, String)> = Vec::new();
-    for m in &models {
+    for m in models {
         let bare = m.wire.rsplit_once("__").map(|(b, _)| b).unwrap_or(&m.wire);
-        for key in [&m.config_name, &m.display, &m.wire, &bare.to_string()] {
-            lookup.push((key.to_lowercase(), m.config_name.clone(), m.wire.clone()));
-        }
-    }
-    // Explicit profile names always resolve to that exact wire id.
-    for entry in entries {
-        let name = entry
-            .get("config_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        for wire in detail_wires(entry) {
-            if wire.contains("__") {
-                lookup.push((wire.to_lowercase(), name.clone(), wire));
+        for key in [m.config_name.as_str(), &m.display, &m.wire, bare] {
+            if key.to_lowercase() == wanted_lower {
+                return Ok((m.config_name.clone(), m.wire.clone()));
             }
         }
     }
-    let mut seen = std::collections::HashSet::new();
-    for (key, config, wire) in lookup {
-        if key == wanted_lower && seen.insert(key.clone()) {
-            return Ok((config, wire));
+    // Explicit profile names always resolve to that exact wire id.
+    if wanted.contains("__") {
+        for entry in entries {
+            for wire in detail_wires(entry) {
+                if wire.to_lowercase() == wanted_lower {
+                    let name = entry.get("config_name").and_then(Value::as_str).unwrap_or("");
+                    return Ok((name.to_owned(), wire));
+                }
+            }
         }
     }
     for entry in entries {
@@ -646,12 +743,20 @@ impl SseReader {
     fn find_split(&self) -> Option<(usize, usize)> {
         let start = self.scan.min(self.buffer.len());
         let rest = &self.buffer[start..];
-        if let Some(i) = rest.windows(2).position(|w| w == b"\n\n") {
-            return Some((start + i, 2));
+        // A single HTTP chunk can contain both LF and CRLF events. Split on
+        // the first blank line, regardless of the following event's style.
+        for (i, &byte) in rest.iter().enumerate() {
+            if byte == b'\n' {
+                let next = &rest[i + 1..];
+                if next.starts_with(b"\n") {
+                    return Some((start + i, 2));
+                }
+                if next.starts_with(b"\r\n") {
+                    return Some((start + i, 3));
+                }
+            }
         }
-        rest.windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .map(|i| (start + i, 4))
+        None
     }
 
     fn take_event(&mut self) -> Option<SseEvent> {
@@ -662,10 +767,7 @@ impl SseReader {
                 self.scan = self.buffer.len().saturating_sub(3);
                 return None;
             };
-            let block = self.buffer[..idx].to_vec();
-            self.buffer.drain(..idx + sep);
-            self.scan = self.scan.saturating_sub(idx + sep);
-            let text = String::from_utf8_lossy(&block);
+            let text = String::from_utf8_lossy(&self.buffer[..idx]);
             let mut event = String::new();
             let mut data_lines = Vec::new();
             for line in text.lines() {
@@ -673,13 +775,16 @@ impl SseReader {
                 if let Some(rest) = line.strip_prefix("event:") {
                     event = rest.trim().to_string();
                 } else if let Some(rest) = line.strip_prefix("data:") {
-                    data_lines.push(rest.trim().to_string());
+                    data_lines.push(rest.trim());
                 }
             }
-            if data_lines.is_empty() {
+            let has_data = !data_lines.is_empty();
+            let payload = data_lines.join("\n");
+            self.buffer.drain(..idx + sep);
+            self.scan = 0;
+            if !has_data {
                 continue;
             }
-            let payload = data_lines.join("\n");
             let data = serde_json::from_str(&payload).unwrap_or_else(|_| json!({"_raw": payload}));
             return Some(SseEvent { event, data });
         }
@@ -720,7 +825,10 @@ pub fn read_events(
     tokio::spawn(async move {
         let mut stream = response.bytes_stream();
         let mut reader = SseReader::new();
-        while let Some(chunk) = stream.next().await {
+        while let Some(chunk) = tokio::select! {
+            _ = tx.closed() => return,
+            next = stream.next() => next,
+        } {
             let chunk = match chunk {
                 Ok(chunk) => chunk,
                 Err(e) => {

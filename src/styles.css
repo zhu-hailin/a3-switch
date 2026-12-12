@@ -135,6 +135,42 @@ code {
   border-radius: 6px;
 }
 
+.settings-back {
+  min-height: 28px;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  width: fit-content;
+}
+.settings-back svg { color: var(--secondary); }
+.settings-back:hover, .settings-back:hover svg { color: var(--action); }
+.sidebar-nav.settings-nav { gap: 4px; }
+.settings-update { margin-top: 12px; }
+.release-line { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.release-channel {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--selected);
+  color: var(--selected-ink);
+}
+.settings-row.release-saved {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  color: var(--online);
+  font-size: 13px;
+}
+.release-saved code { color: var(--secondary); }
+.release-notes { font-size: 13px; padding: 3px 0; }
+.release-notes summary { font-weight: 600; cursor: pointer; }
+.release-notes p {
+  margin-top: 8px;
+  color: var(--secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.75;
+}
+
 .sidebar-nav {
   display: grid;
   align-content: start;
@@ -191,6 +227,11 @@ code {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.nav-item:has(.traffic-signal) {
+  padding-right: 5px;
+  gap: 5px;
 }
 
 .sidebar-footer {
@@ -431,11 +472,20 @@ code {
   margin: 0;
 }
 
+.account-grid dd code { font-size: 11.5px; }
+
 .address-list {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.endpoint-value, .model-count {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .key-row {
@@ -704,6 +754,34 @@ code {
   outline: none;
 }
 
+.model-settings { gap: 14px; }
+.model-settings > .muted { margin-top: -6px; }
+.model-toolbar { flex-wrap: wrap; }
+.context-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  white-space: nowrap;
+}
+.context-sort:hover, [aria-sort]:not([aria-sort="none"]) .context-sort { color: var(--action); }
+.model-table .long-context { color: var(--pixel); font-weight: 600; }
+.model-actions, .model-count label, .model-column {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.model-column { gap: 9px; }
+.model-actions { justify-content: flex-end; gap: 0; }
+.model-table .button { padding-inline: 5px; }
+.button.icon-copy { min-width: 28px; }
+.button.probe-button { min-width: 62px; gap: 4px; }
+.probe-error, .button[data-copy-state="failed"] { color: var(--error-text); }
+.probe-ok { color: var(--online); font-variant-numeric: tabular-nums; }
+.probe-ok, .probe-error { margin-top: 2px; font-size: 11.5px; overflow-wrap: anywhere; }
+.model-count label, .model-column:has(input) { cursor: pointer; }
+.wb-credentials summary { font-size: 14px; font-weight: 600; cursor: pointer; }
+.wb-credentials[open] summary { margin-bottom: 8px; }
+
 .model-table {
   width: 100%;
   table-layout: fixed;
@@ -734,10 +812,14 @@ code {
 
 .model-table th:not(:first-child),
 .model-table td:not(:first-child) {
-  width: 94px;
+  width: 76px;
+  padding-inline: 8px;
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
+
+.model-table th:last-child, .model-table td:last-child { width: 112px; }
+.model-table th:last-child { padding-right: 16px; }
 
 .model-table tbody td {
   border-top: 1px solid var(--line);
@@ -765,10 +847,12 @@ code {
   gap: 9px;
   min-height: 43px;
   padding: 6px 12px;
-  cursor: pointer;
+  cursor: text;
 }
 
-.model-label input {
+.model-label:has(input) { cursor: pointer; }
+
+.model-section input[type="checkbox"] {
   flex: none;
   width: 14px;
   height: 14px;
@@ -778,10 +862,12 @@ code {
 
 .model-text {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  flex: 1;
   min-width: 0;
 }
 
-.model-name,
+.model-name > span:first-child,
 .model-id {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -789,6 +875,9 @@ code {
 }
 
 .model-name {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
   font-size: 13px;
   font-weight: 560;
 }
@@ -824,6 +913,12 @@ code {
   .workspace-scroll {
     padding-inline: 24px;
   }
+
+  .sidebar { padding-inline: 7px; }
+  .nav-item:has(.traffic-signal) { padding-inline: 5px; gap: 4px; }
+  .account-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .model-table th:not(:first-child, :last-child),
+  .model-table td:not(:first-child, :last-child) { width: 66px; }
 }
 
 @media (max-width: 600px) {
@@ -870,6 +965,8 @@ code {
   .sidebar-nav {
     grid-column: 1 / -1;
   }
+  .settings-nav { flex-wrap: wrap; }
+  .settings-row.release-asset { grid-template-columns: minmax(0, 1fr); }
 
   .nav-item {
     width: auto;
@@ -902,9 +999,15 @@ code {
 
   .model-table th:not(:first-child),
   .model-table td:not(:first-child) {
-    width: 62px;
-    padding-inline: 6px;
+    width: 58px;
+    padding-inline: 3px;
   }
+  .model-table th:last-child, .model-table td:last-child { width: 92px; }
+  .model-table th:last-child { padding-right: 12px; }
+  .model-toolbar .section-actions { flex-wrap: wrap; }
+  .model-name { flex-wrap: wrap; }
+  .model-name > span:first-child { white-space: normal; overflow-wrap: anywhere; }
+  .page-heading:has(.page-switches) { flex-wrap: wrap; }
 }
 
 @media (max-width: 370px) {
@@ -955,22 +1058,6 @@ code {
   font-weight: 400;
 }
 
-.choice-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.choice-group .button {
-  gap: 6px;
-}
-
-.choice-group .button[aria-pressed="true"] {
-  border-color: var(--action);
-  background: var(--action);
-  color: var(--action-text);
-}
-
 .settings-input {
   width: 108px;
   height: 30px;
@@ -991,6 +1078,19 @@ code {
 .settings-input:disabled {
   opacity: 0.55;
 }
+.effort-control, .effort-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.effort-control select {
+  width: 132px;
+  font-family: var(--font-ui);
+  cursor: pointer;
+}
+.effort-meter { gap: 2px; align-items: flex-end; }
+.effort-meter i { width: 3px; background: var(--line); }
+.effort-meter i[data-lit="true"] { background: var(--action); }
 .page-switches {
   display: flex;
   align-items: center;
@@ -998,9 +1098,10 @@ code {
 }
 
 .model-provider {
-  color: var(--secondary);
+  flex: none;
+  color: var(--pixel);
   font-size: 12px;
-  font-weight: 400;
+  font-weight: 500;
 }
 
 /* --- credential form (WorkBuddy) ------------------------------------------- */

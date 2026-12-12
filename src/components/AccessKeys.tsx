@@ -1,5 +1,6 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
-import { Check, Copy, Plus, Trash2 } from "lucide-react";
+import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { Plus, Trash2 } from "lucide-react";
+import { CopyButton } from "./CopyButton";
 import type { CreatedKey, KeyView } from "../bindings";
 
 type Props = {
@@ -14,40 +15,6 @@ type Dialog =
   | { kind: "create" }
   | { kind: "created"; secret: string }
   | { kind: "delete"; item: KeyView };
-
-function CopyKeyButton({ secret, label }: { secret: string; label: string }) {
-  const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
-  useEffect(() => {
-    if (state === "idle") return;
-    const timer = window.setTimeout(() => setState("idle"), 1800);
-    return () => window.clearTimeout(timer);
-  }, [state]);
-
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(secret);
-      setState("copied");
-    } catch {
-      setState("failed");
-    }
-  }
-
-  const Icon = state === "copied" ? Check : Copy;
-  return (
-    <button
-      type="button"
-      className="button button-quiet"
-      data-copy-state={state}
-      aria-label={label}
-      onClick={() => void copy()}
-    >
-      <Icon size={14} aria-hidden="true" />
-      <span role="status">
-        {state === "copied" ? "已复制" : state === "failed" ? "复制失败" : "复制"}
-      </span>
-    </button>
-  );
-}
 
 export function AccessKeys({ entries, defaultKey, disabled, onCreate, onDelete }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -123,7 +90,7 @@ export function AccessKeys({ entries, defaultKey, disabled, onCreate, onDelete }
           {defaultKey
             ? <code>{defaultKey.slice(0, 6)}••••••••</code>
             : <span className="muted">启动后可查看</span>}
-          {defaultKey && <CopyKeyButton secret={defaultKey} label="复制默认密钥" />}
+          {defaultKey && <CopyButton value={defaultKey} label="复制默认密钥" />}
         </li>
         {entries.map((item) => (
           <li className="key-row" key={item.id}>
@@ -185,7 +152,7 @@ export function AccessKeys({ entries, defaultKey, disabled, onCreate, onDelete }
                     value={view.secret}
                     readOnly
                   />
-                  <CopyKeyButton secret={view.secret} label="复制新密钥" />
+                  <CopyButton value={view.secret} label="复制新密钥" />
                 </div>
               </>
             )}

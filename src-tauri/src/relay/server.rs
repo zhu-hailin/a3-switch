@@ -1,12 +1,12 @@
 //! Axum HTTP relay: OpenAI Chat Completions and Anthropic Messages endpoints
-//! backed by a signed-in Trae CN account.
+//! backed by Trae and WorkBuddy.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Extension, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
@@ -15,12 +15,17 @@ use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
 
 use super::access::authorized;
+use super::activity::{Activity, Pending};
 use super::auth::{CredentialStore, SharedStore};
 use super::config::SharedConfig;
 use super::convert::{self, ToolFragment};
+use super::effort::Effort;
 use super::gateway::{self, Gateway, GatewayConfig, ModelInfo};
 use super::workbuddy::{self, WorkBuddy};
 use super::ApiError;
+
+mod probe;
+pub use probe::{probe_model, ProbeResult};
 
 /// Largest accepted request body.
 ///
@@ -34,12 +39,30 @@ const MAX_REQUEST_BYTES: usize = 256 * 1024 * 1024;
 
 const CATALOG_TTL: Duration = Duration::from_secs(300);
 
+/// The desktop and HTTP server share one immutable catalog per refresh.
+pub struct CatalogSnapshot {
+    entries: Vec<Value>,
+    pub models: Vec<ModelInfo>,
+    names: Vec<String>,
+    fetched_at: Instant,
+}
+
+impl CatalogSnapshot {
+    pub fn supports_max(&self, config_name: &str) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.get("config_name").and_then(Value::as_str) == Some(config_name)
+                && entry.get("model_detail_list").and_then(Value::as_array).is_some_and(|details| {
+                    details.iter().any(|detail| {
+                        detail.get("model_name").and_then(Value::as_str)
+                            .is_some_and(|wire| wire.ends_with("__max"))
+                    })
+                })
+        })
+    }
+}
+
 pub struct Catalog {
-    entries: Mutex<Vec<Value>>,
-    models: Mutex<Vec<ModelInfo>>,
-    fetched_at: Mutex<Option<std::time::Instant>>,
-    /// Held only while one caller refreshes, so the rest wait instead of
-    /// firing the same upstream call once each.
+    current: Mutex<Option<Arc<CatalogSnapshot>>>,
     refreshing: Mutex<()>,
     gateway: Arc<Gateway>,
     store: SharedStore,
@@ -48,104 +71,130 @@ pub struct Catalog {
 impl Catalog {
     pub fn new(gateway: Arc<Gateway>, store: SharedStore) -> Arc<Self> {
         Arc::new(Self {
-            entries: Mutex::new(Vec::new()),
-            models: Mutex::new(Vec::new()),
-            fetched_at: Mutex::new(None),
+            current: Mutex::new(None),
             refreshing: Mutex::new(()),
             gateway,
             store,
         })
     }
 
-    /// Cached entries, or `None` when they are missing or stale.
-    async fn cached(&self, force: bool) -> Option<Vec<Value>> {
-        if force {
-            return None;
+    pub async fn snapshot(&self) -> Result<Arc<CatalogSnapshot>, ApiError> {
+        let current = self.current.lock().await.clone();
+        if let Some(snapshot) = &current {
+            if !snapshot.entries.is_empty() && snapshot.fetched_at.elapsed() < CATALOG_TTL {
+                return Ok(snapshot.clone());
+            }
         }
-        let fresh = self
-            .fetched_at
-            .lock()
-            .await
-            .map(|t| t.elapsed() < CATALOG_TTL)
-            .unwrap_or(false);
-        if !fresh {
-            return None;
-        }
-        let entries = self.entries.lock().await;
-        if entries.is_empty() {
-            None
-        } else {
-            Some(entries.clone())
-        }
+        self.refresh(current.as_ref()).await
     }
 
-    async fn load(&self, force: bool) -> Result<Vec<Value>, ApiError> {
-        if let Some(entries) = self.cached(force).await {
-            return Ok(entries);
-        }
-        // The upstream call happens under `refreshing`, never under `entries`:
-        // holding the data lock across the network made every other request
-        // queue behind a refresh that can take up to 30 seconds.
+    /// Collapse concurrent cold starts and misses against the same snapshot.
+    async fn refresh(
+        &self,
+        previous: Option<&Arc<CatalogSnapshot>>,
+    ) -> Result<Arc<CatalogSnapshot>, ApiError> {
         let _refreshing = self.refreshing.lock().await;
-        if let Some(entries) = self.cached(force).await {
-            return Ok(entries);
+        if let Some(current) = self.current.lock().await.as_ref() {
+            if !previous.is_some_and(|old| Arc::ptr_eq(old, current)) {
+                return Ok(current.clone());
+            }
         }
         let cred = self.store.get().await.map_err(ApiError::from)?;
-        let entries = self
-            .gateway
+        let entries = self.gateway
             .fetch_catalog(&cred.token, &cred.user_id, "chat_v3")
             .await
             .map_err(ApiError::from)?;
         let models = gateway::visible_models(&entries, self.gateway.config.context_profile);
-        *self.entries.lock().await = entries.clone();
-        *self.models.lock().await = models;
-        *self.fetched_at.lock().await = Some(std::time::Instant::now());
-        Ok(entries)
+        let names = models.iter().map(|model| model.config_name.clone()).collect();
+        let snapshot = Arc::new(CatalogSnapshot {
+            entries,
+            models,
+            names,
+            fetched_at: Instant::now(),
+        });
+        *self.current.lock().await = Some(snapshot.clone());
+        Ok(snapshot)
     }
 
-    pub async fn models(&self) -> Result<Vec<ModelInfo>, ApiError> {
-        self.load(false).await?;
-        Ok(self.models.lock().await.clone())
+    pub async fn reload(&self) -> Result<Arc<CatalogSnapshot>, ApiError> {
+        let previous = self.current.lock().await.clone();
+        self.refresh(previous.as_ref()).await
     }
 
-    pub async fn resolve(&self, requested: &str) -> Result<(String, String), ApiError> {
-        let entries = self.load(false).await?;
-        match gateway::resolve_model(&entries, requested, self.gateway.config.context_profile) {
-            Ok(hit) => Ok(hit),
+    async fn resolve(
+        &self,
+        snapshot: &Arc<CatalogSnapshot>,
+        requested: &str,
+        effort: Effort,
+    ) -> Result<(String, String, i64, Option<&'static str>), ApiError> {
+        let lookup = |catalog: &CatalogSnapshot| {
+            let (name, wire) = gateway::resolve_cached_model(
+                &catalog.entries,
+                &catalog.models,
+                requested,
+                self.gateway.config.context_profile,
+            )?;
+            let source = gateway::config_source(&catalog.entries, &name);
+            let level = catalog.models.iter().find(|m| m.config_name == name)
+                .and_then(|m| m.efforts.as_deref()).and_then(|levels| effort.trae(levels));
+            Ok((name, wire, source, level))
+        };
+        match lookup(snapshot) {
             Err(gateway::GatewayError::ModelNotFound(_)) => {
-                let entries = self.load(true).await?;
-                gateway::resolve_model(&entries, requested, self.gateway.config.context_profile)
-                    .map_err(ApiError::from)
+                let updated = self.refresh(Some(snapshot)).await?;
+                lookup(&updated).map_err(ApiError::from)
             }
-            Err(e) => Err(ApiError::from(e)),
+            result => result.map_err(ApiError::from),
         }
-    }
-
-    pub async fn config_source(&self, config_name: &str) -> i64 {
-        let entries = self.entries.lock().await;
-        gateway::config_source(&entries, config_name)
-    }
-
-    pub async fn limits(&self, config_name: &str, wire: &str) -> (Option<i64>, Option<i64>) {
-        let entries = self.entries.lock().await;
-        entries
-            .iter()
-            .find(|e| e.get("config_name").and_then(|v| v.as_str()) == Some(config_name))
-            .map(|e| gateway::wire_limits(e, wire))
-            .unwrap_or((None, None))
     }
 }
 
 #[derive(Clone)]
 pub struct RelayState {
     pub key: Arc<String>,
+    activity: Activity,
     managed_keys: Option<SharedConfig>,
     pub catalog: Arc<Catalog>,
     pub gateway: Arc<Gateway>,
     pub store: SharedStore,
-    /// Optional second upstream. `None` when the provider is disabled, so every
-    /// WorkBuddy route disappears and its model ids never shadow Trae's.
+    /// Optional adapter. The desktop can switch it on and off while serving.
     pub workbuddy: Option<Arc<WorkBuddy>>,
+}
+
+impl RelayState {
+    pub fn new(
+        relay_key: String,
+        catalog: Arc<Catalog>,
+        managed_keys: Option<SharedConfig>,
+        workbuddy: Option<Arc<WorkBuddy>>,
+        activity: Activity,
+    ) -> Self {
+        Self {
+            key: Arc::new(relay_key),
+            activity,
+            managed_keys,
+            gateway: catalog.gateway.clone(),
+            store: catalog.store.clone(),
+            catalog,
+            workbuddy,
+        }
+    }
+
+    async fn provider_enabled(&self, id: &str) -> bool {
+        match &self.managed_keys {
+            Some(config) => config.provider_enabled(id).await,
+            None => true,
+        }
+    }
+
+    async fn workbuddy(&self) -> Result<&WorkBuddy, ApiError> {
+        if let Some(wb) = self.workbuddy.as_deref() {
+            if self.provider_enabled("workbuddy").await {
+                return Ok(wb);
+            }
+        }
+        Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "WorkBuddy 供应商未启用。"))
+    }
 }
 
 pub fn router(state: RelayState) -> Router {
@@ -168,12 +217,14 @@ pub fn router(state: RelayState) -> Router {
         // WorkBuddy keeps its own paths: a client pointed at `/wb/v1` reaches
         // only the second upstream, so a Trae outage never takes it down.
         router = router
-            .route("/wb/v1/models", get(wb_models_handler))
-            .route("/wb/v1/chat/completions", post(wb_openai_handler))
-            .route("/wb/v1/messages", post(wb_anthropic_handler))
-            .route("/wb/v1/v1/models", get(wb_models_handler))
-            .route("/wb/v1/v1/chat/completions", post(wb_openai_handler))
-            .route("/wb/v1/v1/messages", post(wb_anthropic_handler));
+            .route("/wb/v1/models", get(models_handler))
+            .route("/wb/v1/chat/completions", post(openai_handler))
+            .route("/wb/v1/messages", post(anthropic_handler))
+            .route("/wb/v1/messages/count_tokens", post(count_tokens_handler))
+            .route("/wb/v1/v1/models", get(models_handler))
+            .route("/wb/v1/v1/chat/completions", post(openai_handler))
+            .route("/wb/v1/v1/messages", post(anthropic_handler))
+            .route("/wb/v1/v1/messages/count_tokens", post(count_tokens_handler));
     }
     // The limit must be layered *after* every route: axum only wraps routes
     // that already exist at the call, so layering first leaves the handlers on
@@ -227,8 +278,7 @@ async fn log_request(
 /// diagnosable instead of invisible.
 async fn unknown_route(method: axum::http::Method, uri: axum::http::Uri) -> Response {
     let path = uri.path().to_string();
-    let query = uri.query().unwrap_or("");
-    super::log::write(&format!("unmatched {method} {path}?{query}"));
+    super::log::write(&format!("unmatched {method} {path}"));
     ApiError::new(StatusCode::NOT_FOUND, format!("未知接口：{path}")).into_response()
 }
 
@@ -242,13 +292,23 @@ async fn unknown_route(method: axum::http::Method, uri: axum::http::Uri) -> Resp
 /// one flat divisor underestimated Chinese by half.
 async fn count_tokens_handler(
     State(state): State<RelayState>,
+    uri: Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     if !authorized(&headers, &state.key, state.managed_keys.as_deref()).await {
         return ApiError::unauthorized().into_response();
     }
-    let body: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    if uri.path().starts_with("/wb/") {
+        if let Err(e) = state.workbuddy().await {
+            return e.into_response();
+        }
+    }
+    let body = match serde_json::from_slice::<Value>(&body) {
+        Ok(value @ Value::Object(_)) => value,
+        Ok(_) => return ApiError::bad_request("请求体须为 JSON 对象。").into_response(),
+        Err(_) => return ApiError::bad_request("请求体不是有效 JSON。").into_response(),
+    };
     let mut cjk = 0usize;
     let mut other = 0usize;
     let mut visit = |text: &str| {
@@ -319,7 +379,6 @@ fn collect_text(value: &Value, visit: &mut impl FnMut(&str)) {
 /// echo back `id`, so the hint travels inside the selector itself. Both the
 /// full-width and ASCII parentheses are accepted because the annotation is
 /// rendered by whatever UI the user pastes it into.
-#[allow(dead_code)] // Provider dispatch is staged separately from model discovery.
 fn split_provider(model: &str) -> (Option<&'static str>, &str) {
     let trimmed = model.trim();
     for (suffix, provider) in [
@@ -341,147 +400,160 @@ fn split_provider(model: &str) -> (Option<&'static str>, &str) {
     (None, trimmed)
 }
 
-fn provider_label(provider: &str) -> &'static str {
-    if provider == "workbuddy" {
-        "WorkBuddy"
+pub fn model_id(name: &str, provider: &str) -> String {
+    let label = if provider == "workbuddy" { "WorkBuddy" } else { "Trae" };
+    format!("{name}（{label}）")
+}
+
+struct RoutedChat<'a> {
+    body: Value,
+    effort: Effort,
+    workbuddy: Option<&'a WorkBuddy>,
+    activity: Pending,
+    // Keep the client's tagged selector out of the upstream request.
+    reply_id: Option<String>,
+}
+
+/// Select the provider before consulting either catalog. A bare id stays
+/// on the endpoint's default provider, even if the other one knows the id.
+async fn route_chat<'a>(
+    state: &'a RelayState,
+    uri: &Uri,
+    headers: &HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Result<RoutedChat<'a>, ApiError> {
+    if !authorized(headers, &state.key, state.managed_keys.as_deref()).await {
+        return Err(ApiError::unauthorized());
+    }
+    let mut body = match serde_json::from_slice::<Value>(&raw_body) {
+        Ok(value @ Value::Object(_)) => value,
+        Ok(_) => return Err(ApiError::bad_request("请求体须为 JSON 对象。")),
+        Err(_) => return Err(ApiError::bad_request("请求体不是有效 JSON。")),
+    };
+    drop(raw_body);
+    let requested = body.get("model").and_then(Value::as_str).unwrap_or("").trim();
+    let stripped = convert::strip_context_suffix(requested);
+    let (hint, model) = split_provider(&stripped);
+    let reply_id = hint.map(|_| requested.to_owned());
+    let model = if hint.is_some() { convert::strip_context_suffix(model) } else { stripped };
+    if model.is_empty() {
+        return Err(ApiError::bad_request("需要 model 字段。"));
+    }
+    let dedicated = uri.path().starts_with("/wb/");
+    if dedicated && hint == Some("trae") {
+        return Err(ApiError::bad_request("WorkBuddy 专用地址不接受 Trae 模型。"));
+    }
+    body["model"] = Value::String(model);
+    let workbuddy = if dedicated || hint == Some("workbuddy") {
+        Some(state.workbuddy().await?)
     } else {
-        "Trae"
-    }
-}
-
-#[allow(dead_code)]
-async fn trae_has_model(state: &RelayState, model: &str) -> bool {
-    let bare = convert::strip_context_suffix(model);
-    match state.catalog.models().await {
-        Ok(list) => list
-            .iter()
-            .any(|m| m.config_name.eq_ignore_ascii_case(&bare)),
-        Err(_) => false,
-    }
-}
-
-#[allow(dead_code)]
-async fn wb_has_model(state: &RelayState, model: &str) -> bool {
-    match state.workbuddy.as_ref() {
-        Some(wb) => wb.has_model(model).await,
-        None => false,
-    }
-}
-
-/// Which upstream serves `model`.
-///
-/// An explicit hint always wins, so a user can force a side for an id that both
-/// upstreams offer. Without a hint Trae is tried first — it is the primary
-/// upstream and the bare id has always meant Trae — and an id Trae does not
-/// publish falls through to WorkBuddy.
-#[allow(dead_code)]
-async fn route_provider(state: &RelayState, hint: Option<&str>, model: &str) -> &'static str {
-    match hint {
-        Some("workbuddy") => "workbuddy",
-        Some(_) => "trae",
-        None => {
-            if trae_has_model(state, model).await {
-                "trae"
-            } else if wb_has_model(state, model).await {
-                "workbuddy"
-            } else {
-                // Neither side claims it; let Trae produce the not-found error.
-                "trae"
-            }
+        if !state.provider_enabled("trae").await {
+            return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Trae 供应商未启用。"));
         }
-    }
+        None
+    };
+    let provider = if workbuddy.is_some() { "workbuddy" } else { "trae" };
+    let activity = state.activity.begin(provider, body["model"].as_str().unwrap());
+    let setting = match &state.managed_keys {
+        Some(config) => config.reasoning_effort().await,
+        None => Effort::Auto,
+    };
+    let effort = setting.requested(&body);
+    Ok(RoutedChat { body, workbuddy, reply_id, activity, effort })
 }
 
-/// One row of the merged model list, before ids are disambiguated.
-struct ModelRow {
-    id: String,
-    display: String,
-    provider: &'static str,
-    context: Option<i64>,
-    max_output: Option<i64>,
-}
-
-async fn models_handler(State(state): State<RelayState>, headers: HeaderMap) -> Response {
+async fn models_handler(State(state): State<RelayState>, uri: Uri, headers: HeaderMap) -> Response {
     if !authorized(&headers, &state.key, state.managed_keys.as_deref()).await {
         return ApiError::unauthorized().into_response();
     }
-    let trae = match state.catalog.models().await {
-        Ok(m) => m,
-        Err(e) => return e.into_response(),
-    };
-    // A disabled or misconfigured second upstream must not break the list: the
-    // primary models are still usable, so the merge degrades to Trae alone.
-    let workbuddy = match state.workbuddy.as_ref() {
-        Some(wb) => wb.models(false).await.unwrap_or_default(),
-        None => Vec::new(),
-    };
-
-    let mut rows: Vec<ModelRow> = Vec::new();
-    for m in &trae {
-        rows.push(ModelRow {
-            id: m.config_name.clone(),
-            display: m.display.clone(),
-            provider: "trae",
-            context: m.context,
-            max_output: m.max_output,
-        });
-        if m.context.unwrap_or(0) >= 1_000_000 {
-            rows.push(ModelRow {
-                id: format!("{}[1m]", m.config_name),
-                display: format!("{} (1M)", m.display),
-                provider: "trae",
-                context: m.context,
-                max_output: m.max_output,
-            });
+    let dedicated = uri.path().starts_with("/wb/");
+    if dedicated {
+        if let Err(e) = state.workbuddy().await {
+            return e.into_response();
         }
     }
-    for m in &workbuddy {
-        rows.push(ModelRow {
-            id: m.config_name.clone(),
-            display: m.display.clone(),
-            provider: "workbuddy",
-            context: m.context,
-            max_output: m.max_output,
-        });
-    }
+    // A dedicated listing never waits for the other provider.
+    let (trae, wb) = tokio::join!(
+        provider_models(&state, "trae", !dedicated),
+        provider_models(&state, "workbuddy", state.workbuddy.is_some()),
+    );
+    let data = match (trae, wb) {
+        (Ok(mut rows), Ok(more)) => {
+            rows.extend(more);
+            rows
+        }
+        (Err(e), Ok(rows)) if !rows.is_empty() => {
+            super::log::write(&format!("trae catalog failed status={}", e.status));
+            rows
+        }
+        (Ok(rows), Err(e)) if !rows.is_empty() => {
+            super::log::write(&format!("workbuddy catalog failed status={}", e.status));
+            rows
+        }
+        (Err(e), _) | (_, Err(e)) => return e.into_response(),
+    };
+    axum::Json(json!({"object":"list", "data":data})).into_response()
+}
 
-    // An id offered by both upstreams cannot stay bare: a client echoing it back
-    // would reach whichever upstream is checked first, silently. Those ids carry
-    // the provider in the id itself, which `split_provider` reverses on the way in.
-    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for row in &rows {
-        *counts.entry(row.id.as_str()).or_insert(0) += 1;
+async fn provider_models(
+    state: &RelayState,
+    provider: &'static str,
+    include: bool,
+) -> Result<Vec<Value>, ApiError> {
+    if !include {
+        return Ok(Vec::new());
     }
+    let selected = match &state.managed_keys {
+        Some(config) => match config.model_selection(provider).await {
+            Some(ids) => ids,
+            None => return Ok(Vec::new()),
+        },
+        None => Vec::new(),
+    };
+    if provider == "trae" {
+        let snapshot = state.catalog.snapshot().await?;
+        Ok(listed_models(provider, &snapshot.models, &selected))
+    } else {
+        let wb = state.workbuddy().await?;
+        let models = wb.models(false).await.map_err(|e| ApiError::upstream(e.to_string()))?;
+        Ok(listed_models(provider, &models, &selected))
+    }
+}
 
-    let data: Vec<Value> = rows
-        .iter()
-        .map(|row| {
-            let label = provider_label(row.provider);
-            let ambiguous = counts.get(row.id.as_str()).copied().unwrap_or(1) > 1;
-            let id = if ambiguous {
-                format!("{}（{label}）", row.id)
-            } else {
-                row.id.clone()
-            };
+fn listed_models(provider: &str, models: &[ModelInfo], selected: &[String]) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for model in models {
+        // Filter the original name before expanding context variants or labels.
+        if !selected.is_empty() && !selected.contains(&model.config_name) {
+            continue;
+        }
+        let mut add = |id: &str, display: &str| {
             let mut item = json!({
-                "id": id,
+                "id": model_id(id, provider),
                 "object": "model",
                 "created": 0,
-                "owned_by": row.provider,
-                "provider": row.provider,
-                "display_name": format!("{}（{label}）", row.display),
-                "config_name": row.id,
-                "context_window": row.context,
-                "max_output_tokens": row.max_output,
+                "owned_by": provider,
+                "provider": provider,
+                "display_name": model_id(display, provider),
+                "config_name": id,
+                "context_window": model.context,
+                "max_output_tokens": model.max_output,
             });
-            if let Some(context) = row.context {
+            if let Some(context) = model.context {
                 item["context_length"] = json!(context);
+                item["context_source"] = json!(model.context_source);
             }
-            item
-        })
-        .collect();
-
-    (StatusCode::OK, axum::Json(json!({"object": "list", "data": data}))).into_response()
+            if let Some(options) = &model.efforts {
+                item["supported_reasoning_efforts"] = json!(options);
+            }
+            rows.push(item);
+        };
+        add(&model.config_name, &model.display);
+        if model.context.unwrap_or(0) >= 1_000_000 {
+            add(&format!("{}[1m]", model.config_name), &format!("{} (1M)", model.display));
+        }
+    }
+    rows
 }
 
 /// Consume an OpenAI-shaped SSE stream (WorkBuddy) into `result`.
@@ -494,14 +566,27 @@ async fn collect_openai_stream(
     result: &mut StreamResult,
     mut on_event: impl FnMut(StreamEvent) -> Result<(), ApiError>,
 ) -> Result<(), ApiError> {
-    let mut body = response.bytes_stream();
-    let mut buffer = String::new();
+    // Finish a last unterminated data line at EOF. Decode only whole lines:
+    // transport chunks can end in the middle of a UTF-8 character.
+    let eof = Ok(axum::body::Bytes::from_static(b"\n"));
+    let mut body = response.bytes_stream().chain(futures_util::stream::iter([eof]));
+    let mut pending = Vec::new();
     let mut upstream_error: Option<String> = None;
     while let Some(chunk) = body.next().await {
         let chunk = chunk.map_err(|e| ApiError::upstream(format!("读取上游流失败: {e}")))?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(pos) = buffer.find('\n') {
-            let line: String = buffer.drain(..=pos).collect();
+        for part in chunk.split_inclusive(|byte| *byte == b'\n') {
+            if !part.ends_with(b"\n") {
+                pending.extend_from_slice(part);
+                continue;
+            }
+            let mut buffered = std::mem::take(&mut pending);
+            let line = if buffered.is_empty() {
+                part
+            } else {
+                buffered.extend_from_slice(part);
+                &buffered
+            };
+            let line = String::from_utf8_lossy(line);
             let line = line.trim();
             let Some(data) = line.strip_prefix("data:") else {
                 continue;
@@ -769,9 +854,11 @@ impl TraeRequestTiming {
             .saturating_sub(self.catalog_wait + self.credential_wait);
         let elapsed_ms = |at: Instant| at.duration_since(self.started).as_millis();
         format!(
-            "input_bytes={} upstream_bytes={} read_body_ms={} local_prepare_ms={} catalog_ms={} credentials_ms={} upstream_headers_ms={} headers_ms={} first_content_ms={} first_text_ms={}",
+            "input_bytes={} upstream_bytes={} upstream_json_bytes={} gzip_ms={} read_body_ms={} local_prepare_ms={} catalog_ms={} credentials_ms={} upstream_headers_ms={} headers_ms={} first_content_ms={} first_text_ms={}",
             self.input_bytes,
             upstream.request_bytes,
+            upstream.json_bytes,
+            upstream.gzip_time.as_millis(),
             elapsed_ms(self.received),
             local.as_millis(),
             self.catalog_wait.as_millis(),
@@ -823,7 +910,28 @@ fn forward_thinking() -> bool {
     })
 }
 
-fn sse_response(stream: impl futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> + Send + 'static) -> Response {
+type SseFrame = Result<Vec<u8>, std::io::Error>;
+type SseTx = tokio::sync::mpsc::UnboundedSender<SseFrame>;
+
+/// Stop reading upstream as soon as the client drops the response body.
+fn spawn_sse(tx: SseTx, producer: impl std::future::Future<Output = ()> + Send + 'static) {
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = tx.closed() => {}
+            _ = producer => {}
+        }
+    });
+}
+
+fn sse_response(rx: tokio::sync::mpsc::UnboundedReceiver<SseFrame>) -> Response {
+    // Waiting on the receiver sends heartbeats only during silence and ends
+    // the response as soon as the last producer is done.
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+            Ok(frame) => frame.map(|frame| (frame, rx)),
+            Err(_) => Some((Ok(b": keep-alive\n\n".to_vec()), rx)),
+        }
+    });
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
@@ -847,29 +955,35 @@ fn chunk(model: &str, request_id: &str, delta: Value, finish: Option<&str>, usag
     event
 }
 
+fn record_effort(
+    activity: &Pending, provider: &str, model: &str, requested: Effort, applied: Option<&'static str>,
+) {
+    activity.resolved(model, applied);
+    if requested != Effort::Auto {
+        super::log::write(&format!(
+            "{provider} effort model={:?} requested={} sent={}",
+            model.chars().take(96).collect::<String>(), requested.name(), applied.unwrap_or("default"),
+        ));
+    }
+}
+
 async fn openai_handler(
     State(state): State<RelayState>,
     Extension(RequestStarted(started)): Extension<RequestStarted>,
+    uri: Uri,
     headers: HeaderMap,
     raw_body: axum::body::Bytes,
 ) -> Response {
     let mut timing = TraeRequestTiming::new(started, raw_body.len());
-    if !authorized(&headers, &state.key, state.managed_keys.as_deref()).await {
-        return ApiError::unauthorized().into_response();
-    }
-    let body: Value = match serde_json::from_slice(&raw_body) {
-        Ok(v) => v,
-        Err(_) => return ApiError::bad_request("请求体不是有效 JSON。").into_response(),
+    let RoutedChat { body, workbuddy, reply_id, mut activity, effort } = match route_chat(&state, &uri, &headers, raw_body).await {
+        Ok(chat) => chat,
+        Err(e) => return e.into_response(),
     };
-    drop(raw_body);
+    if let Some(wb) = workbuddy {
+        return wb_openai_response(wb, body, reply_id, activity, effort).await;
+    }
     let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
-    let Some(model_raw) = body.get("model").and_then(|v| v.as_str()).map(|s| s.trim()) else {
-        return ApiError::bad_request("需要 model 字段。").into_response();
-    };
-    if model_raw.is_empty() {
-        return ApiError::bad_request("需要 model 字段。").into_response();
-    }
-    let model = convert::strip_context_suffix(model_raw);
+    let model = body["model"].as_str().unwrap().to_owned();
     let stream = match body.get("stream") {
         None => false,
         Some(Value::Bool(b)) => *b,
@@ -880,14 +994,22 @@ async fn openai_handler(
         Err(e) => return e.into_response(),
     };
     let catalog_started = Instant::now();
-    let (config_name, wire_name) = match state.catalog.resolve(&model).await {
+    let catalog = match state.catalog.snapshot().await {
+        Ok(snapshot) => snapshot,
+        Err(e) => return e.into_response(),
+    };
+    let (config_name, wire_name, config_source, level) = match state.catalog.resolve(&catalog, &model, effort).await {
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    let config_source = state.catalog.config_source(&config_name).await;
     timing.catalog_wait = catalog_started.elapsed();
-    let extra = convert::openai_gateway_extra(&body);
+    let model = reply_id.unwrap_or(model);
+    let mut extra = convert::openai_gateway_extra(&body);
     drop(body);
+    record_effort(&activity, "trae", &config_name, effort, level);
+    if let Some(value) = level {
+        extra.insert("reasoning_effort_level".into(), json!(value));
+    }
     let (upstream, _sid) = gateway::build_chat_body(
         &config_name,
         &wire_name,
@@ -911,14 +1033,14 @@ async fn openai_handler(
     };
 
     if stream {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Vec<u8>, std::io::Error>>();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let model_owned = model.clone();
         let request_id_stream = request_id.clone();
-        tokio::spawn(async move {
-            let _keep_alive = spawn_keep_alive(tx.clone());
+        spawn_sse(tx.clone(), async move {
             let mut result = StreamResult::new();
             let mut sent_role = false;
             let outcome = collect_stream(response, &mut result, |event| {
+                activity.first_output();
                 let mut delta = match event {
                     StreamEvent::Text(t) => json!({"content": t}),
                     StreamEvent::Reasoning(r) => json!({"reasoning_content": r}),
@@ -962,14 +1084,14 @@ async fn openai_handler(
             }
             timing.log("openai", &request_id_stream, &wire_name, &upstream_timing, &result);
         });
-        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
-        });
-        return sse_response(stream);
+        return sse_response(rx);
     }
 
     let mut result = StreamResult::new();
-    let outcome = collect_stream(response, &mut result, |_| Ok(())).await;
+    let outcome = collect_stream(response, &mut result, |_| {
+        activity.first_output();
+        Ok(())
+    }).await;
     timing.log("openai", &request_id, &wire_name, &upstream_timing, &result);
     if let Err(e) = outcome {
         return e.into_response();
@@ -1035,20 +1157,17 @@ fn normalize_finish_reason(finish: &str, has_tool_calls: bool) -> FinishReasons 
 async fn anthropic_handler(
     State(state): State<RelayState>,
     Extension(RequestStarted(started)): Extension<RequestStarted>,
+    uri: Uri,
     headers: HeaderMap,
     raw_body: axum::body::Bytes,
 ) -> Response {
     let mut timing = TraeRequestTiming::new(started, raw_body.len());
-    if !authorized(&headers, &state.key, state.managed_keys.as_deref()).await {
-        return ApiError::unauthorized().into_response();
-    }
-    let body: Value = match serde_json::from_slice(&raw_body) {
-        Ok(v) => v,
-        Err(_) => return ApiError::bad_request("请求体不是有效 JSON。").into_response(),
+    let RoutedChat { body, workbuddy, reply_id, mut activity, effort } = match route_chat(&state, &uri, &headers, raw_body).await {
+        Ok(chat) => chat,
+        Err(e) => return e.into_response(),
     };
-    drop(raw_body);
-    if !body.is_object() {
-        return ApiError::bad_request("请求体须为 JSON 对象。").into_response();
+    if let Some(wb) = workbuddy {
+        return wb_anthropic_response(wb, body, reply_id, activity, effort).await;
     }
     // Record the shape of every turn. Without this a failure only reaches the
     // user as "disconnected", and the cause (size, tool count, model) is lost.
@@ -1062,12 +1181,12 @@ async fn anthropic_handler(
         body.get("model").and_then(|v| v.as_str()).unwrap_or("")
     ));
     let catalog_started = Instant::now();
-    let names: Vec<String> = match state.catalog.models().await {
-        Ok(models) => models.into_iter().map(|m| m.config_name).collect(),
+    let catalog = match state.catalog.snapshot().await {
+        Ok(snapshot) => snapshot,
         Err(e) => return e.into_response(),
     };
     timing.catalog_wait = catalog_started.elapsed();
-    let req = match convert::from_anthropic(&body, &names) {
+    let req = match convert::from_anthropic(&body, &catalog.names) {
         Ok(r) => r,
         Err(e) => {
             super::log::write(&format!(
@@ -1081,18 +1200,20 @@ async fn anthropic_handler(
     };
     drop(body);
     let catalog_started = Instant::now();
-    let (config_name, wire_name) = match state.catalog.resolve(&req.model).await {
+    let (config_name, wire_name, config_source, level) = match state.catalog.resolve(&catalog, &req.model, effort).await {
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    let config_source = state.catalog.config_source(&config_name).await;
     timing.catalog_wait += catalog_started.elapsed();
     let mut extra = req.generation_extra;
+    record_effort(&activity, "trae", &config_name, effort, level);
+    if let Some(value) = level {
+        extra.insert("reasoning_effort_level".into(), json!(value));
+    }
     let tool_count = req.tools.len();
     let message_count = req.messages.len();
     if tool_count > 0 {
-        let tools = Value::Array(req.tools);
-        extra.insert("tools".into(), Value::Array(convert::gateway_tools(Some(&tools))));
+        extra.insert("tools".into(), Value::Array(req.tools));
         if let Some(choice) = &req.tool_choice {
             extra.insert("tool_choice".into(), json!(choice));
         }
@@ -1123,178 +1244,18 @@ async fn anthropic_handler(
             return ApiError::from(e).into_response();
         }
     };
-    let model_name = req.model;
+    let model_name = reply_id.unwrap_or(req.model);
 
     if req.stream {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Vec<u8>, std::io::Error>>();
-        // A reasoning model can think for a long time before its first token.
-        // The client measures that silence against its own timeout and reports
-        // a dropped session, so keep the connection visibly alive while the
-        // upstream has nothing to say yet.
-        tokio::spawn(async move {
-            // The guard lives inside this task, so it releases the ticker when
-            // streaming finishes — including on an early error return, which
-            // previously left the channel open and hung the client.
-            let _keep_alive = spawn_keep_alive(tx.clone());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        spawn_sse(tx.clone(), async move {
+            let mut streamer = AnthropicStreamer::new(tx);
+            streamer.start(&request_id, &model_name);
             let mut result = StreamResult::new();
-            let mut text_open = false;
-            let mut thinking_open = false;
-            let mut thinking_index = 0u32;
-            let mut block_index = 0u32;
-            let mut tool_blocks: std::collections::HashMap<u32, u32> =
-                std::collections::HashMap::new();
-            let mut tool_pending: std::collections::HashMap<u32, String> =
-                std::collections::HashMap::new();
-
-            // Open the message immediately. The client treats a stream that has
-            // not started yet as "waiting for API response" and abandons the
-            // turn once its own timeout expires, which a long first token
-            // easily reaches.
-            let _ = tx.send(Ok(anthropic_event("message_start", &json!({
-                "type": "message_start",
-                "message": {
-                    "id": request_id, "type": "message", "role": "assistant",
-                    "model": model_name, "content": [], "stop_reason": null,
-                    "stop_sequence": null,
-                    "usage": {"input_tokens": 0, "output_tokens": 0}
-                }
-            }))));
-
             let outcome = collect_stream(response, &mut result, |event| {
-                match event {
-                    StreamEvent::Reasoning(thought) => {
-                        if !forward_thinking() {
-                            return Ok(());
-                        }
-                        if text_open {
-                            text_open = false;
-                            let _ = tx.send(Ok(anthropic_event("content_block_stop", &json!({
-                                "type": "content_block_stop", "index": block_index
-                            }))));
-                            block_index += 1;
-                        }
-                        if !thinking_open {
-                            thinking_open = true;
-                            thinking_index = block_index;
-                            block_index += 1;
-                            let _ = tx.send(Ok(anthropic_event("content_block_start", &json!({
-                                "type": "content_block_start", "index": thinking_index,
-                                "content_block": {"type": "thinking", "thinking": ""}
-                            }))));
-                        }
-                        let _ = tx.send(Ok(anthropic_event("content_block_delta", &json!({
-                            "type": "content_block_delta", "index": thinking_index,
-                            "delta": {"type": "thinking_delta", "thinking": thought}
-                        }))));
-                    }
-                    StreamEvent::Text(piece) => {
-                        if thinking_open {
-                            thinking_open = false;
-                            let _ = tx.send(Ok(anthropic_event("content_block_delta", &json!({
-                                "type": "content_block_delta", "index": thinking_index,
-                                "delta": {
-                                    "type": "signature_delta",
-                                    "signature": uuid::Uuid::new_v4().simple().to_string()
-                                }
-                            }))));
-                            let _ = tx.send(Ok(anthropic_event("content_block_stop", &json!({
-                                "type": "content_block_stop", "index": thinking_index
-                            }))));
-                        }
-                        if !text_open {
-                            text_open = true;
-                            let _ = tx.send(Ok(anthropic_event("content_block_start", &json!({
-                                "type": "content_block_start", "index": block_index,
-                                "content_block": {"type": "text", "text": ""}
-                            }))));
-                        }
-                        let _ = tx.send(Ok(anthropic_event("content_block_delta", &json!({
-                            "type": "content_block_delta", "index": block_index,
-                            "delta": {"type": "text_delta", "text": piece}
-                        }))));
-                    }
-                    StreamEvent::ToolCalls(fragments) => {
-                        // Forward arguments as they arrive. Aggregating them
-                        // until the upstream closes left the client without any
-                        // output for the whole generation of a large payload.
-                        if thinking_open {
-                            thinking_open = false;
-                            let _ = tx.send(Ok(anthropic_event("content_block_delta", &json!({
-                                "type": "content_block_delta", "index": thinking_index,
-                                "delta": {
-                                    "type": "signature_delta",
-                                    "signature": uuid::Uuid::new_v4().simple().to_string()
-                                }
-                            }))));
-                            let _ = tx.send(Ok(anthropic_event("content_block_stop", &json!({
-                                "type": "content_block_stop", "index": thinking_index
-                            }))));
-                        }
-                        if text_open {
-                            text_open = false;
-                            let _ = tx.send(Ok(anthropic_event("content_block_stop", &json!({
-                                "type": "content_block_stop", "index": block_index
-                            }))));
-                            block_index += 1;
-                        }
-                        for fragment in &fragments {
-                            let slot = fragment.index;
-                            if let Some(existing) = tool_blocks.get(&slot).copied() {
-                                if !fragment.arguments.is_empty() {
-                                    let _ = tx.send(Ok(anthropic_event("content_block_delta", &json!({
-                                        "type": "content_block_delta", "index": existing,
-                                        "delta": {
-                                            "type": "input_json_delta",
-                                            "partial_json": fragment.arguments
-                                        }
-                                    }))));
-                                }
-                                continue;
-                            }
-                            if fragment.name.is_empty() {
-                                // The id and name arrive on an earlier fragment;
-                                // hold arguments until the block can open.
-                                tool_pending
-                                    .entry(slot)
-                                    .or_default()
-                                    .push_str(&fragment.arguments);
-                                continue;
-                            }
-                            let index = block_index;
-                            block_index += 1;
-                            tool_blocks.insert(slot, index);
-                            let _ = tx.send(Ok(anthropic_event("content_block_start", &json!({
-                                "type": "content_block_start", "index": index,
-                                "content_block": {
-                                    "type": "tool_use",
-                                    "id": if fragment.id.is_empty() {
-                                        format!("toolu_{}", uuid::Uuid::new_v4().simple())
-                                    } else {
-                                        fragment.id.clone()
-                                    },
-                                    "name": fragment.name,
-                                    "input": {}
-                                }
-                            }))));
-                            let buffered = tool_pending.remove(&slot).unwrap_or_default();
-                            for piece in [buffered, fragment.arguments.clone()] {
-                                if piece.is_empty() {
-                                    continue;
-                                }
-                                let _ = tx.send(Ok(anthropic_event("content_block_delta", &json!({
-                                    "type": "content_block_delta", "index": index,
-                                    "delta": {
-                                        "type": "input_json_delta",
-                                        "partial_json": piece
-                                    }
-                                }))));
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            })
-            .await;
+                activity.first_output();
+                streamer.on_event(event)
+            }).await;
             if let Err(e) = outcome {
                 // A stream that dies mid-flight is what the client reports as
                 // "disconnected", so the reason has to be recorded here.
@@ -1305,101 +1266,27 @@ async fn anthropic_handler(
                     result.reasoning_parts.len(),
                     result.tool_parts.len()
                 ));
-                let _ = tx.send(Ok(anthropic_event("error", &json!({
-                    "type": "error", "error": {"type": "api_error", "message": e.message}
-                }))));
+                streamer.error(e);
                 timing.log("anthropic", &request_id, &wire_name, &upstream_timing, &result);
                 return;
             }
-            if thinking_open {
-                let _ = tx.send(Ok(anthropic_event("content_block_delta", &json!({
-                    "type": "content_block_delta", "index": thinking_index,
-                    "delta": {
-                        "type": "signature_delta",
-                        "signature": uuid::Uuid::new_v4().simple().to_string()
-                    }
-                }))));
-                let _ = tx.send(Ok(anthropic_event("content_block_stop", &json!({
-                    "type": "content_block_stop", "index": thinking_index
-                }))));
-            }
-            if text_open {
-                let _ = tx.send(Ok(anthropic_event("content_block_stop", &json!({
-                    "type": "content_block_stop", "index": block_index
-                }))));
-                block_index += 1;
-            }
-            for slot in {
-                let mut keys: Vec<u32> = tool_blocks.keys().copied().collect();
-                keys.sort_unstable();
-                keys
-            } {
-                let index = tool_blocks[&slot];
-                let _ = tx.send(Ok(anthropic_event("content_block_stop", &json!({
-                    "type": "content_block_stop", "index": index
-                }))));
-            }
-            let calls = convert::aggregate_tool_calls(&result.tool_parts);
-            if tool_blocks.is_empty() && !calls.is_empty() {
-                // Upstream delivered everything in one event after the stream
-                // stopped producing; emit the blocks we never opened.
-                for call in &calls {
-                    let id = call.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                    let name = call
-                        .get("function")
-                        .and_then(|f| f.get("name"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let arguments = call
-                        .get("function")
-                        .and_then(|f| f.get("arguments"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("{}");
-                    let _ = tx.send(Ok(anthropic_event("content_block_start", &json!({
-                        "type": "content_block_start", "index": block_index,
-                        "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}
-                    }))));
-                    let _ = tx.send(Ok(anthropic_event("content_block_delta", &json!({
-                        "type": "content_block_delta", "index": block_index,
-                        "delta": {"type": "input_json_delta", "partial_json": arguments}
-                    }))));
-                    let _ = tx.send(Ok(anthropic_event("content_block_stop", &json!({
-                        "type": "content_block_stop", "index": block_index
-                    }))));
-                    block_index += 1;
-                }
-            }
-            let finish = normalize_finish_reason(&result.finish, !calls.is_empty()).anthropic;
-            let sent = tx.send(Ok(anthropic_event("message_delta", &json!({
-                "type": "message_delta",
-                "delta": {
-                    "stop_reason": finish,
-                    "stop_sequence": null
-                },
-                "usage": result.anthropic_delta_usage()
-            }))));
-            let stopped = tx.send(Ok(anthropic_event("message_stop", &json!({"type": "message_stop"}))));
-            let has_tool_blocks = !tool_blocks.is_empty() || !calls.is_empty();
+            let (delta_sent, stop_sent) = streamer.finish(&result);
             result.log_trae_done(
                 "anthropic",
-                &format!(
-                    "stream done: delta_sent={} stop_sent={}",
-                    sent.is_ok(),
-                    stopped.is_ok(),
-                ),
+                &format!("stream done: delta_sent={delta_sent} stop_sent={stop_sent}"),
                 &request_id,
-                stopped.is_ok() && !has_tool_blocks,
+                stop_sent && streamer.tool_blocks.is_empty(),
             );
             timing.log("anthropic", &request_id, &wire_name, &upstream_timing, &result);
         });
-        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
-        });
-        return sse_response(stream);
+        return sse_response(rx);
     }
 
     let mut result = StreamResult::new();
-    let outcome = collect_stream(response, &mut result, |_| Ok(())).await;
+    let outcome = collect_stream(response, &mut result, |_| {
+        activity.first_output();
+        Ok(())
+    }).await;
     timing.log("anthropic", &request_id, &wire_name, &upstream_timing, &result);
     if let Err(e) = outcome {
         return e.into_response();
@@ -1449,45 +1336,6 @@ async fn anthropic_handler(
         .into_response()
 }
 
-/// Keeps the SSE channel open while an upstream is thinking.
-///
-/// The ticker holds its own sender clone, so the response only ends once that
-/// clone is released. Stopping it on the success path alone left the channel
-/// open forever whenever the stream failed: the client then waited until its
-/// own timeout and reported a dropped session. The guard below releases it on
-/// every exit path, including an early `return`.
-struct KeepAlive {
-    stop: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl Drop for KeepAlive {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-fn spawn_keep_alive(tx: SseTx) -> KeepAlive {
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flag = stop.clone();
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(5));
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            if flag.load(std::sync::atomic::Ordering::Relaxed) {
-                return;
-            }
-            // A comment frame is valid SSE and ignored by every client.
-            if tx.send(Ok(b": keep-alive\n\n".to_vec())).is_err() {
-                return;
-            }
-        }
-    });
-    KeepAlive { stop }
-}
-
-type SseTx = tokio::sync::mpsc::UnboundedSender<Result<Vec<u8>, std::io::Error>>;
-
 /// Anthropic Messages SSE writer, shared by every upstream.
 ///
 /// The block bookkeeping is the part that matters: thinking, text and each
@@ -1502,7 +1350,7 @@ struct AnthropicStreamer {
     thinking_index: u32,
     block_index: u32,
     tool_blocks: std::collections::HashMap<u32, u32>,
-    tool_pending: std::collections::HashMap<u32, String>,
+    tool_pending: std::collections::HashMap<u32, ToolFragment>,
 }
 
 impl AnthropicStreamer {
@@ -1518,12 +1366,8 @@ impl AnthropicStreamer {
         }
     }
 
-    fn send(&self, payload: Vec<u8>) {
-        let _ = self.tx.send(Ok(payload));
-    }
-
-    fn emit(&self, name: &str, body: Value) {
-        self.send(anthropic_event(name, &body));
+    fn emit(&self, name: &str, body: Value) -> bool {
+        self.tx.send(Ok(anthropic_event(name, &body))).is_ok()
     }
 
     /// Open the message immediately. A client that has not seen
@@ -1631,7 +1475,7 @@ impl AnthropicStreamer {
                 // for the whole generation of a large payload.
                 self.close_thinking();
                 self.close_text();
-                for fragment in &fragments {
+                for fragment in fragments {
                     let slot = fragment.index;
                     if let Some(existing) = self.tool_blocks.get(&slot).copied() {
                         if !fragment.arguments.is_empty() {
@@ -1649,14 +1493,24 @@ impl AnthropicStreamer {
                         continue;
                     }
                     if fragment.name.is_empty() {
-                        // The id and name arrive on an earlier fragment; hold
-                        // arguments until the block can open.
+                        // The id and argument prefix can precede the tool name.
                         self.tool_pending
                             .entry(slot)
-                            .or_default()
-                            .push_str(&fragment.arguments);
+                            .and_modify(|pending| {
+                                if pending.id.is_empty() {
+                                    pending.id.clone_from(&fragment.id);
+                                }
+                                pending.arguments.push_str(&fragment.arguments);
+                            })
+                            .or_insert(fragment);
                         continue;
                     }
+                    let pending = self.tool_pending.remove(&slot);
+                    let id = pending
+                        .as_ref()
+                        .map(|p| p.id.as_str())
+                        .filter(|id| !id.is_empty())
+                        .unwrap_or(&fragment.id);
                     let index = self.block_index;
                     self.block_index += 1;
                     self.tool_blocks.insert(slot, index);
@@ -1666,18 +1520,18 @@ impl AnthropicStreamer {
                             "type": "content_block_start", "index": index,
                             "content_block": {
                                 "type": "tool_use",
-                                "id": if fragment.id.is_empty() {
+                                "id": if id.is_empty() {
                                     format!("toolu_{}", uuid::Uuid::new_v4().simple())
                                 } else {
-                                    fragment.id.clone()
+                                    id.to_owned()
                                 },
                                 "name": fragment.name,
                                 "input": {}
                             }
                         }),
                     );
-                    let buffered = self.tool_pending.remove(&slot).unwrap_or_default();
-                    for piece in [buffered, fragment.arguments.clone()] {
+                    let buffered = pending.map(|p| p.arguments).unwrap_or_default();
+                    for piece in [buffered, fragment.arguments] {
                         if piece.is_empty() {
                             continue;
                         }
@@ -1695,14 +1549,15 @@ impl AnthropicStreamer {
         Ok(())
     }
 
-    fn finish(&mut self, outcome: Result<(), ApiError>, result: &StreamResult) {
-        if let Err(e) = outcome {
-            self.emit(
-                "error",
-                json!({"type": "error", "error": {"type": "api_error", "message": e.message}}),
-            );
-            return;
-        }
+    fn error(&self, error: ApiError) {
+        self.emit(
+            "error",
+            json!({"type": "error", "error": {"type": "api_error", "message": error.message}}),
+        );
+    }
+
+    /// Return the enqueue status of message_delta and message_stop for logging.
+    fn finish(&mut self, result: &StreamResult) -> (bool, bool) {
         self.close_thinking();
         self.close_text();
         let mut slots: Vec<u32> = self.tool_blocks.keys().copied().collect();
@@ -1714,141 +1569,47 @@ impl AnthropicStreamer {
                 json!({"type": "content_block_stop", "index": index}),
             );
         }
-        let calls = convert::aggregate_tool_calls(&result.tool_parts);
-        if self.tool_blocks.is_empty() && !calls.is_empty() {
-            // Everything arrived in one event after the stream stopped
-            // producing; emit the blocks that never opened.
-            for call in &calls {
-                let id = call.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                let name = call
-                    .get("function")
-                    .and_then(|f| f.get("name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let arguments = call
-                    .get("function")
-                    .and_then(|f| f.get("arguments"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("{}");
-                let index = self.block_index;
-                self.emit(
-                    "content_block_start",
-                    json!({
-                        "type": "content_block_start", "index": index,
-                        "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}
-                    }),
-                );
-                self.emit(
-                    "content_block_delta",
-                    json!({
-                        "type": "content_block_delta", "index": index,
-                        "delta": {"type": "input_json_delta", "partial_json": arguments}
-                    }),
-                );
-                self.emit(
-                    "content_block_stop",
-                    json!({"type": "content_block_stop", "index": index}),
-                );
-                self.block_index += 1;
-            }
-        }
-        let output_tokens = result
-            .usage
-            .get("completion_tokens")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        self.emit(
+        // Each named tool opens a block as it arrives. The block map already
+        // tells us the stop reason without rebuilding all streamed arguments.
+        let finish = normalize_finish_reason(&result.finish, !self.tool_blocks.is_empty());
+        let delta_sent = self.emit(
             "message_delta",
             json!({
                 "type": "message_delta",
-                "delta": {
-                    "stop_reason": normalize_finish_reason(&result.finish, !calls.is_empty()).anthropic,
-                    "stop_sequence": null
-                },
-                "usage": {"output_tokens": output_tokens}
+                "delta": {"stop_reason": finish.anthropic, "stop_sequence": null},
+                "usage": result.anthropic_delta_usage()
             }),
         );
-        self.emit("message_stop", json!({"type": "message_stop"}));
+        let stop_sent = self.emit("message_stop", json!({"type": "message_stop"}));
+        (delta_sent, stop_sent)
     }
 }
 
 // --- WorkBuddy handlers ------------------------------------------------------
 
-fn wb_of(state: &RelayState) -> Result<Arc<WorkBuddy>, Response> {
-    match state.workbuddy.as_ref() {
-        Some(wb) => Ok(wb.clone()),
-        None => Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "WorkBuddy 供应商未启用。")
-            .into_response()),
-    }
-}
-
-async fn wb_models_handler(State(state): State<RelayState>, headers: HeaderMap) -> Response {
-    if !authorized(&headers, &state.key, state.managed_keys.as_deref()).await {
-        return ApiError::unauthorized().into_response();
-    }
-    let wb = match wb_of(&state) {
-        Ok(wb) => wb,
-        Err(response) => return response,
-    };
-    let models = match wb.models(false).await {
-        Ok(models) => models,
-        Err(e) => return ApiError::upstream(e.to_string()).into_response(),
-    };
-    let data: Vec<Value> = models
-        .into_iter()
-        .map(|m| {
-            json!({
-                "id": m.config_name,
-                "object": "model",
-                "created": 0,
-                "owned_by": "workbuddy",
-                "display_name": m.display,
-            })
-        })
-        .collect();
-    (StatusCode::OK, axum::Json(json!({"object": "list", "data": data}))).into_response()
-}
-
-async fn wb_openai_handler(
-    State(state): State<RelayState>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
+async fn wb_openai_response(
+    wb: &WorkBuddy, mut body: Value, reply_id: Option<String>, mut activity: Pending, effort: Effort,
 ) -> Response {
-    if !authorized(&headers, &state.key, state.managed_keys.as_deref()).await {
-        return ApiError::unauthorized().into_response();
-    }
-    let wb = match wb_of(&state) {
-        Ok(wb) => wb,
-        Err(response) => return response,
-    };
-    let body: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(_) => return ApiError::bad_request("请求体不是有效 JSON。").into_response(),
-    };
-    let Some(model) = body.get("model").and_then(|v| v.as_str()).map(|s| s.trim().to_string())
-    else {
-        return ApiError::bad_request("需要 model 字段。").into_response();
-    };
-    if model.is_empty() {
-        return ApiError::bad_request("需要 model 字段。").into_response();
-    }
+    let model = reply_id.unwrap_or_else(|| body["model"].as_str().unwrap().to_owned());
     let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
 
-    let response = match wb.stream_chat(&body).await {
+    let level = wb.apply_effort(&mut body, effort).await;
+    record_effort(&activity, "workbuddy", body["model"].as_str().unwrap(), effort, level);
+    let response = match wb.stream_chat(body).await {
         Ok(r) => r,
         Err(e) => return ApiError::upstream(e.to_string()).into_response(),
     };
 
     if stream {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Vec<u8>, std::io::Error>>();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let model_owned = model.clone();
         let request_id_stream = request_id.clone();
-        tokio::spawn(async move {
-            let _keep_alive = spawn_keep_alive(tx.clone());
+        spawn_sse(tx.clone(), async move {
             let mut result = StreamResult::new();
             let mut sent_role = false;
             let outcome = collect_openai_stream(response, &mut result, |event| {
+                activity.first_output();
                 let mut delta = match event {
                     StreamEvent::Text(t) => json!({"content": t}),
                     StreamEvent::Reasoning(r) => json!({"reasoning_content": r}),
@@ -1887,14 +1648,14 @@ async fn wb_openai_handler(
                 }
             }
         });
-        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
-        });
-        return sse_response(stream);
+        return sse_response(rx);
     }
 
     let mut result = StreamResult::new();
-    if let Err(e) = collect_openai_stream(response, &mut result, |_| Ok(())).await {
+    if let Err(e) = collect_openai_stream(response, &mut result, |_| {
+        activity.first_output();
+        Ok(())
+    }).await {
         return e.into_response();
     }
     let mut message = Map::new();
@@ -1922,88 +1683,69 @@ async fn wb_openai_handler(
     (StatusCode::OK, axum::Json(completion)).into_response()
 }
 
-async fn wb_anthropic_handler(
-    State(state): State<RelayState>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
+async fn wb_anthropic_response(
+    wb: &WorkBuddy, body: Value, reply_id: Option<String>, mut activity: Pending, effort: Effort,
 ) -> Response {
-    if !authorized(&headers, &state.key, state.managed_keys.as_deref()).await {
-        return ApiError::unauthorized().into_response();
-    }
-    let wb = match wb_of(&state) {
-        Ok(wb) => wb,
-        Err(response) => return response,
+    // A literal WorkBuddy model id can go straight to chat, just as it does
+    // on the OpenAI route. Only Claude family aliases need the directory.
+    let model = body["model"].as_str().unwrap();
+    let names = if convert::anthropic_family(model).is_some() {
+        match wb.models(false).await {
+            Ok(models) => models.into_iter().map(|m| m.config_name).collect::<Vec<_>>(),
+            Err(e) => return ApiError::upstream(e.to_string()).into_response(),
+        }
+    } else {
+        Vec::new()
     };
-    let body: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(_) => return ApiError::bad_request("请求体不是有效 JSON。").into_response(),
-    };
-    if !body.is_object() {
-        return ApiError::bad_request("请求体须为 JSON 对象。").into_response();
-    }
-    let names = match wb.models(false).await {
-        Ok(models) => models.into_iter().map(|m| m.config_name).collect::<Vec<_>>(),
-        Err(e) => return ApiError::upstream(e.to_string()).into_response(),
-    };
-    let req = match convert::from_anthropic(&body, &names) {
+    let req = match convert::workbuddy_from_anthropic(body, &names) {
         Ok(r) => r,
         Err(e) => return e.into_response(),
     };
-    let mut extra = Map::new();
+    let mut extra = req.generation_extra;
+    if !matches!(extra.get("stop"), Some(Value::Array(items)) if !items.is_empty()) {
+        extra.remove("stop");
+    }
     if !req.tools.is_empty() {
-        extra.insert(
-            "tools".into(),
-            Value::Array(convert::gateway_tools(Some(&Value::Array(req.tools.clone())))),
-        );
-        if let Some(choice) = &req.tool_choice {
-            extra.insert("tool_choice".into(), json!(choice));
+        extra.insert("tools".into(), Value::Array(req.tools));
+        if let Some(choice) = req.tool_choice {
+            extra.insert("tool_choice".into(), Value::String(choice));
         }
     }
-    let mut upstream = workbuddy::chat_body(
-        &req.model,
-        &req.messages,
-        if extra.is_empty() { None } else { Some(&extra) },
-    );
-    if let Some(max) = body.get("max_tokens") {
-        upstream["max_tokens"] = max.clone();
-    }
-    if let Some(temp) = body.get("temperature") {
-        upstream["temperature"] = temp.clone();
-    }
-    if let Some(top_p) = body.get("top_p") {
-        upstream["top_p"] = top_p.clone();
-    }
-    if let Some(stop) = body.get("stop_sequences") {
-        if stop.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
-            upstream["stop"] = stop.clone();
-        }
-    }
-
-    let response = match wb.stream_chat(&upstream).await {
+    let mut upstream = workbuddy::chat_body(&req.model, req.messages, extra);
+    let level = wb.apply_effort(&mut upstream, effort).await;
+    record_effort(&activity, "workbuddy", &req.model, effort, level);
+    let response = match wb.stream_chat(upstream).await {
         Ok(r) => r,
         Err(e) => return ApiError::upstream(e.to_string()).into_response(),
     };
     let request_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
-    let model_name = req.model.clone();
+    let model_name = reply_id.unwrap_or(req.model);
 
     if req.stream {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Vec<u8>, std::io::Error>>();
-        tokio::spawn(async move {
-            let _keep_alive = spawn_keep_alive(tx.clone());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        spawn_sse(tx.clone(), async move {
             let mut streamer = AnthropicStreamer::new(tx);
             streamer.start(&request_id, &model_name);
             let mut result = StreamResult::new();
-            let outcome = collect_openai_stream(response, &mut result, |event| streamer.on_event(event)).await;
-            streamer.finish(outcome, &result);
+            let outcome = collect_openai_stream(response, &mut result, |event| {
+                activity.first_output();
+                streamer.on_event(event)
+            }).await;
+            match outcome {
+                Ok(()) => {
+                    streamer.finish(&result);
+                }
+                Err(error) => streamer.error(error),
+            }
         });
-        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
-        });
-        return sse_response(stream);
+        return sse_response(rx);
     }
 
     let mut result = StreamResult::new();
-    if let Err(e) = collect_openai_stream(response, &mut result, |_| Ok(())).await {
+    if let Err(e) = collect_openai_stream(response, &mut result, |_| {
+        activity.first_output();
+        Ok(())
+    }).await {
         return e.into_response();
     }
     let mut content = Vec::new();
@@ -2055,31 +1797,12 @@ fn anthropic_event(name: &str, payload: &Value) -> Vec<u8> {
     text.into_bytes()
 }
 
-/// Run the relay server on `bind:port` until the returned shutdown fires.
+/// Start accepting requests on a socket already bound by the desktop command.
 pub async fn serve(
-    bind: String,
-    port: u16,
-    relay_key: String,
-    gateway: Arc<Gateway>,
-    store: SharedStore,
-    managed_keys: Option<SharedConfig>,
-    // Second upstream. `None` when the provider is off, which also removes its
-    // routes so a stale client cannot reach a provider it disabled.
-    workbuddy: Option<Arc<WorkBuddy>>,
+    listener: tokio::net::TcpListener,
+    state: RelayState,
     shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), ApiError> {
-    let catalog = Catalog::new(gateway.clone(), store.clone());
-    let state = RelayState {
-        key: Arc::new(relay_key),
-        managed_keys,
-        catalog,
-        gateway,
-        store,
-        workbuddy,
-    };
-    let listener = tokio::net::TcpListener::bind((bind.as_str(), port))
-        .await
-        .map_err(|e| ApiError::internal(format!("启动失败，无法监听 {bind}:{port}（{e}）。")))?;
     axum::serve(listener, router(state))
         .with_graceful_shutdown(async move {
             let _ = shutdown.await;
@@ -2100,6 +1823,492 @@ pub fn gateway_from_env() -> Arc<Gateway> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_gateway(base_url: String) -> Gateway {
+        Gateway::new(GatewayConfig {
+            base_url,
+            ide_version: "test".into(),
+            ide_version_code: "test".into(),
+            solo_version: "test".into(),
+            device_brand: "test".into(),
+            device_id: "test".into(),
+            machine_id: "test".into(),
+            lscbd_aid: "test".into(),
+            context_profile: gateway::ContextProfile::Max,
+        })
+    }
+
+    #[tokio::test]
+    async fn catalog_shares_cold_fetch_and_coalesces_model_misses() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        let app = Router::new().route(gateway::CATALOG_PATH, post(move || {
+            let generation = counter.fetch_add(1, Ordering::Relaxed);
+            async move {
+                axum::Json(json!({"config_info_list": [{
+                    "config_name": format!("m{generation}"),
+                    "config_source": 31 + generation,
+                    "display_config": {"display_name": "Visible"},
+                    "model_detail_list": [{"model_name":"test__dev"}, {"model_name":"test__max"}]
+                }]}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let gateway = Arc::new(test_gateway(format!("http://{addr}")));
+        let catalog = Catalog::new(gateway, Arc::new(CredentialStore::test_store()));
+        let (desktop, relay) = tokio::join!(catalog.snapshot(), catalog.snapshot());
+        let snapshot = desktop.unwrap();
+        assert!(Arc::ptr_eq(&snapshot, &relay.unwrap()));
+        assert!(snapshot.supports_max("m0"));
+        for (name, expected) in [
+            ("M0", "test__max"),
+            ("visible", "test__max"),
+            ("test", "test__max"),
+            ("test__dev", "test__dev"),
+        ] {
+            let selected = catalog.resolve(&snapshot, name, Effort::Auto).await.unwrap();
+            assert_eq!(selected, ("m0".into(), expected.into(), 31, None));
+        }
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        let (a, b) = tokio::join!(catalog.resolve(&snapshot, "m1", Effort::Auto), catalog.resolve(&snapshot, "m1", Effort::Auto));
+        for selected in [a, b] {
+            assert_eq!(selected.unwrap(), ("m1".into(), "test__max".into(), 32, None));
+        }
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
+        task.abort();
+    }
+
+    fn isolated_relay(config: Option<SharedConfig>) -> RelayState {
+        let gateway = Arc::new(test_gateway("http://127.0.0.1:1".into()));
+        let store = Arc::new(CredentialStore::test_store());
+        RelayState {
+            key: Arc::new("local-test".into()),
+            activity: Activity::default(),
+            managed_keys: config,
+            catalog: Catalog::new(gateway.clone(), store.clone()),
+            gateway,
+            store,
+            workbuddy: Some(Arc::new(WorkBuddy::unconfigured_for_test())),
+        }
+    }
+
+    #[tokio::test]
+    async fn merged_model_ids_route_back_to_the_advertised_provider() {
+        let info = |id: &str| ModelInfo {
+            config_name: id.into(), display: id.into(), wire: id.into(),
+            context: None, max_output: None,
+            context_source: "catalog", efforts: None,
+        };
+        let mut rows = listed_models("trae", &[info("shared"), info("primary")], &[]);
+        rows.extend(listed_models("workbuddy", &[info("shared"), info("other")], &[]));
+        assert_eq!(rows[0]["id"], "shared（Trae）");
+        assert_eq!(rows[1]["id"], "primary（Trae）");
+        assert_eq!(rows[2]["id"], "shared（WorkBuddy）");
+        assert_eq!(rows[3]["id"], "other（WorkBuddy）");
+        let state = isolated_relay(None);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", "local-test".parse().unwrap());
+        for path in ["/v1/messages", "/v1/v1/chat/completions"] {
+            let uri = path.parse().unwrap();
+            for row in &rows {
+                let raw = json!({"model":row["id"]}).to_string().into();
+                let chat = route_chat(&state, &uri, &headers, raw).await.unwrap();
+                let provider = if chat.workbuddy.is_some() { "workbuddy" } else { "trae" };
+                assert_eq!(provider, row["owned_by"]);
+                assert_eq!(chat.reply_id.as_deref(), row["id"].as_str());
+                assert_eq!(chat.body["model"], row["config_name"]);
+            }
+        }
+        let body = |model| json!({"model":model}).to_string().into();
+        let uri = Uri::from_static("/v1/messages");
+        for model in ["shared", "shared[1m]", "trae/shared"] {
+            assert!(matches!(route_chat(&state, &uri, &headers, body(model)).await,
+                Ok(chat) if chat.workbuddy.is_none() && chat.body["model"] == "shared"));
+        }
+        for model in ["shared(WorkBuddy)[1m]", "workbuddy/shared", "shared[1m]（WorkBuddy）"] {
+            assert!(matches!(route_chat(&state, &uri, &headers, body(model)).await,
+                Ok(chat) if chat.workbuddy.is_some() && chat.body["model"] == "shared"));
+        }
+        let dedicated = Uri::from_static("/wb/v1/v1/messages");
+        assert!(matches!(route_chat(&state, &dedicated, &headers, body("shared")).await,
+            Ok(chat) if chat.workbuddy.is_some()));
+        assert!(matches!(route_chat(&state, &dedicated, &headers, body("trae/shared")).await,
+            Err(e) if e.status == StatusCode::BAD_REQUEST));
+    }
+
+    #[tokio::test]
+    async fn model_selection_updates_both_directories_and_keeps_context_variants_together() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target").join(format!("listing-{}", uuid::Uuid::new_v4()));
+        let config = Arc::new(crate::relay::config::ConfigStore::load(&dir));
+        let mut state = isolated_relay(Some(config.clone()));
+        let models = |other: &str| ["same", other].map(|id| ModelInfo {
+            config_name: id.into(), display: id.into(), wire: id.into(),
+            context: Some(1_000_000), max_output: Some(8192),
+            context_source: "catalog", efforts: None,
+        }).to_vec();
+        *state.catalog.current.lock().await = Some(Arc::new(CatalogSnapshot {
+            entries: vec![json!({})], models: models("trae-only"),
+            names: vec![], fetched_at: Instant::now(),
+        }));
+        state.workbuddy = Some(Arc::new(WorkBuddy::cached_for_test(models("wb-only"))));
+        let list = |url: &'static str| {
+            let state = state.clone();
+            async move {
+                let mut headers = HeaderMap::new();
+                headers.insert("x-api-key", "local-test".parse().unwrap());
+                let response = models_handler(State(state), Uri::from_static(url), headers).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+                let data: Value = serde_json::from_slice(&body).unwrap();
+                data["data"].as_array().unwrap().iter().map(|item| {
+                    assert_eq!(item["display_name"], model_id(
+                        &item["config_name"].as_str().unwrap().replace("[1m]", " (1M)"),
+                        item["provider"].as_str().unwrap()));
+                    item["id"].as_str().unwrap().to_owned()
+                }).collect::<Vec<_>>()
+            }
+        };
+        config.update(|cfg| {
+            for p in &mut cfg.providers {
+                p.enabled = true;
+                p.selected_models = vec![if p.id == "trae" { "same" } else { "wb-only" }.into()];
+            }
+        }).await.unwrap();
+        assert_eq!(list("/v1/models").await, [
+            "same（Trae）", "same[1m]（Trae）", "wb-only（WorkBuddy）", "wb-only[1m]（WorkBuddy）",
+        ]);
+        assert_eq!(list("/wb/v1/v1/models").await, ["wb-only（WorkBuddy）", "wb-only[1m]（WorkBuddy）"]);
+        config.update(|cfg| {
+            for p in &mut cfg.providers {
+                p.selected_models.clear();
+                p.models_hidden = p.id == "workbuddy";
+            }
+        }).await.unwrap();
+        assert_eq!(list("/v1/v1/models").await.len(), 4);
+        assert!(list("/wb/v1/models").await.is_empty());
+        let persisted = crate::relay::config::ConfigStore::load(&dir);
+        assert_eq!(persisted.model_selection("workbuddy").await, None);
+        assert!(persisted.provider_enabled("workbuddy").await);
+        std::fs::remove_file(dir.join("config.json")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workbuddy_effort_updates_live_and_survives_restart_without_touching_other_parameters() {
+        use crate::relay::config::ConfigStore;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target").join(format!("effort-{}", uuid::Uuid::new_v4()));
+        let config = Arc::new(ConfigStore::load(&dir));
+        assert_eq!(config.reasoning_effort().await, Effort::Auto);
+        config.update(|cfg| {
+            cfg.providers.iter_mut().find(|p| p.id == "workbuddy").unwrap().enabled = true;
+        }).await.unwrap();
+        let state = isolated_relay(Some(config.clone()));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", "local-test".parse().unwrap());
+        for (setting, expected) in [(Effort::Auto, "low"), (Effort::Max, "max"), (Effort::None, "none")] {
+            config.update(|cfg| cfg.settings.reasoning_effort = setting).await.unwrap();
+            let raw = json!({"model":"deepseek-v4.1-flash[1m]（WorkBuddy）", "max_tokens":37,
+                "messages":[{"role":"user","content":"ok"}], "temperature":0,
+                "thinking":{"type":"adaptive"}, "output_config":{"effort":"low"}}).to_string();
+            for path in ["/v1/messages", "/wb/v1/chat/completions"] {
+                let chat = route_chat(&state, &Uri::from_static(path), &headers, raw.clone().into()).await.unwrap();
+                let mut body = if path.ends_with("messages") {
+                    let req = convert::workbuddy_from_anthropic(chat.body, &[]).unwrap();
+                    workbuddy::chat_body(&req.model, req.messages, req.generation_extra)
+                } else {
+                    chat.body
+                };
+                let sent = chat.workbuddy.unwrap().apply_effort(&mut body, chat.effort).await;
+                let wire = workbuddy::normalize(body);
+                assert_eq!(sent, Some(expected));
+                assert_eq!(wire["reasoning_effort"], expected);
+                assert_eq!(wire["model"], "deepseek-v4.1-flash");
+                assert_eq!(wire["max_tokens"], 37);
+                assert_eq!(wire["temperature"], 0);
+                assert!(wire.get("thinking").is_none() && wire.get("output_config").is_none());
+            }
+        }
+        let loaded = ConfigStore::load(&dir);
+        assert_eq!(loaded.reasoning_effort().await, Effort::None);
+        assert_eq!(json!(loaded.get().await.settings)["reasoningEffort"], "none");
+        std::fs::remove_file(dir.join("config.json")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn effort_reaches_trae_for_claude_code_and_openai_after_alias_resolution() {
+        let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new()
+            .route(gateway::CATALOG_PATH, post(|| async {
+                axum::Json(json!({"config_info_list":[{
+                    "config_name":"deepseek-v4.1-flash",
+                    "model_detail_list":[{"model_name":"ds__max"}],
+                    "reasoning_effort_config":{"support_thinking":true,"options":["light","high","extra_high"]}
+                }]}))
+            }))
+            .route(gateway::CHAT_PATH, post(move |axum::Json(body): axum::Json<Value>| async move {
+                send.send(body).unwrap();
+                "event: output\ndata: {\"response\":\"OK\"}\n\nevent: done\ndata: {\"finish_reason\":\"stop\"}\n\n"
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw = Arc::new(test_gateway(format!("http://{}", listener.local_addr().unwrap())));
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = RelayState::new("local-test".into(),
+            Catalog::new(gw, Arc::new(CredentialStore::test_store())), None, None, Activity::default());
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", "local-test".parse().unwrap());
+        for (path, mut body, expected) in [
+            ("/v1/messages", json!({"model":"opus[1m]", "output_config":{"effort":"max"}}), Some("extra_high")),
+            ("/v1/chat/completions", json!({"model":"deepseek-v4.1-flash（Trae）","reasoning_effort":"low"}), Some("light")),
+            ("/v1/messages", json!({"model":"opus","thinking":{"type":"adaptive"}}), None),
+        ] {
+            body["messages"] = json!([{"role":"user","content":"OK"}]);
+            let start = Extension(RequestStarted(Instant::now()));
+            let raw = body.to_string().into();
+            let uri = Uri::from_static(path);
+            let response = if path.ends_with("messages") {
+                anthropic_handler(State(state.clone()), start, uri, headers.clone(), raw).await
+            } else {
+                openai_handler(State(state.clone()), start, uri, headers.clone(), raw).await
+            };
+            assert_eq!(response.status(), StatusCode::OK);
+            let wire = received.try_recv().unwrap();
+            assert_eq!(wire["reasoning_effort_level"].as_str(), expected);
+            assert!(wire.get("reasoning_effort").is_none() && wire.get("output_config").is_none());
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_tracks_real_handler_phases_and_validates_the_stream() {
+        let (notify, mut connections) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new()
+            .route(gateway::CATALOG_PATH, post(|| async {
+                axum::Json(json!({"config_info_list":[{
+                    "config_name":"test-model",
+                    "model_detail_list":[{"model_name":"test__max"}]
+                }]}))
+            }))
+            .route(gateway::CHAT_PATH, post(move |axum::Json(body): axum::Json<Value>| async move {
+                assert_eq!(body["config_name"], "test-model");
+                assert_eq!(body["max_tokens"], 64);
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                notify.send(tx).unwrap();
+                sse_response(rx)
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let gw = Arc::new(test_gateway(format!("http://{addr}")));
+        let activity = Activity::default();
+        let state = RelayState::new("local-test".into(),
+            Catalog::new(gw, Arc::new(CredentialStore::test_store())), None, None, activity.clone());
+        let probe = tokio::spawn(async move { probe_model(state, "test-model[1m]（Trae）").await });
+        let tx = tokio::time::timeout(Duration::from_secs(3), connections.recv()).await.unwrap().unwrap();
+        let waiting = json!(activity.snapshot(None).await);
+        assert_eq!(waiting["requests"][0]["model"], "test-model");
+        assert_eq!(waiting["requests"][0]["streaming"], false);
+        tx.send(Ok(b"event: output\ndata: {\"reasoning_content\":\"... \"}\n\n".to_vec())).unwrap();
+        let update = activity.snapshot(waiting["revision"].as_u64());
+        let output = tokio::time::timeout(Duration::from_secs(2), update).await.unwrap();
+        assert_eq!(json!(output)["requests"][0]["streaming"], true);
+        tx.send(Ok(concat!(
+            "event: output\ndata: {\"response\":\"OK\"}\n\n",
+            "event: token_usage\ndata: {\"prompt_tokens\":12,\"completion_tokens\":2}\n\n",
+            "event: done\ndata: {\"finish_reason\":\"stop\"}\n\n",
+        ).as_bytes().to_vec())).unwrap();
+        drop(tx);
+        let stats = json!(probe.await.unwrap().unwrap());
+        assert_eq!(stats["inputTokens"], 12);
+        assert_eq!(stats["outputTokens"], 2);
+        assert!(stats["firstTextMs"].is_number());
+        assert_eq!(json!(activity.snapshot(None).await)["requests"], json!([]));
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn dropped_client_and_rejected_request_both_clear_activity() {
+        let state = isolated_relay(None);
+        assert!(probe_model(state.clone(), "test（WorkBuddy）").await.is_err());
+        let idle = json!(state.activity.snapshot(None).await);
+        assert_eq!(idle["requests"], json!([]));
+        assert_eq!(idle["revision"], 2);
+        let pending = state.activity.begin("trae", "test");
+        let started = json!(state.activity.snapshot(None).await);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        spawn_sse(tx, async move {
+            let _pending = pending;
+            std::future::pending::<()>().await;
+        });
+        drop(sse_response(rx));
+        let update = state.activity.snapshot(started["revision"].as_u64());
+        let cleared = tokio::time::timeout(Duration::from_secs(1), update).await.unwrap();
+        assert_eq!(json!(cleared)["requests"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn provider_switches_apply_without_restarting_the_relay() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target").join(format!("wb-switch-{}", uuid::Uuid::new_v4()));
+        let config = Arc::new(crate::relay::config::ConfigStore::load(&dir));
+        let app = router(isolated_relay(Some(config.clone())));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let post = |path: &str| client.post(format!("http://{address}{path}"))
+            .header("x-api-key", "local-test");
+        for enabled in [false, true, false] {
+            config.update(|cfg| {
+                for p in &mut cfg.providers {
+                    p.enabled = p.id == "workbuddy" && enabled;
+                }
+            }).await.unwrap();
+            let count = post("/wb/v1/messages/count_tokens").json(&json!({})).send().await.unwrap();
+            assert_eq!(count.status(), if enabled { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE });
+            for path in ["/v1/messages", "/v1/chat/completions", "/wb/v1/v1/messages"] {
+                let response = post(path).json(&json!({
+                    "model":"test（WorkBuddy）", "messages":[{"role":"user","content":"test"}]
+                })).send().await.unwrap();
+                // When enabled the isolated adapter has no credentials, so
+                // it rejects locally without sending a request to either host.
+                assert_eq!(response.status(), if enabled { StatusCode::BAD_GATEWAY } else { StatusCode::SERVICE_UNAVAILABLE });
+                assert!(response.text().await.unwrap().contains("WorkBuddy"));
+            }
+            let trae = post("/v1/messages").json(&json!({"model":"test"})).send().await.unwrap();
+            assert_eq!(trae.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(trae.text().await.unwrap().contains("Trae"));
+        }
+        task.abort();
+        std::fs::remove_file(dir.join("config.json")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workbuddy_count_tokens_uses_local_auth_and_both_url_prefixes() {
+        let app = router(isolated_relay(None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for path in ["/wb/v1/messages/count_tokens", "/wb/v1/v1/messages/count_tokens"] {
+            let url = format!("http://{address}{path}");
+            let denied = client.post(&url).send().await.unwrap();
+            assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+            let post = || client.post(&url).header("x-api-key", "local-test");
+            let valid = post().json(&json!({"messages":[{"role":"user","content":"你好"}]}))
+                .send().await.unwrap();
+            assert_eq!(valid.status(), StatusCode::OK);
+            assert_eq!(valid.json::<Value>().await.unwrap()["input_tokens"], 6);
+            let malformed = post().body("{").send().await.unwrap();
+            assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn anthropic_tools_keep_an_early_id_and_forward_arguments_immediately() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut streamer = AnthropicStreamer::new(tx);
+        let mut reader = gateway::SseReader::new();
+        let mut next = || reader.push(&rx.try_recv().unwrap().unwrap()).pop().unwrap();
+        let call = |function| StreamEvent::ToolCalls(convert::tool_fragments(&json!([
+            {"index": 0, "function": function}
+        ])));
+        streamer.on_event(StreamEvent::ToolCalls(convert::tool_fragments(&json!([
+            {"index": 0, "id": "call_original", "function": {"arguments": "{\"x\":"}}
+        ])))).unwrap();
+        streamer.on_event(call(json!({"name": "example"}))).unwrap();
+        let start = next();
+        assert_eq!(start.data["content_block"]["id"], "call_original");
+        assert_eq!(next().data["delta"]["partial_json"], "{\"x\":");
+        streamer.on_event(call(json!({"arguments": "1}"}))).unwrap();
+        assert_eq!(next().data["delta"]["partial_json"], "1}");
+        streamer.finish(&StreamResult::new());
+        assert_eq!(next().event, "content_block_stop");
+        assert_eq!(next().data["delta"]["stop_reason"], "tool_use");
+        assert_eq!(next().event, "message_stop");
+    }
+
+    #[tokio::test]
+    async fn workbuddy_stream_delivers_prompt_usage_to_anthropic_clients() {
+        let response = axum::http::Response::new(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":448566,\"completion_tokens\":1143}}\n\n",
+            "data: [DONE]\n\n",
+        )).into();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut streamer = AnthropicStreamer::new(tx);
+        streamer.start("msg_test", "test");
+        let mut result = StreamResult::new();
+        collect_openai_stream(response, &mut result, |event| streamer.on_event(event))
+            .await
+            .unwrap();
+        assert_eq!(streamer.finish(&result), (true, true));
+        drop(streamer);
+
+        let mut reader = gateway::SseReader::new();
+        let mut events = Vec::new();
+        while let Some(frame) = rx.recv().await {
+            events.extend(reader.push(&frame.unwrap()));
+        }
+        assert_eq!(events.last().unwrap().event, "message_stop");
+        let delta = &events[events.len() - 2];
+        assert_eq!(delta.event, "message_delta");
+        assert_eq!(delta.data["usage"], json!({"input_tokens": 448566, "output_tokens": 1143}));
+    }
+
+    #[tokio::test]
+    async fn workbuddy_preserves_split_utf8_and_final_usage_without_newline() {
+        let wire = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你好🌏\"}}]}\r\n\r\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":123}}",
+        );
+        let chunks = wire.as_bytes().chunks(1).map(Ok::<_, std::io::Error>);
+        let body = reqwest::Body::wrap_stream(futures_util::stream::iter(chunks));
+        let response = axum::http::Response::new(body).into();
+        let mut result = StreamResult::new();
+        collect_openai_stream(response, &mut result, |_| Ok(())).await.unwrap();
+        assert_eq!(result.text_parts, ["你好🌏"]);
+        assert_eq!(result.usage.get("prompt_tokens"), Some(&json!(123)));
+    }
+
+    #[tokio::test]
+    async fn trae_mixed_sse_line_endings_preserve_usage_and_completion() {
+        let wire = concat!(
+            "event: output\r\ndata: {\"response\":\"你好\"}\r\n\r\n",
+            "event: token_usage\ndata: {\"prompt_tokens\":448566}\n\n",
+            "event: done\r\ndata: {\"finish_reason\":\"stop\"}\r\n\r\n",
+        );
+        let response = axum::http::Response::new(wire).into();
+        let mut result = StreamResult::new();
+        collect_stream(response, &mut result, |_| Ok(())).await.unwrap();
+        assert_eq!(result.text_parts, ["你好"]);
+        assert_eq!(result.usage.get("prompt_tokens"), Some(&json!(448566)));
+        assert_eq!(result.raw_finish.as_deref(), Some("stop"));
+    }
+
+    #[tokio::test]
+    async fn keep_alive_releases_stream_immediately_after_last_frame() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let body = sse_response(rx).into_body();
+        tx.send(Ok(b"data: [DONE]\n\n".to_vec())).unwrap();
+        drop(tx);
+        let bytes = tokio::time::timeout(
+            Duration::from_millis(500),
+            axum::body::to_bytes(body, 1024),
+        )
+        .await
+        .expect("heartbeat held the response open")
+        .unwrap();
+        assert_eq!(bytes.as_ref(), b"data: [DONE]\n\n");
+    }
 
     #[test]
     fn anthropic_stream_delta_reports_observed_input_usage() {
@@ -2125,17 +2334,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
-            let gateway = Gateway::new(GatewayConfig {
-                base_url: format!("http://{address}"),
-                ide_version: "test".into(),
-                ide_version_code: "test".into(),
-                solo_version: "test".into(),
-                device_brand: "test".into(),
-                device_id: "test".into(),
-                machine_id: "test".into(),
-                lscbd_aid: "test".into(),
-                context_profile: gateway::ContextProfile::Max,
-            });
+            let gateway = test_gateway(format!("http://{address}"));
             let request = json!({"messages": []});
             let expected = serde_json::to_vec(&request).unwrap();
             let request_len = expected.len();

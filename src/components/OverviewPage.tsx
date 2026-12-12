@@ -1,6 +1,7 @@
 import { ChevronRight } from "lucide-react";
 import type { AppConfig, CreatedKey, RelayStatus } from "../bindings";
 import { AccessKeys } from "./AccessKeys";
+import { CopyButton } from "./CopyButton";
 import { ProviderMark } from "./icons";
 
 type Props = {
@@ -62,7 +63,10 @@ export function OverviewPage({
         <dl className="settings-list">
           <div className="settings-row">
             <dt>接口地址</dt>
-            <dd><code>{endpoint(status, config)}</code></dd>
+            <dd className="endpoint-value">
+              <code>{endpoint(status, config)}</code>
+              <CopyButton value={endpoint(status, config)} label="复制接口地址" />
+            </dd>
           </div>
           {status?.lanAddresses.length ? (
             <div className="settings-row">
@@ -86,7 +90,9 @@ export function OverviewPage({
       <section className="section" aria-labelledby="providers-title">
         <div className="section-heading">
           <h2 id="providers-title">已启用的供应商</h2>
-          <span className="muted">{enabled.length} 个</span>
+          <button className="button" type="button" onClick={() => onOpenProvider("models")}>
+            管理模型
+          </button>
         </div>
         <div className="provider-list">
           {enabled.length === 0 ? (

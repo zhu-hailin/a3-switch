@@ -1,26 +1,24 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
   inTauri,
   workbuddyCheckinNow,
   workbuddyCheckinStatus,
-  type ModelInfo,
   type ProviderConfig,
   type RelayStatus,
   type WorkBuddyCheckinStatus,
   type WorkBuddyStatus,
 } from "../bindings";
-import { ModelList } from "./ModelList";
+import { ProviderActivity } from "./ProviderActivity";
 import { ProviderMark } from "./icons";
 
 type Props = {
   provider: ProviderConfig;
   status: RelayStatus | null;
   wb: WorkBuddyStatus | null;
-  models: ModelInfo[];
+  modelList: ReactNode;
   busy: string | null;
   onToggleEnabled: (enabled: boolean) => void;
   onToggleCheckin: (enabled: boolean) => void;
-  onSelectModels: (ids: string[]) => void;
   onSaveAuth: (input: {
     accessToken: string;
     refreshToken: string;
@@ -40,11 +38,10 @@ export function WorkBuddyPage({
   provider,
   status,
   wb,
-  models,
+  modelList,
   busy,
   onToggleEnabled,
   onToggleCheckin,
-  onSelectModels,
   onSaveAuth,
 }: Props) {
   const running = status?.running ?? false;
@@ -118,6 +115,7 @@ export function WorkBuddyPage({
 
   return (
     <div className="page-content">
+      <div className="provider-intro">
       <header className="page-heading">
         <div className="page-title">
           <ProviderMark id={provider.id} size={30} />
@@ -148,6 +146,9 @@ export function WorkBuddyPage({
           </label>
         </div>
       </header>
+      <ProviderActivity provider={provider.id} enabled={provider.enabled}
+        running={running} connected={configured} />
+      </div>
 
       <section className="section" aria-labelledby="wb-checkin-title">
         <div className="section-heading">
@@ -230,10 +231,8 @@ export function WorkBuddyPage({
         ) : null}
       </section>
 
-      <section className="section" aria-labelledby="wb-auth-title">
-        <div className="section-heading">
-          <h2 id="wb-auth-title">{configured ? "更新凭据" : "填写凭据"}</h2>
-        </div>
+      <details className="section wb-credentials" open={!configured}>
+        <summary>{configured ? "更新凭据" : "填写凭据"}</summary>
         <div className="credential-form">
           <label>
             <span>accessToken</span>
@@ -288,7 +287,7 @@ export function WorkBuddyPage({
               {saving ? "验证中…" : "保存并验证"}
             </button>
             <span className="muted">
-              保存后会立即拉取一次模型列表，成功即代表可用。
+              保存后会拉取模型列表，可在下方单独测速。
             </span>
           </div>
           {failure ? (
@@ -297,17 +296,8 @@ export function WorkBuddyPage({
             </p>
           ) : null}
         </div>
-      </section>
-
-      <section className="section" aria-labelledby="wb-models-title">
-        <ModelList
-          models={models}
-          selectedIds={provider.selectedModels}
-          onSelect={onSelectModels}
-          disabled={busy === "models"}
-          provider={provider.name}
-        />
-      </section>
+      </details>
+      {modelList}
     </div>
   );
 }

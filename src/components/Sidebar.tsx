@@ -1,13 +1,25 @@
-import { LayoutGrid, Settings } from "lucide-react";
+import { ArrowLeft, Boxes, Cable, CircleArrowDown, LayoutGrid, Settings, SlidersHorizontal } from "lucide-react";
 import type { ProviderConfig } from "../bindings";
 import { ProviderMark } from "./icons";
+import { ActivitySignal } from "./ProviderActivity";
 
 const appIcon = new URL("../assets/a3switch-logo.svg", import.meta.url).href;
+
+const sections = [
+  { id: "settings", label: "通用设置", Icon: SlidersHorizontal },
+  { id: "relay", label: "转接服务", Icon: Cable },
+  { id: "models", label: "管理模型", Icon: Boxes },
+  { id: "updates", label: "关于与更新", Icon: CircleArrowDown },
+] as const;
+
+export type SettingsSection = typeof sections[number]["id"];
+export const isSettingsPage = (id: string): id is SettingsSection => sections.some(item => item.id === id);
 
 type Props = {
   providers: ProviderConfig[];
   current: string;
   onSelect: (target: string) => void;
+  onBack: () => void;
   demo: boolean;
 };
 
@@ -15,8 +27,28 @@ export function Sidebar({
   providers,
   current,
   onSelect,
+  onBack,
   demo,
 }: Props) {
+  if (isSettingsPage(current)) {
+    return (
+      <aside className="sidebar">
+        <button type="button" className="wordmark settings-back" aria-label="返回上一个页面" title="返回" onClick={onBack}>
+          <ArrowLeft size={20} aria-hidden="true" />
+          设置
+        </button>
+        <nav className="sidebar-nav settings-nav" aria-label="设置导航">
+          {sections.map(({ id, label, Icon }) => (
+            <button type="button" className="nav-item" key={id}
+              aria-current={current === id ? "page" : undefined} onClick={() => onSelect(id)}>
+              <Icon size={16} aria-hidden="true" />
+              <span>{label}</span>
+            </button>
+          ))}
+        </nav>
+      </aside>
+    );
+  }
   return (
     <aside className="sidebar">
       <p className="wordmark">
@@ -47,6 +79,7 @@ export function Sidebar({
               >
                 <ProviderMark id={provider.id} />
                 <span>{provider.name}</span>
+                <ActivitySignal provider={provider.id} />
               </button>
             ))}
           </div>
@@ -58,7 +91,6 @@ export function Sidebar({
         <button
           type="button"
           className="nav-item"
-          aria-current={current === "settings" ? "page" : undefined}
           onClick={() => onSelect("settings")}
         >
           <Settings size={16} aria-hidden="true" />

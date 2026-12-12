@@ -10,6 +10,7 @@ import type {
   CredentialInfo,
   ModelInfo,
   RelayStatus,
+  WorkBuddyStatus,
 } from "./bindings";
 
 export function createPreviewKey(name: string): CreatedKey {
@@ -54,9 +55,14 @@ export const demoConfig: AppConfig = {
         timeoutSeconds: 120,
       },
       selectedModels: [],
+      modelsHidden: false,
+    },
+    {
+      id: "workbuddy", name: "WorkBuddy", enabled: true, autoCheckin: false,
+      lastCheckinAt: null, options: {}, selectedModels: [], modelsHidden: false,
     },
   ],
-  settings: { theme: "light", language: "zh-CN", launchAtStartup: false, silentStart: false },
+  settings: { theme: "light", language: "zh-CN", launchAtStartup: false, silentStart: false, reasoningEffort: "auto" },
 };
 
 export const demoCredential: CredentialInfo = {
@@ -76,4 +82,22 @@ export const demoModels: ModelInfo[] = [
   { id: "Doubao-Seed-Code", display: "Seed-Code", contextWindow: 256_000, maxOutputTokens: 16_000, supportsMaxProfile: false },
   { id: "Doubao-Seed-2.1-Pro", display: "Seed-2.1-Pro", contextWindow: 256_000, maxOutputTokens: 16_000, supportsMaxProfile: true },
   { id: "qwen4-max", display: "Qwen4-Max", contextWindow: 1_000_000, maxOutputTokens: 64_000, supportsMaxProfile: true },
-];
+].map((model): ModelInfo => ({ ...model, provider: "trae", clientId: model.id + "（Trae）",
+  contextSource: "catalog", supportedEfforts: ["low", "high", "xhigh"] }));
+
+export const demoWbModels: ModelInfo[] = [
+  { id: "deepseek-v4.1-flash", display: "DeepSeek-V4.1-Flash", contextWindow: 1_000_000, maxOutputTokens: 128000 },
+  { id: "deepseek-v4-flash", display: "DeepSeek-V4-Flash", contextWindow: 1_000_000, maxOutputTokens: 50000 },
+  { id: "glm-5.3", display: "GLM-5.3", contextWindow: 1_000_000, maxOutputTokens: 64000 },
+  { id: "hy4flash", display: "HY4 Flash", contextWindow: 960_000, maxOutputTokens: 64000 },
+  { id: "fast-model", display: "快速", contextWindow: 300_000, maxOutputTokens: 48000 },
+].map((model): ModelInfo => ({
+  ...model, provider: "workbuddy", clientId: model.id + "（WorkBuddy）", supportsMaxProfile: false,
+  contextSource: model.id === "deepseek-v4-flash" ? "catalog" : "workbuddy",
+  supportedEfforts: model.id === "deepseek-v4.1-flash" ? ["none", "low", "high", "max"] : null,
+}));
+
+export const demoWb: WorkBuddyStatus = {
+  configured: true, authFile: "workbuddy-auth.json", authFileExists: true,
+  baseUrl: "https://copilot.tencent.com", models: demoWbModels.length, failure: null,
+};

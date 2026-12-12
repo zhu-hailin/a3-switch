@@ -130,38 +130,42 @@ pub fn tool_arguments(arguments: Option<&Value>) -> String {
 /// `parameters` must be a serialized JSON string; the object shape is
 /// rejected with HTTP 400 before model dispatch.
 pub fn gateway_tools(tools: Option<&Value>) -> Vec<Value> {
-    let mut converted = Vec::new();
     let Some(Value::Array(list)) = tools else {
-        return converted;
+        return Vec::new();
     };
-    for tool in list {
-        let fn_def = match tool.get("function") {
-            Some(f @ Value::Object(_)) => f,
-            _ => tool,
-        };
-        let name = fn_def
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        if name.is_empty() {
-            continue;
-        }
-        let parameters = match fn_def.get("parameters") {
-            Some(v @ Value::Object(_)) => serde_json::to_string(v).unwrap_or_default(),
-            Some(Value::String(s)) => s.clone(),
-            _ => json!({"type": "object"}).to_string(),
-        };
-        converted.push(json!({
-            "type": "function",
-            "function": {
-                "name": name,
-                "description": fn_def.get("description").and_then(|v| v.as_str()).unwrap_or(""),
-                "parameters": parameters,
-            }
-        }));
+    list.iter()
+        .filter_map(|tool| {
+            let function = tool.get("function").filter(|v| v.is_object()).unwrap_or(tool);
+            gateway_function(function, function.get("parameters"))
+        })
+        .collect()
+}
+
+fn gateway_function(function: &Value, schema: Option<&Value>) -> Option<Value> {
+    let parameters = match schema {
+        Some(v @ Value::Object(_)) => v.to_string(),
+        Some(Value::String(s)) => s.clone(),
+        _ => r#"{"type":"object"}"#.to_owned(),
+    };
+    function_definition(function, Value::String(parameters))
+}
+
+fn function_definition(function: &Value, parameters: Value) -> Option<Value> {
+    let name = function.get("name")?.as_str()?.trim();
+    if name.is_empty() {
+        return None;
     }
-    converted
+    let mut definition = Map::new();
+    definition.insert("name".into(), json!(name));
+    definition.insert(
+        "description".into(),
+        json!(function.get("description").and_then(Value::as_str).unwrap_or("")),
+    );
+    definition.insert("parameters".into(), parameters);
+    let mut tool = Map::new();
+    tool.insert("type".into(), json!("function"));
+    tool.insert("function".into(), Value::Object(definition));
+    Some(Value::Object(tool))
 }
 
 /// Build the gateway `tools`/`tool_choice` fields from an OpenAI body.
@@ -315,16 +319,15 @@ pub struct ToolFragment {
 /// Normalize one upstream `tool_calls` event into relay fragments.
 pub fn tool_fragments(calls: &Value) -> Vec<ToolFragment> {
     let mut fragments = Vec::new();
-    let Some(Value::Array(list)) = calls.as_array().map(|_| calls).cloned() else {
+    let Some(list) = calls.as_array() else {
         return fragments;
     };
-    for call in &list {
+    for call in list {
         let fn_def = call
             .get("function_call")
             .filter(|v| v.is_object())
             .or_else(|| call.get("function"))
-            .cloned()
-            .unwrap_or(Value::Null);
+            .unwrap_or(&Value::Null);
         let arguments = fn_def
             .get("arguments")
             .or_else(|| fn_def.get("input"));
@@ -416,10 +419,8 @@ const ANTHROPIC_MODEL_FAMILY: &[(&str, &[&str])] = &[
     ("fable", &["deepseek-v4.1-flash", "deepseek-v4", "deepseek"]),
 ];
 
-/// Resolve a Claude Code model id to a live Trae config name.
-pub fn anthropic_alias(requested: &str, names: &[String]) -> String {
-    let stripped = strip_context_suffix(requested);
-    let lowered = stripped.to_lowercase();
+pub(super) fn anthropic_family(requested: &str) -> Option<&'static [&'static str]> {
+    let lowered = requested.to_ascii_lowercase();
     let mut family: Option<&[&str]> = ANTHROPIC_MODEL_FAMILY
         .iter()
         .find(|(k, _)| *k == lowered)
@@ -435,7 +436,13 @@ pub fn anthropic_alias(requested: &str, names: &[String]) -> String {
             }
         }
     }
-    let Some(patterns) = family else {
+    family
+}
+
+/// Resolve a Claude Code model id to a live upstream config name.
+pub fn anthropic_alias(requested: &str, names: &[String]) -> String {
+    let stripped = strip_context_suffix(requested);
+    let Some(patterns) = anthropic_family(&stripped) else {
         return stripped;
     };
     for pattern in patterns {
@@ -480,32 +487,15 @@ pub fn anthropic_text(content: Option<&Value>) -> String {
     }
 }
 
-/// Translate Anthropic tool definitions into OpenAI function tools.
+/// Serialize the schema straight from the request instead of building and
+/// cloning an intermediate OpenAI schema for every tool.
 pub fn anthropic_tools(tools: Option<&Value>) -> Vec<Value> {
-    let mut converted = Vec::new();
     let Some(Value::Array(list)) = tools else {
-        return converted;
+        return Vec::new();
     };
-    for tool in list {
-        let name = tool.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
-        if name.is_empty() {
-            continue;
-        }
-        let schema = tool
-            .get("input_schema")
-            .cloned()
-            .filter(|v| v.is_object())
-            .unwrap_or_else(|| json!({"type": "object"}));
-        converted.push(json!({
-            "type": "function",
-            "function": {
-                "name": name,
-                "description": tool.get("description").and_then(|v| v.as_str()).unwrap_or(""),
-                "parameters": schema,
-            }
-        }));
-    }
-    converted
+    list.iter()
+        .filter_map(|tool| gateway_function(tool, tool.get("input_schema").filter(|v| v.is_object())))
+        .collect()
 }
 
 pub fn anthropic_tool_choice(choice: Option<&Value>) -> Option<String> {
@@ -534,6 +524,34 @@ pub struct AnthropicRequest {
 
 /// Translate an Anthropic Messages request into OpenAI messages + model.
 pub fn from_anthropic(body: &Value, names: &[String]) -> Result<AnthropicRequest, ApiError> {
+    let tools = anthropic_tools(body.get("tools"));
+    convert_anthropic(body, names, tools)
+}
+
+/// WorkBuddy expects OpenAI JSON schemas. Move them out of the request
+/// before converting the common message history and generation parameters.
+pub(super) fn workbuddy_from_anthropic(
+    mut body: Value,
+    names: &[String],
+) -> Result<AnthropicRequest, ApiError> {
+    let tools = body.get_mut("tools").and_then(Value::as_array_mut)
+        .into_iter().flatten()
+        .filter_map(|tool| {
+            let schema = tool.get_mut("input_schema")
+                .filter(|schema| schema.is_object())
+                .map(Value::take)
+                .unwrap_or_else(|| json!({"type":"object"}));
+            function_definition(tool, schema)
+        })
+        .collect();
+    convert_anthropic(&body, names, tools)
+}
+
+fn convert_anthropic(
+    body: &Value,
+    names: &[String],
+    tools: Vec<Value>,
+) -> Result<AnthropicRequest, ApiError> {
     let requested = body.get("model").and_then(|v| v.as_str()).unwrap_or("").trim();
     let mut messages = Vec::new();
     match body.get("system") {
@@ -566,23 +584,16 @@ pub fn from_anthropic(body: &Value, names: &[String]) -> Result<AnthropicRequest
                 Some(Value::Array(b)) => b.as_slice(),
                 _ => &[],
             };
-            let tool_uses: Vec<&Value> = blocks
-                .iter()
-                .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_use"))
-                .collect();
-            let tool_results: Vec<&Value> = blocks
-                .iter()
-                .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_result"))
-                .collect();
-            let text = anthropic_text(content);
             if role == "assistant" {
+                let text = anthropic_text(content);
                 let mut item = Map::new();
                 item.insert("role".into(), json!("assistant"));
                 if !text.trim().is_empty() {
                     item.insert("content".into(), json!([{"type": "text", "text": text}]));
                 }
-                let calls: Vec<Value> = tool_uses
+                let calls: Vec<Value> = blocks
                     .iter()
+                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
                     .filter(|b| b.get("name").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false))
                     .map(|block| {
                         json!({
@@ -603,41 +614,24 @@ pub fn from_anthropic(body: &Value, names: &[String]) -> Result<AnthropicRequest
                 }
                 continue;
             }
-            for block in &tool_results {
-                let inner_text = match block.get("content") {
-                    Some(Value::String(s)) => s.clone(),
-                    other => anthropic_text(other),
-                };
+            for block in blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+            {
+                let inner_text = anthropic_text(block.get("content"));
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": block.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or(""),
                     "content": [{"type": "text", "text": inner_text}],
                 }));
             }
-            let user_text = if blocks.is_empty() {
-                text
-            } else {
-                let filtered: Vec<Value> = blocks
-                    .iter()
-                    .filter(|b| b.get("type").and_then(|v| v.as_str()) != Some("tool_result"))
-                    .cloned()
-                    .collect();
-                anthropic_text(Some(&Value::Array(filtered)))
-            };
-            // Images ride along with the user turn. Without this the request
-            // still carried megabytes of base64 that never reached the model.
-            let images: Vec<Value> = blocks
-                .iter()
-                .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("image"))
-                .filter_map(image_block)
-                .collect();
-            if !user_text.trim().is_empty() || !images.is_empty() {
-                let mut content = Vec::new();
-                if !user_text.trim().is_empty() {
-                    content.push(json!({"type": "text", "text": user_text}));
-                }
-                content.extend(images);
-                messages.push(json!({"role": "user", "content": content}));
+            // Only text and images belong on the user turn. Tool results have
+            // already been emitted, so avoid copying them into a second buffer.
+            if let Some(content) = to_gateway_content(content) {
+                let mut message = Map::new();
+                message.insert("role".into(), json!("user"));
+                message.insert("content".into(), content);
+                messages.push(Value::Object(message));
             }
         }
     }
@@ -651,7 +645,7 @@ pub fn from_anthropic(body: &Value, names: &[String]) -> Result<AnthropicRequest
         model: anthropic_alias(requested, names),
         messages,
         stream: body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false),
-        tools: anthropic_tools(body.get("tools")),
+        tools,
         tool_choice: anthropic_tool_choice(body.get("tool_choice")),
         generation_extra: generation_extra(body, "stop_sequences"),
     })
@@ -664,6 +658,69 @@ mod tests {
     use serde_json::json;
 
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn anthropic_tool_schema_is_serialized_exactly_once() {
+        let schema = json!({"type":"object","properties":{"city":{"type":"string"}}});
+        let request = json!({
+            "model":"test",
+            "messages":[{"role":"user","content":"hi"}],
+            "tools":[
+                {"name":" weather ", "description":"天气","input_schema":schema},
+                {"name":"fallback", "input_schema":false},
+                {"name":""}
+            ]
+        });
+        let converted = from_anthropic(&request, &[]).unwrap();
+        let openai = json!([
+            {"function":{"name":"weather","description":"天气","parameters":schema}},
+            {"function":{"name":"fallback"}}
+        ]);
+        assert_eq!(converted.tools, gateway_tools(Some(&openai)));
+        assert_eq!(converted.tools[0]["function"]["parameters"], schema.to_string());
+    }
+
+    #[test]
+    fn workbuddy_anthropic_tools_keep_object_schemas_and_history() {
+        let schema = json!({"type":"object","properties":{"number":{"type":"integer"}},"required":["number"]});
+        let body = json!({
+            "model":"deepseek-v4.1-flash", "stream":true, "max_tokens":160,
+            "tools":[{"name":"lookup","input_schema":schema}, {"name":"ping"}, {"name":""}],
+            "tool_choice":{"type":"tool","name":"lookup"},
+            "messages":[
+                {"role":"user","content":"lookup"},
+                {"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"lookup","input":{"number":42}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"Z97"}]}
+            ]
+        });
+        let req = workbuddy_from_anthropic(body, &[]).unwrap();
+        assert_eq!(req.tools.len(), 2);
+        assert_eq!(req.tools[0]["function"]["parameters"], schema);
+        assert_eq!(req.tools[1]["function"]["parameters"], json!({"type":"object"}));
+        assert_eq!(req.tool_choice.as_deref(), Some("lookup"));
+        assert_eq!(req.messages[1]["tool_calls"][0]["id"], "c1");
+        assert_eq!(req.messages[2]["tool_call_id"], "c1");
+        assert_eq!(req.generation_extra["max_tokens"], 160);
+    }
+
+    #[test]
+    fn mixed_user_turn_keeps_tool_result_separate_from_text_and_images() {
+        let body = json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call_1",
+                 "content": [{"type": "text", "text": "result"}]},
+                {"type": "text", "text": "next"},
+                {"type": "image", "source": {"type": "base64", "data": PNG}}
+            ]}]
+        });
+        let req = from_anthropic(&body, &[]).unwrap();
+        assert_eq!(req.messages.len(), 2);
+        assert_eq!(req.messages[0]["tool_call_id"], "call_1");
+        assert_eq!(req.messages[0]["content"][0]["text"], "result");
+        assert_eq!(req.messages[1]["content"][0]["text"], "next");
+        assert_eq!(req.messages[1]["content"][1]["type"], "image_url");
+    }
 
     #[test]
     fn anthropic_generation_parameters_reach_gateway() {
