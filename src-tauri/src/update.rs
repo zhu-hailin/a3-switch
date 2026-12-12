@@ -4,6 +4,7 @@
 use std::{
     cmp::Ordering,
     path::{Path, PathBuf},
+    process::Command,
     time::Duration,
 };
 
@@ -42,6 +43,8 @@ pub struct Asset {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Release {
+    #[serde(skip)]
+    downloaded: Option<PathBuf>,
     pub tag: String,
     pub prerelease: bool,
     pub published_at: String,
@@ -74,6 +77,7 @@ fn select(entries: Vec<Entry>, installed: &Version) -> Option<Release> {
             };
             let preview = entry.prerelease || !version.pre.is_empty();
             let release = Release {
+                downloaded: None,
                 tag,
                 prerelease: preview,
                 published_at,
@@ -137,9 +141,40 @@ fn verify(asset: &Asset, bytes: u64, hash: Sha256) -> Result<(), String> {
     if bytes != asset.size
         || asset.digest.as_deref() != Some(&format!("sha256:{:x}", hash.finalize()))
     {
-        return Err("安装包大小或 SHA-256 不匹配，已取消保存。".into());
+        return Err("安装包大小或 SHA-256 不匹配，请移走异常文件并重新下载。".into());
     }
     Ok(())
+}
+
+// Keep the handle open through CreateProcess so the verified file cannot be
+// overwritten or replaced between the digest check and launch on Windows.
+async fn verified_file(path: &Path, asset: &Asset) -> Result<tokio::fs::File, String> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    options.share_mode(1); // FILE_SHARE_READ
+    let mut file = options
+        .open(path)
+        .await
+        .map_err(|e| format!("无法打开安装包，请检查文件或重新下载。{e}"))?;
+    let mut hash = Sha256::new();
+    let mut data = [0u8; 16384];
+    let mut bytes = 0;
+    loop {
+        let size = tokio::io::AsyncReadExt::read(&mut file, &mut data)
+            .await
+            .map_err(|e| format!("无法读取安装包。{e}"))?;
+        if size == 0 {
+            break;
+        }
+        bytes += size as u64;
+        if bytes > asset.size {
+            break;
+        }
+        hash.update(&data[..size]);
+    }
+    verify(asset, bytes, hash)?;
+    Ok(file)
 }
 
 pub async fn download(release: &Release, dir: &Path) -> Result<PathBuf, String> {
@@ -154,29 +189,8 @@ pub async fn download(release: &Release, dir: &Path) -> Result<PathBuf, String> 
         .await
         .map_err(|e| format!("无法创建下载目录。{e}"))?;
     if path.exists() {
-        let existing = tokio::fs::metadata(&path)
-            .await
-            .map_err(|e| e.to_string())?;
-        if existing.len() == asset.size {
-            let mut buffer = tokio::fs::File::open(&path)
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut hash = Sha256::new();
-            let mut data = [0u8; 16384];
-            loop {
-                let size = tokio::io::AsyncReadExt::read(&mut buffer, &mut data)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if size == 0 {
-                    break;
-                }
-                hash.update(&data[..size]);
-            }
-            if verify(asset, existing.len(), hash).is_ok() {
-                return Ok(path);
-            }
-        }
-        return Err("下载目录存在内容不同的同名文件，请先移走该文件。".into());
+        verified_file(&path, asset).await?;
+        return Ok(path);
     }
     let mut response = client()?
         .get(format!("{RELEASES}/assets/{}", asset.id))
@@ -230,15 +244,50 @@ pub async fn download_update(
     state: tauri::State<'_, Updates>,
     id: u64,
 ) -> Result<String, String> {
-    let release = state
-        .0
-        .lock()
-        .await
-        .clone()
+    let mut selected = state.0.lock().await;
+    let release = selected
+        .as_mut()
         .filter(|r| r.asset.id == id && r.comparison != "older")
         .ok_or("请先检查更新并选择当前版本或更高版本。")?;
-    let path = download(&release, &download_dir(&app)?).await?;
+    let path = download(release, &download_dir(&app)?).await?;
+    release.downloaded = Some(path.clone());
     Ok(path.display().to_string())
+}
+
+async fn prepare_installer(
+    release: &Release,
+    id: u64,
+) -> Result<(Command, tokio::fs::File), String> {
+    let path = release
+        .downloaded
+        .as_ref()
+        .filter(|_| release.asset.id == id && release.comparison != "older")
+        .ok_or("请先下载当前版本或更高版本的安装包。")?;
+    let file = verified_file(path, &release.asset).await?;
+    let mut command = Command::new(path);
+    // Tauri NSIS updates install in place, even if the old uninstaller is missing.
+    command.arg("/UPDATE");
+    Ok((command, file))
+}
+
+#[tauri::command]
+pub async fn install_update(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Updates>,
+    id: u64,
+) -> Result<(), String> {
+    let mut selected = state.0.lock().await;
+    let release = selected.as_ref().ok_or("请先检查更新。")?;
+    let (mut command, _file) = prepare_installer(release, id).await?;
+    if app.state::<crate::AppState>().activity.is_busy() {
+        return Err("仍有请求正在处理，请等待结束后再安装。".into());
+    }
+    command
+        .spawn()
+        .map_err(|e| format!("无法启动安装程序。{e}"))?;
+    *selected = None;
+    app.exit(0);
+    Ok(())
 }
 
 #[tauri::command]
@@ -291,6 +340,41 @@ mod tests {
             .unwrap();
             assert_eq!(r.comparison, comparison);
         }
+    }
+
+    #[tokio::test]
+    async fn installation_requires_the_selected_download_and_skips_legacy_uninstall() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut release = select(
+            vec![entry(
+                "v0.1.6",
+                false,
+                false,
+                "A3Switch_0.1.6_x64-setup.exe",
+            )],
+            &Version::new(0, 1, 5),
+        )
+        .unwrap();
+        let id = release.asset.id;
+        release.asset.digest = Some(format!("sha256:{:x}", Sha256::digest(b"test")));
+        let path = dir.path().join("A3Switch_0.1.6_x64-setup.exe");
+        std::fs::write(&path, b"test").unwrap();
+        assert!(prepare_installer(&release, id).await.is_err());
+        release.downloaded = Some(download(&release, dir.path()).await.unwrap());
+        assert!(prepare_installer(&release, id + 1).await.is_err());
+        let (command, file) = prepare_installer(&release, id).await.unwrap();
+        assert_eq!(command.get_program(), path.as_os_str());
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["/UPDATE"]);
+        #[cfg(windows)]
+        assert!(std::fs::write(&path, b"diff").is_err());
+        drop(file);
+        release.comparison = "older";
+        assert!(prepare_installer(&release, id).await.is_err());
+        release.comparison = "same";
+        std::fs::write(&path, b"diff").unwrap();
+        assert!(prepare_installer(&release, id).await.is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(prepare_installer(&release, id).await.is_err());
     }
 
     #[tokio::test]

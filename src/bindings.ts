@@ -264,5 +264,6 @@ export type Release = {
 
 export const checkUpdate = () => call<Release>("check_update");
 export const downloadUpdate = (id: number) => call<string>("download_update", { id });
+export const installUpdate = (id: number) => call<void>("install_update", { id });
 export const openReleases = () => call<void>("open_releases");
 export const openUpdateFolder = () => call<void>("open_update_folder");

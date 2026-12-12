@@ -1008,6 +1008,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             update::check_update,
             update::download_update,
+            update::install_update,
             update::open_releases,
             update::open_update_folder,
             relay_status,

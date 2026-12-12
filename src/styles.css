@@ -160,7 +160,7 @@ code {
   color: var(--online);
   font-size: 13px;
 }
-.release-saved code { color: var(--secondary); }
+.release-saved .button { justify-self: start; }
 .release-notes { font-size: 13px; padding: 3px 0; }
 .release-notes summary { font-weight: 600; cursor: pointer; }
 .release-notes p {

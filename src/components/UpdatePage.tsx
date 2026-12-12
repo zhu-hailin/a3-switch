@@ -1,11 +1,11 @@
 import { useState } from "react";
-import { Check, Download, ExternalLink, FolderOpen, RefreshCw } from "lucide-react";
-import { checkUpdate, downloadUpdate, openReleases, openUpdateFolder, type AppInfo, type Release } from "../bindings";
+import { Check, Download, ExternalLink, FolderOpen, PackageOpen, RefreshCw } from "lucide-react";
+import { checkUpdate, downloadUpdate, installUpdate, openReleases, openUpdateFolder, type AppInfo, type Release } from "../bindings";
 
 // Keep a manual check or download alive when the user visits another tab.
 export function useUpdates() {
   const [release, setRelease] = useState<Release | null>(null);
-  const [saving, setSaving] = useState<"check" | "download" | null>(null);
+  const [saving, setSaving] = useState<"check" | "download" | "install" | null>(null);
   const [saved, setSaved] = useState("");
   const [failure, setFailure] = useState("");
 
@@ -37,6 +37,18 @@ export function useUpdates() {
     }
   }
 
+  async function install() {
+    if (saving || !saved || !release) return;
+    setSaving("install");
+    setFailure("");
+    try {
+      await installUpdate(release.asset.id);
+    } catch (err) {
+      setFailure(String(err));
+      setSaving(null);
+    }
+  }
+
   async function open(target: () => Promise<void>) {
     setFailure("");
     try {
@@ -45,7 +57,7 @@ export function useUpdates() {
       setFailure(String(err));
     }
   }
-  return { check, download, open, release, saving, saved, failure, busy: saving !== null };
+  return { check, download, install, open, release, saving, saved, failure, busy: saving !== null };
 }
 
 type Props = { appInfo: AppInfo | null; demo: boolean; updates: ReturnType<typeof useUpdates> };
@@ -84,8 +96,9 @@ export function UpdatePage({ appInfo, demo, updates }: Props) {
                 </small>
               </div>
               {saved ? (
-                <button type="button" className="button" onClick={() => updates.open(openUpdateFolder)}>
-                  <FolderOpen size={14} aria-hidden="true" />打开下载目录
+                <button type="button" className="button button-primary" disabled={busy} onClick={updates.install}>
+                  <PackageOpen size={14} aria-hidden="true" />
+                  {saving === "install" ? "正在启动安装程序…" : release.comparison === "same" ? "重新安装" : "安装更新"}
                 </button>
               ) : release.comparison !== "older" && (
                 <button type="button" className={release.comparison === "newer" ? "button button-primary" : "button"}
@@ -99,9 +112,12 @@ export function UpdatePage({ appInfo, demo, updates }: Props) {
           {release && saved && (
             <div className="settings-row release-saved" role="status">
               <span className="release-line" title={release.asset.digest ?? ""}>
-                <Check size={15} aria-hidden="true" /> SHA-256 校验通过。退出托盘中的 A3Switch 后，双击安装包更新。
+                <Check size={15} aria-hidden="true" /> 校验通过。点击安装后将自动退出 A3Switch。
               </span>
-              <code>{saved}</code>
+              <button type="button" className="button button-quiet" title={saved} disabled={busy}
+                onClick={() => updates.open(openUpdateFolder)}>
+                <FolderOpen size={14} aria-hidden="true" />打开下载目录
+              </button>
             </div>
           )}
         </div>
