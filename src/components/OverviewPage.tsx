@@ -1,5 +1,5 @@
 import { ChevronRight } from "lucide-react";
-import type { AppConfig, CreatedKey, RelayStatus } from "../bindings";
+import type { AppConfig, CreatedKey, RelayStatus, WorkBuddyStatus } from "../bindings";
 import { AccessKeys } from "./AccessKeys";
 import { CopyButton } from "./CopyButton";
 import { ProviderMark } from "./icons";
@@ -11,6 +11,8 @@ type Props = {
   modelCounts: Record<string, number>;
   busy: string | null;
   onToggleRelay: () => void;
+  wb: WorkBuddyStatus | null;
+  onAuthorize: () => void;
   onCreateKey: (name: string) => Promise<CreatedKey>;
   onDeleteKey: (id: string) => Promise<void>;
   onOpenProvider: (id: string) => void;
@@ -28,6 +30,8 @@ export function OverviewPage({
   modelCounts,
   busy,
   onToggleRelay,
+  wb,
+  onAuthorize,
   onCreateKey,
   onDeleteKey,
   onOpenProvider,
@@ -62,7 +66,7 @@ export function OverviewPage({
 
         <dl className="settings-list">
           <div className="settings-row">
-            <dt>接口地址</dt>
+            <dt>公共地址</dt>
             <dd className="endpoint-value">
               <code>{endpoint(status, config)}</code>
               <CopyButton value={endpoint(status, config)} label="复制接口地址" />
@@ -77,6 +81,16 @@ export function OverviewPage({
             </div>
           ) : null}
         </dl>
+        {running && wb && (!wb.configured || wb.failure || !enabled.some(p => p.id === "workbuddy")) && (
+          <div className="settings-row">
+            <span>WorkBuddy</span>
+            {wb.configured || wb.savedAuth
+                ? <button type="button" className="button button-primary" disabled={!!busy} onClick={onAuthorize}>
+                    {busy === "authorize" ? "验证中…" : "一键授权"}
+                  </button>
+                : <button type="button" className="button" onClick={() => onOpenProvider("workbuddy")}>首次接入</button>}
+          </div>
+        )}
       </section>
 
       <AccessKeys

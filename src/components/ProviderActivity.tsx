@@ -1,14 +1,25 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import { inTauri, relayActivity, type ActiveRequest } from "../bindings";
+import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { inTauri, relayActivity, type RelayStats, type ActiveRequest } from "../bindings";
 import { providerLabel } from "./icons";
 import { effortLabel } from "./effort";
 import "./activity.css";
 
-const Feed = createContext<ActiveRequest[] | null>([]);
+type FeedState = { requests: ActiveRequest[]; stats: Record<string, RelayStats> };
+const empty: FeedState = { requests: [], stats: {} };
+const Feed = createContext<FeedState | null>(empty);
+
+// Keep balance consumers independent of per-fragment activity updates.
+type Completions = { trae: number; workbuddy: number };
+const Completed = createContext<Completions | null>(null);
+
+export function useCompletedRequests(provider: keyof Completions) {
+  return useContext(Completed)?.[provider];
+}
 
 /** One outstanding IPC call waits for a revision, including when the tray is idle. */
 export function ActivityFeed({ children }: { children: ReactNode }) {
-  const [requests, setRequests] = useState<ActiveRequest[] | null>([]);
+  const [requests, setRequests] = useState<FeedState | null>(empty);
+  const [ready, setReady] = useState(false);
   useEffect(() => {
     if (!inTauri()) return;
     let live = true;
@@ -19,7 +30,8 @@ export function ActivityFeed({ children }: { children: ReactNode }) {
           const snapshot = await relayActivity(revision);
           if (!live) return;
           revision = snapshot.revision;
-          setRequests(snapshot.requests);
+          setRequests(snapshot);
+          setReady(true);
         } catch {
           if (live) setRequests(null);
           return;
@@ -29,18 +41,26 @@ export function ActivityFeed({ children }: { children: ReactNode }) {
     void follow();
     return () => { live = false; };
   }, []);
-  return <Feed.Provider value={requests}>{children}</Feed.Provider>;
+  const trae = requests?.stats.trae?.success ?? 0;
+  const workbuddy = requests?.stats.workbuddy?.success ?? 0;
+  const counts = useMemo(() => ({ trae, workbuddy }), [trae, workbuddy]);
+  return (
+    <Completed.Provider value={ready && requests ? counts : null}>
+      <Feed.Provider value={requests}>{children}</Feed.Provider>
+    </Completed.Provider>
+  );
 }
 
 function useActivity(provider: string) {
-  const requests = useContext(Feed);
+  const feed = useContext(Feed);
+  const requests = feed?.requests;
   const active = requests?.filter((r) => r.provider === provider) ?? [];
   const output = active.filter((r) => r.streaming).length;
   const phase = output ? "output" : active.length ? "waiting" : "idle";
   const label = output
     ? (output === active.length ? "正在输出" : `输出 ${output} · 等待 ${active.length - output}`)
     : "等待响应";
-  return { active, phase, label, offline: requests === null };
+  return { active, phase, label, offline: !feed, stats: feed?.stats[provider] };
 }
 
 export function ActivitySignal({ provider }: { provider: string }) {
@@ -87,28 +107,64 @@ function PixelLink() {
 
 type Props = { provider: string; enabled: boolean; running: boolean; connected: boolean };
 
+function TrafficDetails({ request, live, stats, provider }: {
+  request: ActiveRequest; live: boolean; stats?: RelayStats; provider: string;
+}) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!live) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 500);
+    return () => window.clearInterval(timer);
+  }, [live]);
+  const ms = live ? Math.max(request.elapsed, now - request.started) : request.elapsed;
+  const rate = ms >= 500 && request.tokens ? (request.tokens * 1000 / ms).toFixed(1) : null;
+  const approx = request.estimated ? "≈" : "";
+  return (
+    <div className="traffic-details">
+      <div>
+        <b>{providerLabel(provider)}</b>
+        <span>{request.source}</span>
+        <time>{live ? "开始" : "上次请求"} {new Date(request.started).toLocaleTimeString("zh-CN", { hour12: false })}</time>
+        {!live && <code>{request.model}</code>}
+      </div>
+      <div>
+        <span>耗时 {(ms / 1000).toFixed(1)} s</span>
+        {request.first_ms != null && <span>首个输出 {(request.first_ms / 1000).toFixed(2)} s</span>}
+        <span title="生成时按内容估算，完成后优先使用上游用量">{approx}{request.tokens.toLocaleString()} Token</span>
+        {rate && <span title="含等待时间的平均速度">{approx}{rate} Token/s</span>}
+        <span className="traffic-count" title="本次运行期间已结束的对话请求">成功 {stats?.success ?? 0} · 失败 {stats?.failed ?? 0}</span>
+      </div>
+      {stats?.error && <p>最近错误 · {stats.error}</p>}
+    </div>
+  );
+}
+
 export function ProviderActivity({ provider, enabled, running, connected }: Props) {
-  const { active, phase, label, offline } = useActivity(provider);
+  const { active, phase, label, offline, stats } = useActivity(provider);
   const idle = offline ? "请求状态暂不可用" : !running ? "转接服务已停止"
     : !enabled ? "供应商已停用" : !connected ? "账号未接入" : "当前空闲";
-  const names = [...new Set(active.map((r) => r.model))];
+  const names = new Set(active.map((r) => r.model));
   const effort = active[0]?.effort;
+  const current = active.find(r => r.streaming) ?? active[0] ?? stats?.last;
   return (
     <div className="provider-traffic" data-provider={provider} data-phase={phase} role="status">
-      <PixelLink />
-      <div className="traffic-summary">
-        <strong>
-          {active.length ? label : idle}
-          {active.length === 1 && effort && <span title={effort}>思考深度 · {effortLabel(effort)}</span>}
-          {active.length > 1 && <span>共 {active.length} 个请求</span>}
-        </strong>
-        {active.length > 0 && (
-          <div className="traffic-model" title={active.map(r => r.model + (r.effort ? " · " + effortLabel(r.effort) : "")).join("\n")}>
-            <code>{names[0]}</code>
-            <span>（{providerLabel(provider)}）{names.length > 1 ? `等 ${names.length} 个模型` : ""}</span>
-          </div>
-        )}
+      <div className="traffic-head">
+        <PixelLink />
+        <div className="traffic-summary">
+          <strong>
+            {active.length ? label : idle}
+            {active.length === 1 && effort && <span title={effort}>思考深度 · {effortLabel(effort)}</span>}
+            {active.length > 1 && <span>共 {active.length} 个请求</span>}
+          </strong>
+          {active.length > 0 && (
+            <div className="traffic-model" title={active.map(r => r.model + (r.effort ? " · " + effortLabel(r.effort) : "")).join("\n")}>
+              <code>{current?.model}</code>
+              <span>（{providerLabel(provider)}）{names.size > 1 ? `等 ${names.size} 个模型` : ""}</span>
+            </div>
+          )}
+        </div>
       </div>
+      {current && <TrafficDetails request={current} provider={provider} live={!!active.length} stats={stats} />}
     </div>
   );
 }

@@ -28,10 +28,27 @@
   min-width: 0;
 }
 
-.provider-traffic {
+.traffic-head, .traffic-details > div {
   display: flex;
   align-items: center;
   gap: 22px;
+}
+.traffic-head { min-height: 48px; }
+.traffic-details {
+  border-top: 1px solid var(--line);
+  padding: 9px 0 5px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--secondary);
+}
+.traffic-details > div { gap: 4px 14px; flex-wrap: wrap; }
+.traffic-details > div + div { margin-top: 6px; }
+.traffic-details b { color: var(--pixel); }
+.traffic-details code { overflow-wrap: anywhere; color: var(--ink); }
+.traffic-count { margin-left: auto; }
+.traffic-details p { margin: 6px 0 0; color: var(--danger, #c45743); }
+.provider-traffic {
+  min-width: 0;
   min-height: 62px;
   padding: 6px 16px;
   background-color: var(--pixel-bg);

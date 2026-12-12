@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
 
-use super::{effort::Effort, gateway::ModelInfo};
+use super::{effort::Effort, gateway::ModelInfo, wb_session};
 
 const CN_CHAT: &str = "https://copilot.tencent.com";
 const CN_ORIGIN: &str = "https://www.codebuddy.cn";
@@ -236,7 +236,11 @@ pub fn normalize(mut body: Value) -> Value {
 
 pub struct WorkBuddy {
     auth: Mutex<WorkBuddyAuth>,
+    account: tokio::sync::RwLock<()>,
     path: PathBuf,
+    encrypted: bool,
+    warning: Mutex<Option<String>>,
+    previous: Option<PathBuf>,
     http: reqwest::Client,
     version: String,
     models: Mutex<Option<Vec<ModelInfo>>>,
@@ -247,8 +251,10 @@ impl WorkBuddy {
     #[cfg(test)]
     pub(super) fn unconfigured_for_test() -> Self {
         Self {
+            account: tokio::sync::RwLock::new(()),
             auth: Mutex::new(WorkBuddyAuth::default()),
             path: PathBuf::new(),
+            encrypted: false, warning: Mutex::new(None), previous: None,
             http: reqwest::Client::new(),
             version: DEFAULT_VERSION.into(),
             models: Mutex::new(None),
@@ -261,43 +267,86 @@ impl WorkBuddy {
     }
 
     pub fn new(config_dir: &Path) -> Self {
-        let path = auth_path(config_dir);
-        // Leave a filled-out template behind on first run. Without it the user
-        // has to guess the path and the field names, and an empty page gives
-        // them nothing to act on.
-        if !path.exists() {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+        Self::from_path(config_dir, auth_path(config_dir))
+    }
+
+    fn from_path(config_dir: &Path, path: PathBuf) -> Self {
+        let managed = path == config_dir.join(AUTH_FILE_NAME);
+        let previous = config_dir.parent().map(|p| p.join("com.a3switch.desktop.local").join(AUTH_FILE_NAME))
+            .filter(|p| managed && p != &path);
+        let (auth, protected, mut warning) = if path.exists() {
+            match wb_session::load(&path) {
+                Ok((auth, protected)) => (auth, protected, None),
+                Err(e) => (WorkBuddyAuth::default(), false, Some(e)),
             }
-            let template = WorkBuddyAuth {
-                access_token: "PASTE_ACCESS_TOKEN".into(),
-                refresh_token: "PASTE_REFRESH_TOKEN".into(),
-                uid: String::new(),
-                enterprise_id: String::new(),
-                domain: String::new(),
-            };
-            if let Ok(text) = serde_json::to_string_pretty(&template) {
-                let _ = std::fs::write(&path, text);
-            }
+        } else {
+            (WorkBuddyAuth::default(), false, None)
+        };
+        let encrypted = protected || (cfg!(windows) && managed);
+        if encrypted && !protected && auth.is_usable() {
+            warning = wb_session::save(&path, &auth, true).err();
         }
-        let auth = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<WorkBuddyAuth>(&text).ok())
-            .unwrap_or_default();
         let version = std::env::var("WB_CLIENT_VERSION")
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| DEFAULT_VERSION.to_string());
         Self {
+            account: tokio::sync::RwLock::new(()),
             auth: Mutex::new(auth),
-            path,
+            path, encrypted, previous, warning: Mutex::new(warning),
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(30))
                 .build()
                 .unwrap_or_default(),
             version,
             models: Mutex::new(None),
+        }
+    }
+
+    pub fn has_saved_auth(&self) -> bool {
+        self.previous.as_ref().is_some_and(|p| p.is_file())
+    }
+
+    /// Verify the current session first. Only an empty profile can adopt a saved
+    /// A3Switch session, so a network error never switches accounts.
+    pub async fn authorize(&self) -> Result<(), WorkBuddyError> {
+        if self.configured().await {
+            self.models(true).await?;
+            return Ok(());
+        }
+        if let Some(warning) = self.warning().await {
+            return Err(WorkBuddyError::Other(warning));
+        }
+        let missing = || WorkBuddyError::Other("未找到可用的 A3Switch 授权，请在 WorkBuddy 页面手动接入一次。".into());
+        let path = self.previous.as_ref().filter(|p| p.is_file()).ok_or_else(missing)?;
+        let (auth, _) = wb_session::load(path).map_err(WorkBuddyError::Other)?;
+        if !auth.is_usable() { return Err(missing()); }
+        self.store_auth(auth).await
+    }
+
+    pub fn encrypted(&self) -> bool { self.encrypted }
+
+    pub async fn warning(&self) -> Option<String> { self.warning.lock().await.clone() }
+
+    pub async fn session_info(&self) -> (Option<String>, bool) {
+        let auth = self.auth.lock().await;
+        let expires_at = wb_session::expiry(&auth.access_token)
+            .and_then(|exp| chrono::DateTime::from_timestamp(exp, 0))
+            .map(|date| date.to_rfc3339());
+        (expires_at, auth.is_usable() && !auth.refresh_token.trim().is_empty()
+            && auth.refresh_token != "PASTE_REFRESH_TOKEN")
+    }
+
+    pub async fn renew_if_due(&self) {
+        let _account = self.account.read().await;
+        let auth = self.auth.lock().await;
+        if !auth.is_usable() || auth.refresh_token.is_empty()
+            || !wb_session::due(&auth.access_token, chrono::Utc::now().timestamp()) { return; }
+        let stale = auth.access_token.clone();
+        drop(auth);
+        if let Err(e) = self.refresh(&stale).await {
+            *self.warning.lock().await = Some(format!("自动续期未完成。{e}"));
         }
     }
 
@@ -316,19 +365,31 @@ impl WorkBuddy {
     /// whether the token was accepted — an unusable token is rejected here
     /// rather than surfacing later as an opaque upstream 401.
     pub async fn store_auth(&self, auth: WorkBuddyAuth) -> Result<(), WorkBuddyError> {
-        if auth.access_token.trim().is_empty() {
+        if !auth.is_usable() {
             return Err(WorkBuddyError::Other("accessToken 不能为空。".into()));
         }
-        if auth.refresh_token.trim().is_empty() {
+        if auth.refresh_token.trim().is_empty() || auth.refresh_token == "PASTE_REFRESH_TOKEN" {
             return Err(WorkBuddyError::Other(
                 "refreshToken 不能为空，否则 token 过期后无法自动续期。".into(),
             ));
         }
+        // Validate a replacement in isolation so a typo cannot erase the active account.
+        let candidate = Self {
+            account: tokio::sync::RwLock::new(()),
+            auth: Mutex::new(auth), path: PathBuf::new(), encrypted: false,
+            warning: Mutex::new(None), previous: None, http: self.http.clone(),
+            version: self.version.clone(), models: Mutex::new(None),
+        };
+        let verified = candidate.models(true).await?;
+        let auth = candidate.auth.into_inner();
         let mut models = self.models.lock().await;
-        self.save(&auth);
-        *self.auth.lock().await = auth;
-        // A different account means a different model list.
-        *models = None;
+        // Keep retries of an in-flight request on the same account and gateway.
+        let _switch = self.account.write().await;
+        let mut current = self.auth.lock().await;
+        wb_session::save(&self.path, &auth, self.encrypted).map_err(WorkBuddyError::Other)?;
+        *current = auth;
+        *models = Some(verified);
+        *self.warning.lock().await = None;
         Ok(())
     }
 
@@ -341,7 +402,22 @@ impl WorkBuddy {
         self.auth.lock().await.is_usable()
     }
 
+    #[cfg(test)]
+    pub(super) fn loopback_for_test(addr: std::net::SocketAddr) -> Self {
+        assert!(addr.ip().is_loopback());
+        let auth = WorkBuddyAuth {
+            access_token: "test".into(),
+            domain: format!("http://{addr}"),
+            ..Default::default()
+        };
+        Self { auth: Mutex::new(auth), ..Self::cached_for_test(vec![]) }
+    }
+
     async fn chat_base(&self) -> String {
+        #[cfg(test)]
+        if let Some(url) = self.auth.lock().await.domain.strip_prefix("http://127.0.0.1:") {
+            return format!("http://127.0.0.1:{url}");
+        }
         if self.auth.lock().await.global() {
             GLOBAL_CHAT.to_string()
         } else {
@@ -353,7 +429,7 @@ impl WorkBuddy {
         format!("WorkBuddy/{} Electron/{}", self.version, self.version)
     }
 
-    async fn headers(&self) -> Vec<(String, String)> {
+    async fn headers(&self) -> (Vec<(String, String)>, String) {
         let auth = self.auth.lock().await;
         let origin = if auth.global() { GLOBAL_CHAT } else { CN_ORIGIN };
         let mut headers = vec![
@@ -387,16 +463,7 @@ impl WorkBuddy {
         } else {
             headers.push(("X-Domain".into(), auth.domain.trim().to_string()));
         }
-        headers
-    }
-
-    fn save(&self, auth: &WorkBuddyAuth) {
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(text) = serde_json::to_string_pretty(auth) {
-            let _ = std::fs::write(&self.path, text);
-        }
+        (headers, auth.access_token.clone())
     }
 
     /// Exchange the refresh token for a new access token.
@@ -415,10 +482,13 @@ impl WorkBuddy {
             ));
         }
         let base = if auth.global() { GLOBAL_CHAT } else { CN_CHAT };
+        #[cfg(test)]
+        let base = if auth.domain.starts_with("http://127.0.0.1:") { &auth.domain } else { base };
         let origin = if auth.global() { GLOBAL_CHAT } else { CN_ORIGIN };
         let mut request = self
             .http
             .post(format!("{base}/v2/plugin/auth/token/refresh"))
+            .timeout(Duration::from_secs(25))
             .header("Accept", "application/json, text/plain, */*")
             .header("X-Requested-With", "XMLHttpRequest")
             .header("Origin", origin)
@@ -446,7 +516,7 @@ impl WorkBuddy {
         if status >= 400 || token.is_empty() {
             return Err(WorkBuddyError::Http {
                 status,
-                body: data.to_string().chars().take(300).collect(),
+                body: "续期失败，请重新验证授权。".into(),
             });
         }
         auth.access_token = token.clone();
@@ -459,13 +529,15 @@ impl WorkBuddy {
                 auth.refresh_token = next.to_string();
             }
         }
-        let snapshot = auth.clone();
-        drop(auth);
-        self.save(&snapshot);
+        if !self.path.as_os_str().is_empty() {
+            // Keep the new token in memory even if the server rotated it and disk is full.
+            *self.warning.lock().await = wb_session::save(&self.path, &auth, self.encrypted).err();
+        }
         Ok(token)
     }
 
     async fn post(&self, path: &str, body: Option<&Value>) -> Result<reqwest::Response, WorkBuddyError> {
+        let _account = self.account.read().await;
         if !self.configured().await {
             return Err(WorkBuddyError::NotConfigured(self.auth_path()));
         }
@@ -481,8 +553,7 @@ impl WorkBuddy {
             };
             request.send()
         };
-        let headers = self.headers().await;
-        let token = self.auth.lock().await.access_token.clone();
+        let (headers, token) = self.headers().await;
         let mut response = attempt(headers)
             .await
             .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
@@ -490,7 +561,7 @@ impl WorkBuddy {
         let status = response.status().as_u16();
         if status == 401 || status == 403 {
             self.refresh(&token).await?;
-            let headers = self.headers().await;
+            let (headers, _) = self.headers().await;
             response = attempt(headers)
                 .await
                 .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
@@ -530,6 +601,7 @@ impl WorkBuddy {
 
     /// `GET` twin of `post`, with the same refresh-and-retry on 401/403.
     async fn get(&self, path: &str) -> Result<reqwest::Response, WorkBuddyError> {
+        let _account = self.account.read().await;
         if !self.configured().await {
             return Err(WorkBuddyError::NotConfigured(self.auth_path()));
         }
@@ -541,15 +613,14 @@ impl WorkBuddy {
             }
             builder.send()
         };
-        let headers = self.headers().await;
-        let token = self.auth.lock().await.access_token.clone();
+        let (headers, token) = self.headers().await;
         let mut response = attempt(headers)
             .await
             .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
         let status = response.status().as_u16();
         if status == 401 || status == 403 {
             self.refresh(&token).await?;
-            let headers = self.headers().await;
+            let (headers, _) = self.headers().await;
             response = attempt(headers)
                 .await
                 .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
@@ -636,14 +707,18 @@ impl WorkBuddy {
         }
     }
 
-    /// Today's check-in state.
-    ///
-    /// Treat the payload as advisory only: on a freshly checked-in account this
-    /// endpoint still answered `today_checked_in: false` while `/daily-checkin`
-    /// immediately replied "今天已签到". Scheduling decisions must therefore be
-    /// driven by the claim result, never by this flag.
-    pub async fn checkin_status(&self) -> Result<Value, WorkBuddyError> {
-        self.billing("/billing/meter/checkin-status").await
+    pub async fn usage(&self) -> Result<CreditSummary, WorkBuddyError> {
+        let payload = self.billing("/billing/meter/get-user-resource-summary").await?;
+        credit_summary(&payload).ok_or_else(|| WorkBuddyError::Other("暂时无法读取 WorkBuddy 积分。".into()))
+    }
+
+    /// Read-only recovery for a claim made in another client or a duplicate
+    /// response that did not include a credit amount.
+    pub async fn checkin_status(&self) -> Option<CheckinOutcome> {
+        let request = self.billing("/v2/billing/meter/checkin-activity-status");
+        let payload = tokio::time::timeout(Duration::from_secs(8), request)
+            .await.ok()?.ok()?;
+        CheckinOutcome::confirmed_today(&payload)
     }
 
     /// Claim today's credits.
@@ -675,11 +750,42 @@ impl WorkBuddy {
     }
 }
 
+#[derive(Debug, Serialize, PartialEq)]
+pub struct CreditSummary {
+    balance: f64,
+    quota: Option<f64>,
+}
+
+fn credit_summary(payload: &Value) -> Option<CreditSummary> {
+    fn amount(value: &Value) -> Option<f64> {
+        value.as_f64().or_else(|| value.as_str()?.trim().parse().ok())
+            .filter(|n| n.is_finite() && *n >= 0.0)
+    }
+    let data = payload.get("data")?;
+    let balance = amount(&data["TotalCredits"])?;
+    // Rewards can be absent from Packages. Only show a fraction when the
+    // package totals cover the same balance as the account summary.
+    let quota = data["Packages"].as_array().and_then(|rows| {
+        let mut total = 0.0;
+        let mut left = 0.0;
+        for row in rows {
+            let capacity = amount(&row["CycleTotalCapacity"])?;
+            let remaining = amount(&row["CycleRemainCapacity"])
+                .or_else(|| Some(capacity - amount(&row["CycleUsedCapacity"])?))?;
+            if remaining < 0.0 || remaining > capacity { return None; }
+            total += capacity;
+            left += remaining;
+        }
+        (total.is_finite() && total > 0.0 && (left - balance).abs() < 0.005).then_some(total)
+    });
+    Some(CreditSummary { balance, quota })
+}
+
 /// Result of one check-in attempt.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckinOutcome {
-    /// Credits granted by this claim (0 when the day was already claimed).
+    /// Today’s reward. Zero when the provider did not confirm the amount.
     pub credit: i64,
     pub streak_days: i64,
     pub cumulative_days: i64,
@@ -689,7 +795,34 @@ pub struct CheckinOutcome {
     pub message: String,
 }
 
+fn points(data: &Value, key: &str) -> Option<i64> {
+    let value = data.get(key)?;
+    value.as_i64().or_else(|| value.as_str()?.trim().parse().ok())
+        .filter(|amount| *amount >= 0)
+}
+
 impl CheckinOutcome {
+    fn confirmed_today(payload: &Value) -> Option<Self> {
+        let data = payload.get("data")?;
+        if payload["code"] != 0 || data["today_checked_in"] != true {
+            return None;
+        }
+        let credit = points(data, "today_credit").or_else(|| {
+            // Base credits alone can understate a streak-day award.
+            if data["is_streak_day"] == true { return None; }
+            points(data, "daily_credit")
+        })?;
+        if credit == 0 { return None; }
+        Some(Self {
+            credit,
+            already: true,
+            streak_days: points(data, "streak_days").unwrap_or(0),
+            cumulative_days: points(data, "cumulative_days").unwrap_or(0),
+            tomorrow_credit: points(data, "tomorrow_credit").unwrap_or(0),
+            message: String::new(),
+        })
+    }
+
     fn from_payload(payload: &Value) -> Result<Self, WorkBuddyError> {
         let code = payload.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
         let message = payload
@@ -715,18 +848,12 @@ impl CheckinOutcome {
             }));
         }
         let data = payload.get("data").cloned().unwrap_or(Value::Null);
-        let pick = |key: &str| {
-            data.get(key)
-                .and_then(|v| v.as_i64())
-                .or_else(|| {
-                    data.get(key)
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| s.parse().ok())
-                })
-                .unwrap_or(0)
-        };
+        let pick = |key: &str| points(&data, key).unwrap_or(0);
+        let credit = points(&data, "credit")
+            .or_else(|| points(&data, "today_credit"))
+            .unwrap_or_else(|| pick("daily_credit").saturating_add(pick("bonus_credit")));
         Ok(Self {
-            credit: pick("credit"),
+            credit,
             streak_days: pick("streak_days"),
             cumulative_days: pick("cumulative_days"),
             tomorrow_credit: pick("tomorrow_credit"),
@@ -752,6 +879,91 @@ mod tests {
     use super::*;
     use serde_json::json;
     use super::catalog::AGENT_MODEL_SEED;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn automatic_session_renews_and_reopens_without_overwriting_original() {
+        use axum::{routing::{get, post}, Router, Json};
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let domain = format!("http://{}",listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/v3/config", get(|headers: axum::http::HeaderMap| async move {
+                if headers["authorization"] == "Bearer invalid" {
+                    return Json(json!({"error":"denied"}));
+                }
+                Json(json!({"data":{"agents":[{"models":["test-model"]}]}}))
+            }))
+            .route("/v2/plugin/auth/token/refresh", post(|| async {
+                Json(json!({"accessToken":"renewed","refreshToken":"next"}))
+            }));
+        let task = tokio::spawn(async move { axum::serve(listener,app).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("test-app");
+        let path = dir.join(AUTH_FILE_NAME);
+        let original = root.path().join("com.a3switch.desktop.local").join(AUTH_FILE_NAME);
+        let mut auth = WorkBuddyAuth {
+            access_token: format!("test.{}.sig",URL_SAFE_NO_PAD.encode(br#"{"exp":1234}"#)),
+            refresh_token: "old".into(), domain, ..Default::default()
+        };
+        wb_session::save(&original,&auth,false).unwrap();
+        let client = WorkBuddy::from_path(&dir,path.clone());
+        assert!(client.has_saved_auth());
+        assert!(!client.configured().await);
+        client.authorize().await.unwrap();
+        assert!(client.configured().await);
+        client.renew_if_due().await;
+        assert_eq!(client.auth.lock().await.access_token,"renewed");
+        auth.access_token = "invalid".into();
+        assert!(client.store_auth(auth).await.is_err());
+        let reopened = WorkBuddy::from_path(&dir,path.clone());
+        reopened.authorize().await.unwrap();
+        assert_eq!(reopened.auth.lock().await.refresh_token,"next");
+        assert_eq!(wb_session::load(&original).unwrap().0.refresh_token,"old");
+        assert!(wb_session::load(&path).unwrap().1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn no_saved_authorization_does_not_fabricate_a_session() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("test-app");
+        let path = dir.join(AUTH_FILE_NAME);
+        let client = WorkBuddy::from_path(&dir, path.clone());
+        assert!(!client.has_saved_auth());
+        assert!(client.authorize().await.is_err());
+        assert!(!client.configured().await);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn summary_uses_remaining_credits_and_only_matching_package_totals() {
+        let mut response = json!({"data":{"TotalCredits":"791.25000000","Packages":[
+            {"CycleTotalCapacity":"500","CycleRemainCapacity":"391.25"},
+            {"CycleTotalCapacity":400,"CycleUsedCapacity":"0"}
+        ]}});
+        assert_eq!(credit_summary(&response), Some(CreditSummary { balance: 791.25, quota: Some(900.0) }));
+        response["data"]["TotalCredits"] = json!(850);
+        assert_eq!(credit_summary(&response).unwrap().quota, None);
+        assert_eq!(credit_summary(&json!({"data":{"credit":100}})), None);
+        assert_eq!(credit_summary(&json!({"data":{"TotalCredits":"NaN"}})), None);
+        assert_eq!(credit_summary(&json!({"data":{"TotalCredits":0}})).unwrap().balance, 0.0);
+    }
+
+    #[tokio::test]
+    async fn usage_reads_summary_separately_from_checkin() {
+        use axum::{routing::post, Router, Json};
+        let app = Router::new().route("/billing/meter/get-user-resource-summary",
+            post(|| async { Json(json!({"data":{"TotalCredits":"25.50","Packages":[
+                {"CycleTotalCapacity":"100","CycleRemainCapacity":"25.50"}
+            ]}})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = WorkBuddy::loopback_for_test(listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener,app).await.unwrap() });
+        let summary = client.usage().await.unwrap();
+        assert_eq!(summary, CreditSummary { balance: 25.5, quota: Some(100.0) });
+        task.abort();
+    }
 
     fn checked_catalog(payload: &Value) -> Result<Vec<ModelInfo>, WorkBuddyError> {
         catalog::checked_catalog(payload, &[], false)
@@ -887,6 +1099,36 @@ mod tests {
             .contains("official CLI for Claude"));
     }
 }
+    #[test]
+    fn recovers_confirmed_reward_without_using_season_totals() {
+        let mut payload = json!({"code":0,"data":{
+            "today_checked_in":true, "today_credit":"150", "daily_credit":100,
+            "total_credits":2500, "streak_days":7
+        }});
+        let status = CheckinOutcome::confirmed_today(&payload).unwrap();
+        assert_eq!((status.credit, status.streak_days), (150,7));
+        payload["data"]["today_checked_in"] = json!(false);
+        assert!(CheckinOutcome::confirmed_today(&payload).is_none());
+        let missing = json!({"code":0,"data":{"today_checked_in":true,"total_credits":2500}});
+        assert!(CheckinOutcome::confirmed_today(&missing).is_none());
+        let split = json!({"code":0,"data":{"daily_credit":"100","bonus_credit":50}});
+        assert_eq!(CheckinOutcome::from_payload(&split).unwrap().credit,150);
+    }
+
+    #[tokio::test]
+    async fn activity_status_recovers_a_duplicate_without_claiming() {
+        use axum::{routing::post, Router, Json};
+        let app = Router::new().route("/v2/billing/meter/checkin-activity-status",
+            post(|| async { Json(json!({"code":0,"data":{
+                "today_checked_in":true,"today_credit":125,"total_credits":600
+            }})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = WorkBuddy::loopback_for_test(listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener,app).await.unwrap() });
+        assert_eq!(client.checkin_status().await.unwrap().credit,125);
+        task.abort();
+    }
+
     /// A duplicate claim is HTTP 400 + code 10001. Treating it as a failure made
     /// the scheduler retry on every launch and log a false error, so the
     /// "already" path is locked here.

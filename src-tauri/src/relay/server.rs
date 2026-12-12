@@ -198,33 +198,14 @@ impl RelayState {
 }
 
 pub fn router(state: RelayState) -> Router {
-    let mut router = Router::new()
-        .route("/v1/models", get(models_handler))
-        .route("/v1/chat/completions", post(openai_handler))
-        .route("/v1/messages", post(anthropic_handler))
-        // Claude Code asks for a token estimate before every turn. Without it
-        // the client gets an empty 404 and aborts the session, which reads as a
-        // dropped conversation rather than a missing endpoint.
-        .route("/v1/messages/count_tokens", post(count_tokens_handler))
-        // Clients that are handed a base URL already ending in `/v1` append
-        // their own `/v1/...`, which used to fall through to an empty 404.
-        // Accept the doubled prefix instead of making every user fix config.
-        .route("/v1/v1/models", get(models_handler))
-        .route("/v1/v1/chat/completions", post(openai_handler))
-        .route("/v1/v1/messages", post(anthropic_handler))
-        .route("/v1/v1/messages/count_tokens", post(count_tokens_handler));
-    if state.workbuddy.is_some() {
-        // WorkBuddy keeps its own paths: a client pointed at `/wb/v1` reaches
-        // only the second upstream, so a Trae outage never takes it down.
+    let mut router = Router::new();
+    // Some clients append /v1 to an already versioned base URL.
+    for path in ["/v1", "/v1/v1"] {
         router = router
-            .route("/wb/v1/models", get(models_handler))
-            .route("/wb/v1/chat/completions", post(openai_handler))
-            .route("/wb/v1/messages", post(anthropic_handler))
-            .route("/wb/v1/messages/count_tokens", post(count_tokens_handler))
-            .route("/wb/v1/v1/models", get(models_handler))
-            .route("/wb/v1/v1/chat/completions", post(openai_handler))
-            .route("/wb/v1/v1/messages", post(anthropic_handler))
-            .route("/wb/v1/v1/messages/count_tokens", post(count_tokens_handler));
+            .route(&format!("{path}/models"), get(models_handler))
+            .route(&format!("{path}/chat/completions"), post(openai_handler))
+            .route(&format!("{path}/messages"), post(anthropic_handler))
+            .route(&format!("{path}/messages/count_tokens"), post(count_tokens_handler));
     }
     // The limit must be layered *after* every route: axum only wraps routes
     // that already exist at the call, so layering first leaves the handlers on
@@ -292,23 +273,33 @@ async fn unknown_route(method: axum::http::Method, uri: axum::http::Uri) -> Resp
 /// one flat divisor underestimated Chinese by half.
 async fn count_tokens_handler(
     State(state): State<RelayState>,
-    uri: Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     if !authorized(&headers, &state.key, state.managed_keys.as_deref()).await {
         return ApiError::unauthorized().into_response();
     }
-    if uri.path().starts_with("/wb/") {
-        if let Err(e) = state.workbuddy().await {
-            return e.into_response();
-        }
-    }
     let body = match serde_json::from_slice::<Value>(&body) {
         Ok(value @ Value::Object(_)) => value,
         Ok(_) => return ApiError::bad_request("请求体须为 JSON 对象。").into_response(),
         Err(_) => return ApiError::bad_request("请求体不是有效 JSON。").into_response(),
     };
+    let mut selected = None;
+    if let Some(model) = body["model"].as_str() {
+        let stripped = convert::strip_context_suffix(model);
+        let (hint, bare) = split_provider(&stripped);
+        if let Err(e) = check_hint(hint, split_provider(bare).0) {
+            return e.into_response();
+        }
+        selected = hint;
+    }
+    if selected == Some("workbuddy") {
+        if let Err(e) = state.workbuddy().await {
+            return e.into_response();
+        }
+    } else if !state.provider_enabled("trae").await {
+        return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Trae 供应商未启用。").into_response();
+    }
     let mut cjk = 0usize;
     let mut other = 0usize;
     let mut visit = |text: &str| {
@@ -405,6 +396,15 @@ pub fn model_id(name: &str, provider: &str) -> String {
     format!("{name}（{label}）")
 }
 
+fn check_hint(scope: Option<&str>, hint: Option<&str>) -> Result<(), ApiError> {
+    if let (Some(expected), Some(actual)) = (scope, hint) {
+        if actual != expected {
+            return Err(ApiError::bad_request(format!("当前路由仅限 {expected}，模型标记为 {actual}。")));
+        }
+    }
+    Ok(())
+}
+
 struct RoutedChat<'a> {
     body: Value,
     effort: Effort,
@@ -415,7 +415,7 @@ struct RoutedChat<'a> {
 }
 
 /// Select the provider before consulting either catalog. A bare id stays
-/// on the endpoint's default provider, even if the other one knows the id.
+/// on Trae, even if the other provider also has it.
 async fn route_chat<'a>(
     state: &'a RelayState,
     uri: &Uri,
@@ -439,12 +439,9 @@ async fn route_chat<'a>(
     if model.is_empty() {
         return Err(ApiError::bad_request("需要 model 字段。"));
     }
-    let dedicated = uri.path().starts_with("/wb/");
-    if dedicated && hint == Some("trae") {
-        return Err(ApiError::bad_request("WorkBuddy 专用地址不接受 Trae 模型。"));
-    }
+    check_hint(hint, split_provider(&model).0)?;
     body["model"] = Value::String(model);
-    let workbuddy = if dedicated || hint == Some("workbuddy") {
+    let workbuddy = if hint == Some("workbuddy") {
         Some(state.workbuddy().await?)
     } else {
         if !state.provider_enabled("trae").await {
@@ -453,7 +450,19 @@ async fn route_chat<'a>(
         None
     };
     let provider = if workbuddy.is_some() { "workbuddy" } else { "trae" };
-    let activity = state.activity.begin(provider, body["model"].as_str().unwrap());
+    let agent = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+    let source = if agent.contains("harness") || agent.contains("dsh-desktop") {
+        "Harness"
+    } else if agent.contains("claude-code") {
+        "Claude Code"
+    } else if agent.contains("cherry-studio") {
+        "Cherry Studio"
+    } else if uri.path().ends_with("/messages") {
+        "Messages 客户端"
+    } else {
+        "OpenAI 兼容客户端"
+    };
+    let activity = state.activity.start(provider, body["model"].as_str().unwrap(), source);
     let setting = match &state.managed_keys {
         Some(config) => config.reasoning_effort().await,
         None => Effort::Auto,
@@ -462,19 +471,12 @@ async fn route_chat<'a>(
     Ok(RoutedChat { body, workbuddy, reply_id, activity, effort })
 }
 
-async fn models_handler(State(state): State<RelayState>, uri: Uri, headers: HeaderMap) -> Response {
+async fn models_handler(State(state): State<RelayState>, headers: HeaderMap) -> Response {
     if !authorized(&headers, &state.key, state.managed_keys.as_deref()).await {
         return ApiError::unauthorized().into_response();
     }
-    let dedicated = uri.path().starts_with("/wb/");
-    if dedicated {
-        if let Err(e) = state.workbuddy().await {
-            return e.into_response();
-        }
-    }
-    // A dedicated listing never waits for the other provider.
     let (trae, wb) = tokio::join!(
-        provider_models(&state, "trae", !dedicated),
+        provider_models(&state, "trae", true),
         provider_models(&state, "workbuddy", state.workbuddy.is_some()),
     );
     let data = match (trae, wb) {
@@ -891,6 +893,29 @@ enum StreamEvent {
     ToolCalls(Vec<ToolFragment>),
 }
 
+impl StreamEvent {
+    // Approximate four ASCII characters or one CJK character per token.
+    fn units(&self) -> u64 {
+        let count = |s: &str| s.chars().map(|c| if c.is_ascii() { 1u64 } else { 4 }).sum::<u64>();
+        match self {
+            Self::Text(t) | Self::Reasoning(t) => count(t),
+            Self::ToolCalls(parts) => parts.iter().map(|p| count(&p.name) + count(&p.arguments)).sum(),
+        }
+    }
+}
+
+fn record_outcome(activity: &mut Pending, result: &StreamResult, outcome: &Result<(), ApiError>) {
+    match outcome {
+        Ok(()) => activity.complete(result.usage.get("completion_tokens").and_then(Value::as_u64)),
+        Err(e) => activity.fail(e),
+    }
+}
+
+fn failed(activity: &mut Pending, error: ApiError) -> Response {
+    activity.fail(&error);
+    error.into_response()
+}
+
 /// Whether reasoning is forwarded as an Anthropic thinking block.
 ///
 /// A reasoning model spends most of a turn in `reasoning_content`. Dropping it
@@ -987,20 +1012,20 @@ async fn openai_handler(
     let stream = match body.get("stream") {
         None => false,
         Some(Value::Bool(b)) => *b,
-        Some(_) => return ApiError::bad_request("stream 必须为布尔值。").into_response(),
+        Some(_) => return failed(&mut activity, ApiError::bad_request("stream 必须为布尔值。")),
     };
     let messages = match convert::to_trae_messages(body.get("messages")) {
         Ok(m) => m,
-        Err(e) => return e.into_response(),
+        Err(e) => return failed(&mut activity, e),
     };
     let catalog_started = Instant::now();
     let catalog = match state.catalog.snapshot().await {
         Ok(snapshot) => snapshot,
-        Err(e) => return e.into_response(),
+        Err(e) => return failed(&mut activity, e),
     };
     let (config_name, wire_name, config_source, level) = match state.catalog.resolve(&catalog, &model, effort).await {
         Ok(v) => v,
-        Err(e) => return e.into_response(),
+        Err(e) => return failed(&mut activity, e),
     };
     timing.catalog_wait = catalog_started.elapsed();
     let model = reply_id.unwrap_or(model);
@@ -1020,7 +1045,7 @@ async fn openai_handler(
     let credential_started = Instant::now();
     let cred = match state.store.get().await {
         Ok(c) => c,
-        Err(e) => return ApiError::from(e).into_response(),
+        Err(e) => return failed(&mut activity, ApiError::from(e)),
     };
     timing.credential_wait = credential_started.elapsed();
     let (response, upstream_timing) = match state
@@ -1029,7 +1054,7 @@ async fn openai_handler(
         .await
     {
         Ok(r) => r,
-        Err(e) => return ApiError::from(e).into_response(),
+        Err(e) => return failed(&mut activity, ApiError::from(e)),
     };
 
     if stream {
@@ -1040,7 +1065,7 @@ async fn openai_handler(
             let mut result = StreamResult::new();
             let mut sent_role = false;
             let outcome = collect_stream(response, &mut result, |event| {
-                activity.first_output();
+                activity.progress(event.units());
                 let mut delta = match event {
                     StreamEvent::Text(t) => json!({"content": t}),
                     StreamEvent::Reasoning(r) => json!({"reasoning_content": r}),
@@ -1057,6 +1082,7 @@ async fn openai_handler(
                 Ok(())
             })
             .await;
+            record_outcome(&mut activity, &result, &outcome);
             match outcome {
                 Ok(()) => {
                     let finish =
@@ -1088,11 +1114,12 @@ async fn openai_handler(
     }
 
     let mut result = StreamResult::new();
-    let outcome = collect_stream(response, &mut result, |_| {
-        activity.first_output();
+    let outcome = collect_stream(response, &mut result, |event| {
+        activity.progress(event.units());
         Ok(())
     }).await;
     timing.log("openai", &request_id, &wire_name, &upstream_timing, &result);
+    record_outcome(&mut activity, &result, &outcome);
     if let Err(e) = outcome {
         return e.into_response();
     }
@@ -1183,7 +1210,7 @@ async fn anthropic_handler(
     let catalog_started = Instant::now();
     let catalog = match state.catalog.snapshot().await {
         Ok(snapshot) => snapshot,
-        Err(e) => return e.into_response(),
+        Err(e) => return failed(&mut activity, e),
     };
     timing.catalog_wait = catalog_started.elapsed();
     let req = match convert::from_anthropic(&body, &catalog.names) {
@@ -1195,14 +1222,14 @@ async fn anthropic_handler(
                 body.get("tools").and_then(|t| t.as_array()).map(|a| a.len()).unwrap_or(0),
                 body.get("messages").and_then(|m| m.as_array()).map(|a| a.len()).unwrap_or(0)
             ));
-            return e.into_response();
+            return failed(&mut activity, e);
         }
     };
     drop(body);
     let catalog_started = Instant::now();
     let (config_name, wire_name, config_source, level) = match state.catalog.resolve(&catalog, &req.model, effort).await {
         Ok(v) => v,
-        Err(e) => return e.into_response(),
+        Err(e) => return failed(&mut activity, e),
     };
     timing.catalog_wait += catalog_started.elapsed();
     let mut extra = req.generation_extra;
@@ -1228,7 +1255,7 @@ async fn anthropic_handler(
     let credential_started = Instant::now();
     let cred = match state.store.get().await {
         Ok(c) => c,
-        Err(e) => return ApiError::from(e).into_response(),
+        Err(e) => return failed(&mut activity, ApiError::from(e)),
     };
     timing.credential_wait = credential_started.elapsed();
     let (response, upstream_timing) = match state
@@ -1241,7 +1268,7 @@ async fn anthropic_handler(
             super::log::write(&format!(
                 "anthropic/trae upstream rejected: {e} (model={config_name} tools={tool_count} msgs={message_count}) request_id={request_id}",
             ));
-            return ApiError::from(e).into_response();
+            return failed(&mut activity, ApiError::from(e));
         }
     };
     let model_name = reply_id.unwrap_or(req.model);
@@ -1253,9 +1280,10 @@ async fn anthropic_handler(
             streamer.start(&request_id, &model_name);
             let mut result = StreamResult::new();
             let outcome = collect_stream(response, &mut result, |event| {
-                activity.first_output();
+                activity.progress(event.units());
                 streamer.on_event(event)
             }).await;
+            record_outcome(&mut activity, &result, &outcome);
             if let Err(e) = outcome {
                 // A stream that dies mid-flight is what the client reports as
                 // "disconnected", so the reason has to be recorded here.
@@ -1283,11 +1311,12 @@ async fn anthropic_handler(
     }
 
     let mut result = StreamResult::new();
-    let outcome = collect_stream(response, &mut result, |_| {
-        activity.first_output();
+    let outcome = collect_stream(response, &mut result, |event| {
+        activity.progress(event.units());
         Ok(())
     }).await;
     timing.log("anthropic", &request_id, &wire_name, &upstream_timing, &result);
+    record_outcome(&mut activity, &result, &outcome);
     if let Err(e) = outcome {
         return e.into_response();
     }
@@ -1598,7 +1627,7 @@ async fn wb_openai_response(
     record_effort(&activity, "workbuddy", body["model"].as_str().unwrap(), effort, level);
     let response = match wb.stream_chat(body).await {
         Ok(r) => r,
-        Err(e) => return ApiError::upstream(e.to_string()).into_response(),
+        Err(e) => return failed(&mut activity, ApiError::upstream(e.to_string())),
     };
 
     if stream {
@@ -1609,7 +1638,7 @@ async fn wb_openai_response(
             let mut result = StreamResult::new();
             let mut sent_role = false;
             let outcome = collect_openai_stream(response, &mut result, |event| {
-                activity.first_output();
+                activity.progress(event.units());
                 let mut delta = match event {
                     StreamEvent::Text(t) => json!({"content": t}),
                     StreamEvent::Reasoning(r) => json!({"reasoning_content": r}),
@@ -1626,6 +1655,7 @@ async fn wb_openai_response(
                 Ok(())
             })
             .await;
+            record_outcome(&mut activity, &result, &outcome);
             match outcome {
                 Ok(()) => {
                     let finish = if !result.tool_parts.is_empty() {
@@ -1652,10 +1682,12 @@ async fn wb_openai_response(
     }
 
     let mut result = StreamResult::new();
-    if let Err(e) = collect_openai_stream(response, &mut result, |_| {
-        activity.first_output();
+    let outcome = collect_openai_stream(response, &mut result, |event| {
+        activity.progress(event.units());
         Ok(())
-    }).await {
+    }).await;
+    record_outcome(&mut activity, &result, &outcome);
+    if let Err(e) = outcome {
         return e.into_response();
     }
     let mut message = Map::new();
@@ -1692,14 +1724,14 @@ async fn wb_anthropic_response(
     let names = if convert::anthropic_family(model).is_some() {
         match wb.models(false).await {
             Ok(models) => models.into_iter().map(|m| m.config_name).collect::<Vec<_>>(),
-            Err(e) => return ApiError::upstream(e.to_string()).into_response(),
+            Err(e) => return failed(&mut activity, ApiError::upstream(e.to_string())),
         }
     } else {
         Vec::new()
     };
     let req = match convert::workbuddy_from_anthropic(body, &names) {
         Ok(r) => r,
-        Err(e) => return e.into_response(),
+        Err(e) => return failed(&mut activity, e),
     };
     let mut extra = req.generation_extra;
     if !matches!(extra.get("stop"), Some(Value::Array(items)) if !items.is_empty()) {
@@ -1716,7 +1748,7 @@ async fn wb_anthropic_response(
     record_effort(&activity, "workbuddy", &req.model, effort, level);
     let response = match wb.stream_chat(upstream).await {
         Ok(r) => r,
-        Err(e) => return ApiError::upstream(e.to_string()).into_response(),
+        Err(e) => return failed(&mut activity, ApiError::upstream(e.to_string())),
     };
     let request_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
     let model_name = reply_id.unwrap_or(req.model);
@@ -1728,9 +1760,10 @@ async fn wb_anthropic_response(
             streamer.start(&request_id, &model_name);
             let mut result = StreamResult::new();
             let outcome = collect_openai_stream(response, &mut result, |event| {
-                activity.first_output();
+                activity.progress(event.units());
                 streamer.on_event(event)
             }).await;
+            record_outcome(&mut activity, &result, &outcome);
             match outcome {
                 Ok(()) => {
                     streamer.finish(&result);
@@ -1742,10 +1775,12 @@ async fn wb_anthropic_response(
     }
 
     let mut result = StreamResult::new();
-    if let Err(e) = collect_openai_stream(response, &mut result, |_| {
-        activity.first_output();
+    let outcome = collect_openai_stream(response, &mut result, |event| {
+        activity.progress(event.units());
         Ok(())
-    }).await {
+    }).await;
+    record_outcome(&mut activity, &result, &outcome);
+    if let Err(e) = outcome {
         return e.into_response();
     }
     let mut content = Vec::new();
@@ -1933,11 +1968,37 @@ mod tests {
             assert!(matches!(route_chat(&state, &uri, &headers, body(model)).await,
                 Ok(chat) if chat.workbuddy.is_some() && chat.body["model"] == "shared"));
         }
-        let dedicated = Uri::from_static("/wb/v1/v1/messages");
-        assert!(matches!(route_chat(&state, &dedicated, &headers, body("shared")).await,
-            Ok(chat) if chat.workbuddy.is_some()));
-        assert!(matches!(route_chat(&state, &dedicated, &headers, body("trae/shared")).await,
-            Err(e) if e.status == StatusCode::BAD_REQUEST));
+
+    }
+
+    #[tokio::test]
+    async fn ordinary_keys_select_by_model_and_retired_keys_do_not_gain_access() {
+        use crate::relay::config::{ApiKey, ConfigStore};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Arc::new(ConfigStore::load(dir.path()));
+        cfg.update(|c| {
+            for p in &mut c.providers { p.enabled = true; }
+            for id in ["ordinary", "retired"] {
+                c.keys.push(ApiKey {
+                    id: id.into(), key: id.into(), name: id.into(),
+                    legacy_scope: (id == "retired").then(|| "workbuddy".into()), created_at: String::new(),
+                });
+            }
+        }).await.unwrap();
+        let state = isolated_relay(Some(Arc::new(ConfigStore::load(dir.path()))));
+        let uri = Uri::from_static("/v1/messages");
+        for key in ["ordinary", "local-test", "retired"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-api-key", key.parse().unwrap());
+            for (model, wb) in [("shared", false), ("shared（Trae）", false), ("shared（WorkBuddy）", true)] {
+                let result = route_chat(&state, &uri, &headers, json!({"model":model}).to_string().into()).await;
+                if key == "retired" {
+                    assert!(matches!(result, Err(e) if e.status == StatusCode::UNAUTHORIZED));
+                } else {
+                    assert_eq!(result.unwrap().workbuddy.is_some(), wb);
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -1956,12 +2017,12 @@ mod tests {
             names: vec![], fetched_at: Instant::now(),
         }));
         state.workbuddy = Some(Arc::new(WorkBuddy::cached_for_test(models("wb-only"))));
-        let list = |url: &'static str| {
+        let list = |key: &'static str| {
             let state = state.clone();
             async move {
                 let mut headers = HeaderMap::new();
-                headers.insert("x-api-key", "local-test".parse().unwrap());
-                let response = models_handler(State(state), Uri::from_static(url), headers).await;
+                headers.insert("x-api-key", key.parse().unwrap());
+                let response = models_handler(State(state), headers).await;
                 assert_eq!(response.status(), StatusCode::OK);
                 let body = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
                 let data: Value = serde_json::from_slice(&body).unwrap();
@@ -1979,18 +2040,16 @@ mod tests {
                 p.selected_models = vec![if p.id == "trae" { "same" } else { "wb-only" }.into()];
             }
         }).await.unwrap();
-        assert_eq!(list("/v1/models").await, [
+        assert_eq!(list("local-test").await, [
             "same（Trae）", "same[1m]（Trae）", "wb-only（WorkBuddy）", "wb-only[1m]（WorkBuddy）",
         ]);
-        assert_eq!(list("/wb/v1/v1/models").await, ["wb-only（WorkBuddy）", "wb-only[1m]（WorkBuddy）"]);
         config.update(|cfg| {
             for p in &mut cfg.providers {
                 p.selected_models.clear();
                 p.models_hidden = p.id == "workbuddy";
             }
         }).await.unwrap();
-        assert_eq!(list("/v1/v1/models").await.len(), 4);
-        assert!(list("/wb/v1/models").await.is_empty());
+        assert_eq!(list("local-test").await.len(), 4);
         let persisted = crate::relay::config::ConfigStore::load(&dir);
         assert_eq!(persisted.model_selection("workbuddy").await, None);
         assert!(persisted.provider_enabled("workbuddy").await);
@@ -2016,7 +2075,7 @@ mod tests {
             let raw = json!({"model":"deepseek-v4.1-flash[1m]（WorkBuddy）", "max_tokens":37,
                 "messages":[{"role":"user","content":"ok"}], "temperature":0,
                 "thinking":{"type":"adaptive"}, "output_config":{"effort":"low"}}).to_string();
-            for path in ["/v1/messages", "/wb/v1/chat/completions"] {
+            for path in ["/v1/messages", "/v1/chat/completions"] {
                 let chat = route_chat(&state, &Uri::from_static(path), &headers, raw.clone().into()).await.unwrap();
                 let mut body = if path.ends_with("messages") {
                     let req = convert::workbuddy_from_anthropic(chat.body, &[]).unwrap();
@@ -2139,6 +2198,8 @@ mod tests {
         let idle = json!(state.activity.snapshot(None).await);
         assert_eq!(idle["requests"], json!([]));
         assert_eq!(idle["revision"], 2);
+        assert_eq!(idle["stats"]["workbuddy"]["failed"], 1);
+        assert!(idle["stats"]["workbuddy"]["error"].as_str().unwrap().contains("凭据"));
         let pending = state.activity.begin("trae", "test");
         let started = json!(state.activity.snapshot(None).await);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2170,9 +2231,9 @@ mod tests {
                     p.enabled = p.id == "workbuddy" && enabled;
                 }
             }).await.unwrap();
-            let count = post("/wb/v1/messages/count_tokens").json(&json!({})).send().await.unwrap();
+            let count = post("/v1/messages/count_tokens").json(&json!({"model":"test（WorkBuddy）"})).send().await.unwrap();
             assert_eq!(count.status(), if enabled { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE });
-            for path in ["/v1/messages", "/v1/chat/completions", "/wb/v1/v1/messages"] {
+            for path in ["/v1/messages", "/v1/chat/completions", "/v1/v1/messages"] {
                 let response = post(path).json(&json!({
                     "model":"test（WorkBuddy）", "messages":[{"role":"user","content":"test"}]
                 })).send().await.unwrap();
@@ -2197,12 +2258,12 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        for path in ["/wb/v1/messages/count_tokens", "/wb/v1/v1/messages/count_tokens"] {
+        for path in ["/v1/messages/count_tokens", "/v1/v1/messages/count_tokens"] {
             let url = format!("http://{address}{path}");
             let denied = client.post(&url).send().await.unwrap();
             assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
             let post = || client.post(&url).header("x-api-key", "local-test");
-            let valid = post().json(&json!({"messages":[{"role":"user","content":"你好"}]}))
+            let valid = post().json(&json!({"model":"test（WorkBuddy）","messages":[{"role":"user","content":"你好"}]}))
                 .send().await.unwrap();
             assert_eq!(valid.status(), StatusCode::OK);
             assert_eq!(valid.json::<Value>().await.unwrap()["input_tokens"], 6);
@@ -2234,6 +2295,39 @@ mod tests {
         assert_eq!(next().event, "content_block_stop");
         assert_eq!(next().data["delta"]["stop_reason"], "tool_use");
         assert_eq!(next().event, "message_stop");
+    }
+
+    #[tokio::test]
+    async fn workbuddy_reports_stream_and_nonstream_usage_without_trae_activity() {
+        let mock = Router::new().route("/v2/chat/completions", post(|| async {
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"completion_tokens\":19}}\n\n",
+                "data: [DONE]\n\n",
+            )
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut state = isolated_relay(None);
+        state.workbuddy = Some(Arc::new(WorkBuddy::loopback_for_test(listener.local_addr().unwrap())));
+        let task = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", "local-test".parse().unwrap());
+        for (index, stream) in [true, false].into_iter().enumerate() {
+            let raw = json!({"model":"shared（WorkBuddy）","stream":stream,"messages":[{"role":"user","content":"test"}]});
+            let response = openai_handler(State(state.clone()), Extension(RequestStarted(Instant::now())),
+                Uri::from_static("/v1/chat/completions"), headers.clone(), raw.to_string().into()).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+            assert!(std::str::from_utf8(&body).unwrap().contains("ok"));
+            let snapshot = json!(state.activity.snapshot(None).await);
+            assert!(snapshot["stats"].get("trae").is_none());
+            let stats = &snapshot["stats"]["workbuddy"];
+            assert_eq!(stats["success"], index + 1);
+            assert_eq!(stats["last"]["tokens"], 19);
+            assert_eq!(stats["last"]["estimated"], false);
+            assert!(stats["last"]["first_ms"].is_number());
+        }
+        task.abort();
     }
 
     #[tokio::test]

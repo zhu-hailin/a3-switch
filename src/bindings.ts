@@ -132,7 +132,20 @@ export const relayStart = (opts?: { port?: number; bind?: string; key?: string }
 
 export const relayStop = () => call<void>("relay_stop");
 
+export type RelayStats = {
+  success: number;
+  failed: number;
+  last: ActiveRequest | null;
+  error: string | null;
+};
+
 export type ActiveRequest = {
+  started: number;
+  elapsed: number;
+  first_ms: number | null;
+  source: string;
+  tokens: number;
+  estimated: boolean;
   id: number;
   provider: string;
   model: string;
@@ -141,7 +154,7 @@ export type ActiveRequest = {
 };
 
 export const relayActivity = (after: number | null) =>
-  call<{ revision: number; requests: ActiveRequest[] }>("relay_activity", { after });
+  call<{ revision: number; requests: ActiveRequest[]; stats: Record<string, RelayStats> }>("relay_activity", { after });
 
 export type ProbeResult = {
   firstTextMs: number;
@@ -161,6 +174,11 @@ export const checkinNow = () => call<Record<string, unknown>>("checkin_now");
 export const providerUsage = () => call<Record<string, unknown>>("provider_usage");
 
 export type WorkBuddyStatus = {
+  encrypted?: boolean;
+  warning?: string | null;
+  savedAuth?: boolean;
+  expiresAt?: string | null;
+  refreshable?: boolean;
   configured: boolean;
   authFile: string;
   authFileExists: boolean;
@@ -169,7 +187,10 @@ export type WorkBuddyStatus = {
   failure: string | null;
 };
 
-export const workbuddyStatus = () => call<WorkBuddyStatus>("workbuddy_status");
+export const workbuddyUsage = () =>
+  call<{ balance: number; quota: number | null }>("workbuddy_usage");
+export const workbuddyStatus = (force = false) => call<WorkBuddyStatus>("workbuddy_status", { force });
+export const workbuddyAuthorize = () => call<{ models: number }>("workbuddy_authorize");
 export const workbuddyModels = (force = false) => call<ModelInfo[]>("workbuddy_models", { force });
 
 export type WorkBuddyCheckin = {
@@ -187,8 +208,8 @@ export type WorkBuddyCheckinStatus = {
   checkedIn: boolean;
   outcome: WorkBuddyCheckin | null;
 };
-export const workbuddyCheckinStatus = () =>
-  call<WorkBuddyCheckinStatus>("workbuddy_checkin_status");
+export const workbuddyCheckinStatus = (sync = false) =>
+  call<WorkBuddyCheckinStatus>("workbuddy_checkin_status", { sync });
 
 export const workbuddySetAuth = (input: {
   accessToken: string;

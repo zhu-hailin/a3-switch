@@ -67,6 +67,7 @@ mod local_access_tests {
             .update(|cfg| {
                 for (id, key) in [("first", "sk-test-first"), ("second", "sk-test-second")] {
                     cfg.keys.push(ApiKey {
+                        legacy_scope: None,
                         id: id.into(),
                         name: id.into(),
                         key: key.into(),
