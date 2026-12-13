@@ -455,7 +455,7 @@ pub fn anthropic_alias(requested: &str, names: &[String]) -> String {
     patterns[0].to_string()
 }
 
-/// Join text and tool_result content of an Anthropic content value.
+/// Join text and tool results without losing ToolSearch's structured matches.
 pub fn anthropic_text(content: Option<&Value>) -> String {
     match content {
         Some(Value::String(s)) => s.clone(),
@@ -466,6 +466,17 @@ pub fn anthropic_text(content: Option<&Value>) -> String {
                     Some("text") => {
                         if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
                             parts.push(text.to_string());
+                        }
+                    }
+                    // Neither upstream understands Anthropic tool_reference blocks.
+                    // Keep each match in the result, never as a new tool or call.
+                    Some("tool_reference") => {
+                        if let Some(name) = block.get("tool_name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                        {
+                            parts.push(format!("Available tool: {name}"));
                         }
                     }
                     Some("tool_result") => match block.get("content") {
@@ -658,6 +669,61 @@ mod tests {
     use serde_json::json;
 
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn tool_search_references_reach_both_providers_as_correlated_results() {
+        let body = json!({
+            "model":"demo", "stream":true,
+            "tools":[
+                {"name":"ToolSearch","input_schema":{"type":"object"}},
+                {"name":"WebSearch","defer_loading":true,"input_schema":{"type":"object"}},
+                {"name":"WebFetch","defer_loading":true,"input_schema":{"type":"object"}}
+            ],
+            "messages":[
+                {"role":"user","content":"Find the reference."},
+                {"role":"assistant","content":[
+                    {"type":"tool_use","id":"a","name":"Status","input":{}},
+                    {"type":"tool_use","id":"b","name":"ToolSearch","input":{}}
+                ]},
+                {"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"b","content":[
+                        {"type":"tool_reference","tool_name":"WebSearch"},
+                        {"type":"tool_reference","tool_name":"WebFetch"}
+                    ]},
+                    {"type":"tool_result","tool_use_id":"a","content":"ready"},
+                    {"type":"text","text":"Tool loaded."}
+                ]}
+            ]
+        });
+        for req in [from_anthropic(&body, &[]).unwrap(), workbuddy_from_anthropic(body, &[]).unwrap()] {
+            assert_eq!(req.tools.len(), 3);
+            assert_eq!(req.messages.len(), 5);
+            assert_eq!(req.messages[2]["role"], "tool");
+            assert_eq!(req.messages[2]["tool_call_id"], "b");
+            assert_eq!(req.messages[2]["content"][0]["text"], "Available tool: WebSearch\nAvailable tool: WebFetch");
+            assert_eq!(req.messages[3]["tool_call_id"], "a");
+            assert_eq!(req.messages[3]["content"][0]["text"], "ready");
+            assert_eq!(req.messages[4]["content"][0]["text"], "Tool loaded.");
+        }
+    }
+
+    #[test]
+    fn tool_search_mixed_result_preserves_order_without_registering_tools() {
+        let body = json!({"model":"demo","messages":[
+            {"role":"user","content":"lookup"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"s","name":"ToolSearch","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"s","content":[
+                {"type":"text","text":"one"},
+                {"type":"tool_reference","tool_name":"mcp__docs__read"},
+                {"type":"tool_reference","tool_name":"  "},
+                {"type":"tool_reference"},
+                {"type":"text","text":"two"}
+            ]}]}
+        ]});
+        let req = from_anthropic(&body, &[]).unwrap();
+        assert!(req.tools.is_empty());
+        assert_eq!(req.messages[2]["content"][0]["text"], "one\nAvailable tool: mcp__docs__read\ntwo");
+    }
 
     #[test]
     fn anthropic_tool_schema_is_serialized_exactly_once() {
