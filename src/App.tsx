@@ -1,3 +1,4 @@
+import { Interactions } from "./components/Interactions";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useUsage, useWorkbuddyCredits } from "./useCredits";
 import { RefreshCw } from "lucide-react";
@@ -417,7 +418,8 @@ export default function App() {
     }
   }
 
-  const provider = config?.providers.find((p) => p.id === current) ?? null;
+  const details = current.endsWith("/interactions");
+  const provider = config?.providers.find((p) => p.id === current.split("/")[0]) ?? null;
   const providers = config?.providers ?? [];
   const page = isSettingsPage(current) ? current : provider?.id ?? "overview";
   const providerList = provider && (
@@ -436,10 +438,12 @@ export default function App() {
       />
 
       <main className="workspace">
-        <div className="workspace-scroll" key={page}>
+        <div className="workspace-scroll" key={current}>
           {error && <div className="notice" role="alert">{error}</div>}
           {!ready ? (
             <p className="empty" role="status">正在读取本机状态…</p>
+          ) : details && provider ? (
+            <Interactions provider={provider.id} onBack={() => open(provider.id)} />
           ) : page === "models" ? (
             <div className="page-content model-settings">
               <header className="page-heading">
@@ -486,6 +490,7 @@ export default function App() {
               onClaimed={() => wbCredits.sync(true)}
               modelList={providerList}
               busy={busy}
+              onDetails={() => open(provider.id + "/interactions")}
               onToggleEnabled={(enabled) => void setProviderEnabled(provider.id, enabled)}
               onToggleCheckin={(autoCheckin) =>
                 void setProviderCheckin(provider.id, autoCheckin)
@@ -500,6 +505,7 @@ export default function App() {
               modelList={providerList}
               status={status}
               busy={busy}
+              onDetails={() => open(provider.id + "/interactions")}
               onToggleEnabled={(enabled) => void setProviderEnabled(provider.id, enabled)}
               onToggleCheckin={(autoCheckin) =>
                 void setProviderCheckin(provider.id, autoCheckin)

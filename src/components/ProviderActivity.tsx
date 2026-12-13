@@ -87,9 +87,11 @@ function PixelLink() {
       <path className="pixel-inset" d="M17 16h2v1h-2z" />
       <path opacity=".34" stroke="currentColor" strokeDasharray="2 3" d="M25 11.5h48" />
       <g className="pixel-flight">
-        <path opacity=".3" d="M26 11h2v1h-2z" />
-        <path opacity=".6" d="M29 10h2v3h-2z" />
-        <path d="M32 9h4v1h1v3h-1v1h-4v-1h-1v-3h1z" />
+        <g className="pixel-packet">
+          <path opacity=".3" d="M26 11h2v1h-2z" />
+          <path opacity=".6" d="M29 10h2v3h-2z" />
+          <path d="M32 9h4v1h1v3h-1v1h-4v-1h-1v-3h1z" />
+        </g>
       </g>
       <g className="pixel-bot">
         <path d="M85 3h3v2h-1v2h5v1h2v2h2v5h-2v1h-2v1H81v-1h-2v-1h-2v-5h2V8h2V7h5V5h-1z" />
@@ -105,7 +107,7 @@ function PixelLink() {
   );
 }
 
-type Props = { provider: string; enabled: boolean; running: boolean; connected: boolean };
+type Props = { onDetails: () => void; provider: string; enabled: boolean; running: boolean; connected: boolean };
 
 function TrafficDetails({ request, live, stats, provider }: {
   request: ActiveRequest; live: boolean; stats?: RelayStats; provider: string;
@@ -139,7 +141,7 @@ function TrafficDetails({ request, live, stats, provider }: {
   );
 }
 
-export function ProviderActivity({ provider, enabled, running, connected }: Props) {
+export function ProviderActivity({ onDetails, provider, enabled, running, connected }: Props) {
   const { active, phase, label, offline, stats } = useActivity(provider);
   const idle = offline ? "请求状态暂不可用" : !running ? "转接服务已停止"
     : !enabled ? "供应商已停用" : !connected ? "账号未接入" : "当前空闲";
@@ -149,6 +151,8 @@ export function ProviderActivity({ provider, enabled, running, connected }: Prop
   return (
     <div className="provider-traffic" data-provider={provider} data-phase={phase} role="status">
       <div className="traffic-head">
+        <button type="button" className="interaction-open" onClick={onDetails}
+          aria-label="查看交互详情"><span>交互详情 ›</span></button>
         <PixelLink />
         <div className="traffic-summary">
           <strong>

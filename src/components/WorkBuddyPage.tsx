@@ -14,6 +14,7 @@ import type { UsageView } from "../App";
 import { ProviderMark } from "./icons";
 
 type Props = {
+  onDetails: () => void;
   provider: ProviderConfig;
   status: RelayStatus | null;
   wb: WorkBuddyStatus | null;
@@ -49,6 +50,7 @@ export function WorkBuddyPage({
   onClaimed,
   modelList,
   busy,
+  onDetails,
   onToggleEnabled,
   onToggleCheckin,
   onSaveAuth,
@@ -144,7 +146,7 @@ export function WorkBuddyPage({
           </label>
         </div>
       </header>
-      <ProviderActivity provider={provider.id} enabled={provider.enabled}
+      <ProviderActivity onDetails={onDetails} provider={provider.id} enabled={provider.enabled}
         running={running} connected={connected} />
       </div>
 

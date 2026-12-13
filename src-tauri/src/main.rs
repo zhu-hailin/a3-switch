@@ -301,6 +301,21 @@ async fn relay_start(
 }
 
 #[tauri::command]
+fn interaction_list(state: State<'_, AppState>, provider: String) -> Vec<relay::history::Row> {
+    state.activity.history.list(&provider)
+}
+
+#[tauri::command]
+fn interaction_detail(state: State<'_, AppState>, provider: String, id: u64) -> Option<relay::history::Detail> {
+    state.activity.history.detail(&provider, id)
+}
+
+#[tauri::command]
+fn interaction_clear(state: State<'_, AppState>, provider: String) {
+    state.activity.history.clear(&provider);
+}
+
+#[tauri::command]
 async fn relay_activity(state: State<'_, AppState>, after: Option<u64>) -> Result<relay::activity::Snapshot, String> {
     Ok(state.activity.snapshot(after).await)
 }
@@ -1014,6 +1029,9 @@ pub fn run() {
             relay_status,
             relay_start,
             relay_activity,
+            interaction_list,
+            interaction_detail,
+            interaction_clear,
             test_model,
             relay_stop,
             list_models,

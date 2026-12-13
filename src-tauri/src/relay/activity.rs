@@ -1,6 +1,7 @@
 //! In-memory request state for the desktop. Progress updates are throttled per request.
 
 use serde::Serialize;
+use super::history::{History, Trace};
 use std::{collections::BTreeMap, time::Instant};
 use tokio::sync::watch;
 
@@ -35,15 +36,18 @@ struct Request {
 }
 
 #[derive(Clone, Default)]
-pub struct Activity(watch::Sender<Snapshot>);
+pub struct Activity {
+    feed: watch::Sender<Snapshot>,
+    pub history: History,
+}
 
 impl Activity {
     pub fn is_busy(&self) -> bool {
-        !self.0.borrow().requests.is_empty()
+        !self.feed.borrow().requests.is_empty()
     }
 
     pub async fn snapshot(&self, after: Option<u64>) -> Snapshot {
-        let mut receiver = self.0.subscribe();
+        let mut receiver = self.feed.subscribe();
         let snapshot = receiver
             .wait_for(|s| Some(s.revision) != after)
             .await
@@ -63,7 +67,7 @@ impl Activity {
         source: &'static str,
     ) -> Pending {
         let mut id = 0;
-        self.0.send_modify(|s| {
+        self.feed.send_modify(|s| {
             s.revision += 1;
             id = s.revision;
             s.requests.push(Request {
@@ -83,6 +87,7 @@ impl Activity {
         Pending {
             activity: self.clone(),
             id,
+            trace: Trace::new(id, provider, model, source),
             started: Instant::now(),
             published: None,
             units: 0,
@@ -96,6 +101,7 @@ impl Activity {
 pub(super) struct Pending {
     activity: Activity,
     id: u64,
+    pub(super) trace: Trace,
     started: Instant,
     published: Option<Instant>,
     units: u64,
@@ -104,8 +110,13 @@ pub(super) struct Pending {
 }
 
 impl Pending {
-    pub fn resolved(&self, model: &str, effort: Option<&'static str>) {
-        self.activity.0.send_if_modified(|s| {
+    pub fn publish(&self) {
+        self.activity.history.publish(&self.trace);
+    }
+
+    pub fn resolved(&mut self, model: &str, effort: Option<&'static str>) {
+        self.trace.resolve(model, effort);
+        self.activity.feed.send_if_modified(|s| {
             let Some(request) = s.requests.iter_mut().find(|r| r.id == self.id) else {
                 return false;
             };
@@ -128,7 +139,9 @@ impl Pending {
             return;
         }
         self.published = Some(Instant::now());
-        self.activity.0.send_modify(|s| {
+        self.trace.row.tokens = self.units.div_ceil(4);
+        self.publish();
+        self.activity.feed.send_modify(|s| {
             if let Some(request) = s.requests.iter_mut().find(|r| r.id == self.id) {
                 request.streaming = true;
                 request.elapsed = self.started.elapsed().as_millis() as u64;
@@ -172,7 +185,10 @@ impl Pending {
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        self.activity.0.send_modify(|s| {
+        self.trace.row.tokens = self.units.div_ceil(4);
+        self.trace.finish(self.error.as_deref(), self.exact);
+        self.publish();
+        self.activity.feed.send_modify(|s| {
             let Some(index) = s.requests.iter().position(|r| r.id == self.id) else {
                 return;
             };

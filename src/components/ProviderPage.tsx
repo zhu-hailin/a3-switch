@@ -10,6 +10,7 @@ import { AccountPanel, CreditsPanel } from "./AccountCredits";
 import { ProviderMark } from "./icons";
 
 type Props = {
+  onDetails: () => void;
   provider: ProviderConfig;
   credential: CredentialInfo | null;
   modelList: ReactNode;
@@ -35,6 +36,7 @@ export function ProviderPage({
   checkin,
   usage,
   checkinBusy,
+  onDetails,
   onToggleEnabled,
   onToggleCheckin,
   onCheckinNow,
@@ -76,7 +78,7 @@ export function ProviderPage({
           </label>
         </div>
       </header>
-      <ProviderActivity provider={provider.id} enabled={provider.enabled}
+      <ProviderActivity onDetails={onDetails} provider={provider.id} enabled={provider.enabled}
         running={!!status?.running} connected={!!credential?.userIdPresent} />
       </div>
 

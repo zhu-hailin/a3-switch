@@ -536,7 +536,7 @@ impl WorkBuddy {
         Ok(token)
     }
 
-    async fn post(&self, path: &str, body: Option<&Value>) -> Result<reqwest::Response, WorkBuddyError> {
+    async fn post(&self, path: &str, body: Option<&Value>) -> Result<(reqwest::Response,usize,std::time::Instant), WorkBuddyError> {
         let _account = self.account.read().await;
         if !self.configured().await {
             return Err(WorkBuddyError::NotConfigured(self.auth_path()));
@@ -551,14 +551,19 @@ impl WorkBuddy {
                 Some(payload) => builder.json(payload),
                 None => builder,
             };
-            request.send()
+            async move {
+                let request = request.build()?;
+                let bytes = request.body().and_then(|body| body.as_bytes()).map_or(0, |b| b.len());
+                let sent = std::time::Instant::now();
+                self.http.execute(request).await.map(|response| (response, bytes, sent))
+            }
         };
         let (headers, token) = self.headers().await;
         let mut response = attempt(headers)
             .await
             .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
 
-        let status = response.status().as_u16();
+        let status = response.0.status().as_u16();
         if status == 401 || status == 403 {
             self.refresh(&token).await?;
             let (headers, _) = self.headers().await;
@@ -570,24 +575,24 @@ impl WorkBuddy {
     }
 
     /// Open the raw chat SSE stream (always streaming upstream).
-    pub async fn stream_chat(&self, body: Value) -> Result<reqwest::Response, WorkBuddyError> {
+    pub async fn stream_chat(&self, body: Value) -> Result<(reqwest::Response,usize,std::time::Instant), WorkBuddyError> {
         let mut normalized = normalize(body);
         let response = self.post("/v2/chat/completions", Some(&normalized)).await?;
-        let status = response.status().as_u16();
+        let status = response.0.status().as_u16();
         if status < 400 {
             return Ok(response);
         }
-        let text = response.text().await.unwrap_or_default();
+        let text = response.0.text().await.unwrap_or_default();
         // Some models reject the reasoning effort the account defaults to and
         // answer 11150 until one is named explicitly.
         if status == 400 && text.contains("11150") && normalized.get("reasoning_effort").is_none() {
             normalized["reasoning_effort"] = json!("low");
             let retry = self.post("/v2/chat/completions", Some(&normalized)).await?;
-            let retry_status = retry.status().as_u16();
+            let retry_status = retry.0.status().as_u16();
             if retry_status < 400 {
                 return Ok(retry);
             }
-            let retry_text = retry.text().await.unwrap_or_default();
+            let retry_text = retry.0.text().await.unwrap_or_default();
             return Err(WorkBuddyError::Http {
                 status: retry_status,
                 body: retry_text.chars().take(400).collect(),
@@ -732,7 +737,7 @@ impl WorkBuddy {
     }
 
     async fn billing(&self, path: &str) -> Result<Value, WorkBuddyError> {
-        let response = self.post(path, Some(&json!({}))).await?;
+        let (response, _, _) = self.post(path, Some(&json!({}))).await?;
         let status = response.status().as_u16();
         let text = response.text().await.unwrap_or_default();
         let payload: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));

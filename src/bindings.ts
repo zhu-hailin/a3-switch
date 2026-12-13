@@ -267,3 +267,28 @@ export const downloadUpdate = (id: number) => call<string>("download_update", { 
 export const installUpdate = (id: number) => call<void>("install_update", { id });
 export const openReleases = () => call<void>("open_releases");
 export const openUpdateFolder = () => call<void>("open_update_folder");
+
+export type InteractionRow = {
+  id: number; provider: string; source: string; model: string; started: number;
+  elapsed: number; done: boolean; error: string | null; calls: number; tokens: number;
+  exact: boolean; phase: string; revision: number;
+};
+export type InteractionPart = {
+  kind: "input" | "result" | "call" | "text"; at: number; name: string; id: string;
+  text: string; clipped: boolean; failed: boolean;
+};
+export type Interaction = {
+  row: InteractionRow; protocol: string; requested: string; effort: ActiveRequest["effort"];
+  stream: boolean; bytes: number; messages: number; tools: number;
+  converted: number | null; sent: number | null; upstream: number | null; headers: number | null;
+  first: number | null; thinking: number | null; thought_ms: number; fragments: number;
+  input: number | null; raw: string | null; finish: string | null;
+  parts: InteractionPart[]; clipped: boolean; dropped: boolean;
+  links: { id: string; request: number; result: InteractionPart }[];
+};
+export const interactionList = (provider: string) =>
+  call<InteractionRow[]>("interaction_list", { provider });
+export const interactionDetail = (provider: string, id: number) =>
+  call<Interaction | null>("interaction_detail", { provider, id });
+export const interactionClear = (provider: string) =>
+  call<void>("interaction_clear", { provider });
