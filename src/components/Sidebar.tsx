@@ -1,6 +1,6 @@
 import { ArrowLeft, Boxes, Cable, CircleArrowDown, LayoutGrid, Settings, SlidersHorizontal } from "lucide-react";
 import type { ProviderConfig } from "../bindings";
-import { ProviderMark } from "./icons";
+import { ProviderMark, providerName } from "./icons";
 import { ActivitySignal } from "./ProviderActivity";
 
 const appIcon = new URL("../assets/a3switch-logo.svg", import.meta.url).href;
@@ -78,7 +78,7 @@ export function Sidebar({
                 aria-current={current === provider.id ? "page" : undefined}
               >
                 <ProviderMark id={provider.id} />
-                <span>{provider.name}</span>
+                <span>{providerName(provider)}</span>
                 <ActivitySignal provider={provider.id} />
               </button>
             ))}

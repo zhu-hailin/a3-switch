@@ -11,7 +11,7 @@ import { ProviderActivity } from "./ProviderActivity";
 import { AccountPanel, CreditsPanel } from "./AccountCredits";
 import { demoCheckin } from "../demo";
 import type { UsageView } from "../App";
-import { ProviderMark } from "./icons";
+import { ProviderMark, providerName } from "./icons";
 
 type Props = {
   onDetails: () => void;
@@ -119,7 +119,7 @@ export function WorkBuddyPage({
       <header className="page-heading">
         <div className="page-title">
           <ProviderMark id={provider.id} size={30} />
-          <h1>{provider.name}</h1>
+          <h1>{providerName(provider)}</h1>
         </div>
         <div className="page-switches">
           <label className="switch-field">

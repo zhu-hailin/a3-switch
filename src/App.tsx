@@ -8,6 +8,9 @@ import {
   checkinStatus,
   configGet,
   credentialInfo,
+  doubaoLogin,
+  doubaoStatus,
+  type DoubaoStatus,
   inTauri,
   keyCreate,
   keyDelete,
@@ -33,6 +36,7 @@ import {
   type WorkBuddyStatus,
 } from "./bindings";
 import { OverviewPage } from "./components/OverviewPage";
+import { GenericProviderPage } from "./components/GenericProviderPage";
 import { ModelList, type ModelSelection } from "./components/ModelList";
 import { ProviderPage } from "./components/ProviderPage";
 import { SettingsPage, type Theme } from "./components/SettingsPage";
@@ -44,6 +48,7 @@ import {
   demoConfig,
   demoCheckin,
   demoCredential,
+  demoDoubaoModels,
   demoModels,
   demoStatus,
   demoWb,
@@ -51,6 +56,7 @@ import {
 } from "./demo";
 
 const previewThemeKey = "a3switch.preview.theme";
+const noModels: ModelInfo[] = [];
 
 function readPreviewTheme(): Theme {
   try {
@@ -101,7 +107,9 @@ export default function App() {
   const [credential, setCredential] = useState<CredentialInfo | null>(
     demo ? demoCredential : null
   );
-  const [models, setModels] = useState<ModelInfo[]>(demo ? demoModels : []);
+  const [models, setModels] = useState<ModelInfo[]>(
+    demo ? demoModels : []
+  );
   const [current, setCurrent] = useState(() => {
     const hash = window.location.hash.replace(/^#/, "");
     return hash || "overview";
@@ -117,9 +125,16 @@ export default function App() {
   const [wb, setWb] = useState<WorkBuddyStatus | null>(demo ? demoWb : null);
   const wbCredits = useWorkbuddyCredits(current === "workbuddy" && !!wb?.configured && !wb.failure);
   const [wbModels, setWbModels] = useState<ModelInfo[]>(demo ? demoWbModels : []);
+  const [db, setDb] = useState<DoubaoStatus | null>(demo ? {
+    installed: true, loggedIn: true, failure: null, models: demoDoubaoModels,
+  } : null);
+  const [dbLoading, setDbLoading] = useState(false);
+  const dbRequest = useRef(0);
+  const dbModels = db?.models ?? noModels;
+  // Keep the Work catalog in the same order as the account's model picker.
   const allModels = useMemo(() => [...models, ...wbModels].sort(
     (a, b) => a.id.localeCompare(b.id) || a.provider.localeCompare(b.provider)
-  ), [models, wbModels]);
+  ).concat(dbModels), [models, wbModels, dbModels]);
   const savedTheme = config?.settings.theme === "dark" ? "dark" : "light";
   const theme = pendingTheme ?? (demo ? previewTheme : savedTheme);
 
@@ -200,6 +215,27 @@ export default function App() {
     const timer = window.setInterval(() => void loadTraeCheckin(), 300000);
     return () => window.clearInterval(timer);
   }, [demo, current, loadTraeCheckin]);
+
+  const loadDoubao = useCallback(async (force = false) => {
+    if (demo) return;
+    const request = ++dbRequest.current;
+    setDbLoading(true);
+    try {
+      const next = await doubaoStatus(force);
+      if (request === dbRequest.current) setDb(next);
+    } catch (error) {
+      if (request === dbRequest.current) {
+        setDb({ installed: false, loggedIn: null, failure: message(error), models: [] });
+      }
+    } finally {
+      if (request === dbRequest.current) setDbLoading(false);
+    }
+  }, [demo]);
+
+  const dbEnabled = !!config?.providers.some(p => p.id === "doubao" && p.enabled);
+  useEffect(() => {
+    if (current === "doubao" || current === "models" || (dbEnabled && current === "overview")) void loadDoubao();
+  }, [current, dbEnabled, loadDoubao]);
 
   const loadSlow = useCallback(() => {
     void credentialInfo()
@@ -399,6 +435,7 @@ export default function App() {
     try {
       const [trae, workbuddy] = await Promise.allSettled([
         listModels(true), workbuddyModels(true),
+        dbEnabled || db ? loadDoubao(true) : undefined,
       ]);
       const failures: string[] = [];
       if (trae.status === "fulfilled") {
@@ -419,11 +456,25 @@ export default function App() {
   }
 
   const details = current.endsWith("/interactions");
-  const provider = config?.providers.find((p) => p.id === current.split("/")[0]) ?? null;
-  const providers = config?.providers ?? [];
+  const providers = useMemo(() => config?.providers ?? [], [config]);
+  const provider = providers.find((p) => p.id === current.split("/")[0]) ?? null;
   const page = isSettingsPage(current) ? current : provider?.id ?? "overview";
+  const modelsByProvider = useMemo(() => {
+    const grouped: Record<string, ModelInfo[]> = {};
+    for (const item of providers) grouped[item.id] = [];
+    for (const model of allModels) {
+      (grouped[model.provider] ??= []).push(model);
+    }
+    return grouped;
+  }, [allModels, providers]);
+  const modelCounts = useMemo(
+    () => Object.fromEntries(
+      providers.map((item) => [item.id, modelsByProvider[item.id]?.length ?? 0])
+    ),
+    [providers, modelsByProvider]
+  );
   const providerList = provider && (
-    <ModelList models={provider.id === "workbuddy" ? wbModels : models}
+    <ModelList models={modelsByProvider[provider.id] ?? noModels}
       providers={providers} running={!!status?.running} onManage={open} />
   );
 
@@ -456,6 +507,7 @@ export default function App() {
               </header>
               <p className="muted">勾选的模型会显示在客户端列表中。取消勾选后，已有会话仍可使用。</p>
               <ModelList models={allModels} providers={providers} running={!!status?.running}
+                initialFilter={returnTo.current === "doubao" ? "doubao" : ""}
                 saving={busy !== null} onChange={setSelectedModels} />
             </div>
           ) : page === "updates" ? (
@@ -498,7 +550,7 @@ export default function App() {
               onReconnect={loadWorkbuddy}
               onSaveAuth={saveWorkbuddyAuth}
             />
-          ) : provider ? (
+          ) : provider && provider.id === "trae" ? (
             <ProviderPage
               provider={provider}
               credential={credential}
@@ -515,11 +567,24 @@ export default function App() {
               checkinBusy={busy === "checkin" || busy === "provider"}
               onCheckinNow={() => void runCheckin()}
             />
+          ) : provider ? (
+            <GenericProviderPage
+              provider={provider}
+              doubao={provider.id === "doubao" ? db : undefined}
+              loading={dbLoading}
+              onRefresh={() => void loadDoubao(true)}
+              onLogin={() => void doubaoLogin().catch(e => setError(message(e)))}
+              modelList={providerList}
+              status={status}
+              busy={busy}
+              onDetails={() => open(provider.id + "/interactions")}
+              onToggleEnabled={(enabled) => void setProviderEnabled(provider.id, enabled)}
+            />
           ) : (
             <OverviewPage
               status={status}
               config={config}
-              modelCounts={{ trae: models.length, workbuddy: wbModels.length }}
+              modelCounts={modelCounts}
               busy={busy}
               onToggleRelay={() => void toggleRelay()}
               wb={wb}

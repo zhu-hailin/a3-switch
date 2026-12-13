@@ -821,6 +821,41 @@ code {
 .model-table th:last-child, .model-table td:last-child { width: 112px; }
 .model-table th:last-child { padding-right: 16px; }
 
+.model-table tr th.work-efforts, .model-table tr td.work-efforts {
+  width: 170px;
+  text-align: center;
+  white-space: normal;
+}
+.work-levels {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr) repeat(2, 1.4fr);
+  gap: 3px;
+  color: var(--pixel);
+  font-weight: 550;
+}
+.work-levels [data-supported="false"] { color: var(--offline); }
+.model-table [data-provider="doubao"] .model-id {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.work-page { gap: 16px; }
+.work-connection, .work-endpoint { display: flex; align-items: center; gap: 8px; }
+.work-connection { flex-wrap: wrap; }
+.work-endpoint { margin-left: auto; color: var(--secondary); font-size: 12px; gap: 2px; }
+.work-endpoint code { overflow-wrap: anywhere; }
+.work-catalog p { margin: 3px 0 0; font-size: 12px; }
+.work-error { color: var(--error-text); }
+@media (prefers-reduced-motion: no-preference) {
+  .work-page button[aria-busy="true"] svg { animation: work-refresh 1.2s linear infinite; }
+  @keyframes work-refresh { to { transform: rotate(1turn); } }
+}
+@media (max-width: 490px) {
+  .work-endpoint { margin-left: 0; }
+  .model-table tr th.work-efforts, .model-table tr td.work-efforts { width: 82px; }
+  .work-levels { display: flex; flex-wrap: wrap; justify-content: center; gap: 2px 6px; }
+  .work-levels [data-supported="false"] { display: none; }
+}
+
 .model-table tbody td {
   border-top: 1px solid var(--line);
 }

@@ -61,6 +61,10 @@ export const demoConfig: AppConfig = {
       id: "workbuddy", name: "WorkBuddy", enabled: true, autoCheckin: false,
       lastCheckinAt: null, options: {}, selectedModels: [], modelsHidden: false,
     },
+    {
+      id: "doubao", name: "豆包", enabled: false, autoCheckin: false,
+      lastCheckinAt: null, options: {}, selectedModels: [], modelsHidden: false,
+    },
   ],
   settings: { theme: "light", language: "zh-CN", launchAtStartup: false, silentStart: false, reasoningEffort: "auto" },
 };
@@ -95,6 +99,20 @@ export const demoWbModels: ModelInfo[] = [
   ...model, provider: "workbuddy", clientId: model.id + "（WorkBuddy）", supportsMaxProfile: false,
   contextSource: model.id === "deepseek-v4-flash" ? "catalog" : "workbuddy",
   supportedEfforts: model.id === "deepseek-v4.1-flash" ? ["none", "low", "high", "max"] : null,
+}));
+
+export const demoDoubaoModels: ModelInfo[] = [
+  { id: "person-deepseek-v4-1-flash-261017", display: "DeepSeek V4.1 Flash" },
+  { id: "person-glm-5-4", display: "GLM 5.4" },
+].map((model): ModelInfo => ({
+  ...model,
+  provider: "doubao",
+  clientId: model.id + "（豆包）",
+  supportsMaxProfile: false,
+  contextSource: "doubao",
+  contextWindow: null,
+  maxOutputTokens: null,
+  supportedEfforts: model.id === "person-glm-5-4" ? ["low", "high", "max"] : ["low", "medium", "high", "xhigh", "max"],
 }));
 
 export const demoUsage = { balance: 791.25, quota: 900 };

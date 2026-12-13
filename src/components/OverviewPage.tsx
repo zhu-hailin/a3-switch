@@ -2,7 +2,7 @@ import { ChevronRight } from "lucide-react";
 import type { AppConfig, CreatedKey, RelayStatus, WorkBuddyStatus } from "../bindings";
 import { AccessKeys } from "./AccessKeys";
 import { CopyButton } from "./CopyButton";
-import { ProviderMark } from "./icons";
+import { ProviderMark, providerName } from "./icons";
 
 type Props = {
   status: RelayStatus | null;
@@ -120,7 +120,7 @@ export function OverviewPage({
                 onClick={() => onOpenProvider(provider.id)}
               >
                 <ProviderMark id={provider.id} />
-                <span className="provider-name">{provider.name}</span>
+                <span className="provider-name">{providerName(provider)}</span>
                 {modelCounts[provider.id] > 0 && (
                   <span className="muted">{modelCounts[provider.id]} 个模型</span>
                 )}

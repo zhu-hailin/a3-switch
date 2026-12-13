@@ -19,12 +19,14 @@ use super::activity::{Activity, Pending};
 use super::auth::{CredentialStore, SharedStore};
 use super::config::SharedConfig;
 use super::convert::{self, ToolFragment};
+use super::doubao::{self, Doubao};
 use super::effort::Effort;
 use super::gateway::{self, Gateway, GatewayConfig, ModelInfo};
 use super::workbuddy::{self, WorkBuddy};
 use super::ApiError;
 
 mod probe;
+mod doubao_work;
 pub use probe::{probe_model, ProbeResult};
 
 /// Largest accepted request body.
@@ -159,6 +161,8 @@ pub struct RelayState {
     pub store: SharedStore,
     /// Optional adapter. The desktop can switch it on and off while serving.
     pub workbuddy: Option<Arc<WorkBuddy>>,
+    /// Shared Doubao Work catalog and CLI runner.
+    pub doubao: Option<Arc<Doubao>>,
 }
 
 impl RelayState {
@@ -177,7 +181,14 @@ impl RelayState {
             store: catalog.store.clone(),
             catalog,
             workbuddy,
+            doubao: None,
         }
+    }
+
+    /// 桌面端在启动转接服务时注入豆包适配器。
+    pub fn with_doubao(mut self, doubao: Option<Arc<Doubao>>) -> Self {
+        self.doubao = doubao;
+        self
     }
 
     async fn provider_enabled(&self, id: &str) -> bool {
@@ -194,6 +205,15 @@ impl RelayState {
             }
         }
         Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "WorkBuddy 供应商未启用。"))
+    }
+
+    async fn doubao(&self) -> Result<Arc<Doubao>, ApiError> {
+        if let Some(db) = self.doubao.as_ref() {
+            if self.provider_enabled("doubao").await {
+                return Ok(db.clone());
+            }
+        }
+        Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "豆包供应商未启用。"))
     }
 }
 
@@ -297,6 +317,10 @@ async fn count_tokens_handler(
         if let Err(e) = state.workbuddy().await {
             return e.into_response();
         }
+    } else if selected == Some("doubao") {
+        if let Err(e) = state.doubao().await {
+            return e.into_response();
+        }
     } else if !state.provider_enabled("trae").await {
         return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Trae 供应商未启用。").into_response();
     }
@@ -375,8 +399,10 @@ fn split_provider(model: &str) -> (Option<&'static str>, &str) {
     for (suffix, provider) in [
         ("（Trae）", "trae"),
         ("（WorkBuddy）", "workbuddy"),
+        ("（豆包）", "doubao"),
         ("(Trae)", "trae"),
         ("(WorkBuddy)", "workbuddy"),
+        ("(豆包)", "doubao"),
     ] {
         if let Some(bare) = trimmed.strip_suffix(suffix) {
             return (Some(provider), bare.trim());
@@ -385,6 +411,9 @@ fn split_provider(model: &str) -> (Option<&'static str>, &str) {
     if let Some(rest) = trimmed.strip_prefix("workbuddy/") {
         return (Some("workbuddy"), rest.trim());
     }
+    if let Some(rest) = trimmed.strip_prefix("doubao/") {
+        return (Some("doubao"), rest.trim());
+    }
     if let Some(rest) = trimmed.strip_prefix("trae/") {
         return (Some("trae"), rest.trim());
     }
@@ -392,7 +421,11 @@ fn split_provider(model: &str) -> (Option<&'static str>, &str) {
 }
 
 pub fn model_id(name: &str, provider: &str) -> String {
-    let label = if provider == "workbuddy" { "WorkBuddy" } else { "Trae" };
+    let label = match provider {
+        "workbuddy" => "WorkBuddy",
+        "doubao" => "豆包",
+        _ => "Trae",
+    };
     format!("{name}（{label}）")
 }
 
@@ -409,6 +442,7 @@ struct RoutedChat<'a> {
     body: Value,
     effort: Effort,
     workbuddy: Option<&'a WorkBuddy>,
+    doubao: Option<Arc<Doubao>>,
     activity: Pending,
     // Keep the client's tagged selector out of the upstream request.
     reply_id: Option<String>,
@@ -446,12 +480,25 @@ async fn route_chat<'a>(
     let workbuddy = if hint == Some("workbuddy") {
         Some(state.workbuddy().await?)
     } else {
-        if !state.provider_enabled("trae").await {
-            return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Trae 供应商未启用。"));
-        }
         None
     };
-    let provider = if workbuddy.is_some() { "workbuddy" } else { "trae" };
+    let doubao = if hint == Some("doubao") {
+        Some(state.doubao().await?)
+    } else {
+        None
+    };
+    // A bare id still routes to Trae, so only check Trae when neither tagged
+    // upstream claimed the request.
+    if workbuddy.is_none() && doubao.is_none() && !state.provider_enabled("trae").await {
+        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Trae 供应商未启用。"));
+    }
+    let provider = if workbuddy.is_some() {
+        "workbuddy"
+    } else if doubao.is_some() {
+        "doubao"
+    } else {
+        "trae"
+    };
     let agent = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
     let source = if agent.contains("harness") || agent.contains("dsh-desktop") {
         "Harness"
@@ -472,32 +519,35 @@ async fn route_chat<'a>(
         None => Effort::Auto,
     };
     let effort = setting.requested(&body);
-    Ok(RoutedChat { body, workbuddy, reply_id, activity, effort })
+    Ok(RoutedChat { body, workbuddy, doubao, reply_id, activity, effort })
 }
 
 async fn models_handler(State(state): State<RelayState>, headers: HeaderMap) -> Response {
     if !authorized(&headers, &state.key, state.managed_keys.as_deref()).await {
         return ApiError::unauthorized().into_response();
     }
-    let (trae, wb) = tokio::join!(
+    let (trae, wb, db) = tokio::join!(
         provider_models(&state, "trae", true),
         provider_models(&state, "workbuddy", state.workbuddy.is_some()),
+        provider_models(&state, "doubao", state.doubao.is_some()),
     );
-    let data = match (trae, wb) {
-        (Ok(mut rows), Ok(more)) => {
-            rows.extend(more);
-            rows
+    let mut data = Vec::new();
+    let mut first_error = None;
+    for (label, result) in [("trae", trae), ("workbuddy", wb), ("doubao", db)] {
+        match result {
+            Ok(mut rows) => data.append(&mut rows),
+            Err(e) => {
+                super::log::write(&format!("{label} catalog failed status={}", e.status));
+                first_error.get_or_insert(e);
+            }
         }
-        (Err(e), Ok(rows)) if !rows.is_empty() => {
-            super::log::write(&format!("trae catalog failed status={}", e.status));
-            rows
+    }
+    // 一个上游挂了不该拖垮其他供应商；只有全部失败才把错误抛给客户端。
+    if data.is_empty() {
+        if let Some(e) = first_error {
+            return e.into_response();
         }
-        (Ok(rows), Err(e)) if !rows.is_empty() => {
-            super::log::write(&format!("workbuddy catalog failed status={}", e.status));
-            rows
-        }
-        (Err(e), _) | (_, Err(e)) => return e.into_response(),
-    };
+    }
     axum::Json(json!({"object":"list", "data":data})).into_response()
 }
 
@@ -519,6 +569,9 @@ async fn provider_models(
     if provider == "trae" {
         let snapshot = state.catalog.snapshot().await?;
         Ok(listed_models(provider, &snapshot.models, &selected))
+    } else if provider == "doubao" {
+        let db = state.doubao().await?;
+        Ok(listed_models(provider, &db.models(false).await?, &selected))
     } else {
         let wb = state.workbuddy().await?;
         let models = wb.models(false).await.map_err(|e| ApiError::upstream(e.to_string()))?;
@@ -1016,10 +1069,13 @@ async fn openai_handler(
     raw_body: axum::body::Bytes,
 ) -> Response {
     let mut timing = TraeRequestTiming::new(started, raw_body.len());
-    let RoutedChat { body, workbuddy, reply_id, mut activity, effort } = match route_chat(&state, &uri, &headers, raw_body).await {
+    let RoutedChat { body, workbuddy, doubao, reply_id, mut activity, effort } = match route_chat(&state, &uri, &headers, raw_body).await {
         Ok(chat) => chat,
         Err(e) => return e.into_response(),
     };
+    if let Some(db) = doubao {
+        return doubao_work::respond(db, body, reply_id, activity, effort, false).await;
+    }
     if let Some(wb) = workbuddy {
         return wb_openai_response(wb, body, reply_id, activity, effort).await;
     }
@@ -1228,10 +1284,13 @@ async fn anthropic_handler(
     raw_body: axum::body::Bytes,
 ) -> Response {
     let mut timing = TraeRequestTiming::new(started, raw_body.len());
-    let RoutedChat { body, workbuddy, reply_id, mut activity, effort } = match route_chat(&state, &uri, &headers, raw_body).await {
+    let RoutedChat { body, workbuddy, doubao, reply_id, mut activity, effort } = match route_chat(&state, &uri, &headers, raw_body).await {
         Ok(chat) => chat,
         Err(e) => return e.into_response(),
     };
+    if let Some(db) = doubao {
+        return doubao_work::respond(db, body, reply_id, activity, effort, true).await;
+    }
     if let Some(wb) = workbuddy {
         return wb_anthropic_response(wb, body, reply_id, activity, effort).await;
     }
@@ -2005,6 +2064,7 @@ mod tests {
             gateway,
             store,
             workbuddy: Some(Arc::new(WorkBuddy::unconfigured_for_test())),
+            doubao: None,
         }
     }
 
@@ -2175,6 +2235,171 @@ mod tests {
         assert_eq!(json!(loaded.get().await.settings)["reasoningEffort"], "none");
         std::fs::remove_file(dir.join("config.json")).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn doubao_tagged_models_route_to_the_doubao_provider() {
+        let mut state = isolated_relay(None);
+        state.doubao = Some(Arc::new(Doubao::default()));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", "local-test".parse().unwrap());
+        let uri = Uri::from_static("/v1/chat/completions");
+        for model in [
+            "person-deepseek-v4-1-flash-261017（豆包）",
+            "doubao/person-deepseek-v4-1-flash-261017",
+            "person-deepseek-v4-1-flash-261017[1m]（豆包）",
+        ] {
+            let raw = json!({"model": model}).to_string().into();
+            let chat = route_chat(&state, &uri, &headers, raw).await.unwrap();
+            assert!(chat.doubao.is_some(), "{model}");
+            assert!(chat.workbuddy.is_none());
+            assert_eq!(chat.body["model"], "person-deepseek-v4-1-flash-261017");
+            assert_eq!(chat.reply_id.as_deref(), Some(model));
+        }
+        // 不带标记的裸 id 仍然走 Trae。
+        let raw = json!({"model": "person-deepseek-v4-1-flash-261017"}).to_string().into();
+        let chat = route_chat(&state, &uri, &headers, raw).await.unwrap();
+        assert!(chat.doubao.is_none());
+    }
+
+    #[tokio::test]
+    async fn disabled_doubao_never_falls_back_to_another_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Arc::new(crate::relay::config::ConfigStore::load(dir.path()));
+        let mut state = isolated_relay(Some(cfg));
+        state.doubao = Some(Arc::new(Doubao::default()));
+        assert!(provider_models(&state, "doubao", true)
+            .await
+            .unwrap()
+            .is_empty());
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", "local-test".parse().unwrap());
+        for model in [
+            "doubao/5",
+            "9(豆包)",
+            "person-deepseek-v4-1-flash-261017[1m]（豆包）",
+        ] {
+            for stream in [false, true] {
+                for path in ["/v1/chat/completions", "/v1/messages"] {
+                    let body = json!({"model":model, "stream":stream, "messages":[{"role":"user","content":"private"}]});
+                    let start = Extension(RequestStarted(Instant::now()));
+                    let raw = body.to_string().into();
+                    let uri = Uri::from_static(path);
+                    let response = if path.ends_with("messages") {
+                        anthropic_handler(State(state.clone()), start, uri, headers.clone(), raw)
+                            .await
+                    } else {
+                        openai_handler(State(state.clone()), start, uri, headers.clone(), raw).await
+                    };
+                    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    let bytes = axum::body::to_bytes(response.into_body(), 2048)
+                        .await
+                        .unwrap();
+                    assert!(String::from_utf8_lossy(&bytes).contains("豆包供应商未启用"));
+                }
+            }
+        }
+        let raw = json!({"model":"doubao/5","messages":[{"role":"user","content":"test"}]});
+        let count =
+            count_tokens_handler(State(state.clone()), headers, raw.to_string().into()).await;
+        assert_eq!(count.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(probe_model(state, "5（豆包）").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn enabled_doubao_lists_selected_models_and_accepts_probes_and_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Arc::new(crate::relay::config::ConfigStore::load(dir.path()));
+        config.update(|cfg| {
+            let db = cfg.providers.iter_mut().find(|p| p.id == "doubao").unwrap();
+            db.enabled = true;
+            db.selected_models = vec!["flash".into()];
+        }).await.unwrap();
+        let mut state = isolated_relay(Some(config));
+        state.doubao = Some(Arc::new(Doubao::test_output(&[
+            r#"{"type":"result","subtype":"success","is_error":false,"result":{"type":"text","content":"OK"}}"#,
+        ])));
+        let models = provider_models(&state, "doubao", true).await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], "flash（豆包）");
+        assert_eq!(models[0]["supported_reasoning_efforts"], json!(["low","high"]));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", "local-test".parse().unwrap());
+        let body = json!({"model":"doubao/flash","messages":[{"role":"user","content":"test"}]});
+        let count = count_tokens_handler(State(state.clone()), headers, body.to_string().into()).await;
+        assert_eq!(count.status(), StatusCode::OK);
+        probe_model(state, "flash（豆包）").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn doubao_text_completion_serves_both_protocols() {
+        check_doubao_response(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn doubao_stream_emits_sse_for_both_protocols() {
+        check_doubao_response(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn doubao_client_tools_use_the_requested_protocol() {
+        for streaming in [false, true] {
+            check_doubao_response(streaming, true).await;
+        }
+    }
+
+    async fn check_doubao_response(stream: bool, tools: bool) {
+        let answer = if tools {
+            r#"{"calls":[{"name":"Lookup","arguments":{"key":"a"}},{"name":"Lookup","arguments":{"key":"b"}}]}"#
+        } else {
+            "你好，世界"
+        };
+        let line=json!({"type":"result","subtype":"success","is_error":false,"result":{"type":"text","content":answer}}).to_string();
+        let mut state = isolated_relay(None);
+        state.doubao = Some(Arc::new(Doubao::test_output(&[&line])));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", "local-test".parse().unwrap());
+        for path in ["/v1/messages", "/v1/chat/completions"] {
+            let anthropic = path.ends_with("messages");
+            let mut body = json!({"model":"flash（豆包）","stream":stream,"messages":[{"role":"user","content":"hi"}]});
+            if tools {
+                body["tools"] = if anthropic {
+                    json!([{"name":"Lookup","input_schema":{"type":"object"}}])
+                } else {
+                    json!([{"type":"function","function":{"name":"Lookup","parameters":{"type":"object"}}}])
+                };
+            }
+            let start = Extension(RequestStarted(Instant::now()));
+            let raw = body.to_string().into();
+            let uri = Uri::from_static(path);
+            let response = if anthropic {
+                anthropic_handler(State(state.clone()), start, uri, headers.clone(), raw).await
+            } else {
+                openai_handler(State(state.clone()), start, uri, headers.clone(), raw).await
+            };
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.contains("flash（豆包）"), "{text}");
+            if tools {
+                assert_eq!(text.matches("Lookup").count(), 2, "{text}");
+                assert!(text.contains(if anthropic { "tool_use" } else { "tool_calls" }));
+                if stream && anthropic {
+                    assert_eq!(text.matches("input_json_delta").count(), 2);
+                }
+            } else {
+                assert_eq!(text.matches("你好，世界").count(), 1, "{text}");
+            }
+            if stream {
+                assert!(text.contains(if anthropic {
+                    "event: message_stop"
+                } else {
+                    "data: [DONE]"
+                }));
+            }
+        }
     }
 
     #[test]
@@ -2758,6 +2983,35 @@ mod tests {
         assert!(
             zh_tokens > en_tokens * 1.5,
             "CJK must cost clearly more per character: {zh_tokens} vs {en_tokens}"
+        );
+    }
+
+    #[tokio::test]
+    async fn doubao_missing_final_result_is_a_stream_error() {
+        let mut state = isolated_relay(None);
+        state.doubao = Some(Arc::new(Doubao::test_output(&[
+            r#"{"type":"stream_event","event":{"delta":{"type":"text_delta","text":"partial"}}}"#,
+        ])));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", "local-test".parse().unwrap());
+        let body =
+            json!({"model":"doubao/pro","stream":true,"messages":[{"role":"user","content":"hi"}]});
+        let response = anthropic_handler(
+            State(state),
+            Extension(RequestStarted(Instant::now())),
+            Uri::from_static("/v1/messages"),
+            headers,
+            body.to_string().into(),
+        )
+        .await;
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("partial")
+                && text.contains("event: error")
+                && !text.contains("message_stop")
         );
     }
 }

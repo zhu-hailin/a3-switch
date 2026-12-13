@@ -19,6 +19,7 @@ use a3_switch_lib::relay::{
     self,
     auth::CredentialStore,
     config,
+    doubao::Doubao,
     gateway::{Gateway, GatewayConfig},
     server,
     workbuddy::{CheckinOutcome, WorkBuddy},
@@ -37,6 +38,8 @@ pub struct AppState {
     catalog: Arc<server::Catalog>,
     /// The relay checks the current provider setting for each request.
     workbuddy: Arc<WorkBuddy>,
+    /// Shared Work CLI catalog and verification state.
+    doubao: Arc<Doubao>,
     /// Serializes claims and remembers the day of this process's auto attempt.
     workbuddy_auto_attempt: Mutex<Option<NaiveDate>>,
     workbuddy_resume_error: Mutex<Option<String>>,
@@ -265,7 +268,8 @@ async fn relay_start(
         Some(state.config.clone()),
         Some(state.workbuddy.clone()),
         state.activity.clone(),
-    );
+    )
+    .with_doubao(Some(state.doubao.clone()));
     let runner = server::serve(listener, relay_state.clone(), rx);
     *state.relay_key.lock().await = relay_key.clone();
     tokio::spawn(async move {
@@ -357,6 +361,38 @@ async fn list_models(state: State<'_, AppState>, force: Option<bool>) -> Result<
         max_output_tokens: m.max_output,
         supports_max_profile: snapshot.supports_max(&m.config_name),
     }).collect())
+}
+
+#[tauri::command]
+async fn doubao_status(state: State<'_, AppState>, force: Option<bool>) -> Result<serde_json::Value, String> {
+    let db = &state.doubao;
+    let installed = db.installed();
+    let (models, logged_in, error) = match db.models(force.unwrap_or(false)).await {
+        Ok(rows) => (rows, Some(true), None),
+        Err(e) => (Vec::new(), (e.status.as_u16() == 401).then_some(false), Some(e.message)),
+    };
+    let models: Vec<ModelInfo> = models.into_iter().map(|m| ModelInfo {
+        client_id: server::model_id(&m.config_name, "doubao"),
+        id: m.config_name,
+        provider: "doubao",
+        display: m.display,
+        context_window: m.context,
+        context_source: m.context_source,
+        supported_efforts: m.efforts,
+        max_output_tokens: m.max_output,
+        supports_max_profile: false,
+    }).collect();
+    Ok(serde_json::json!({
+        "installed": installed,
+        "loggedIn": logged_in,
+        "failure": error,
+        "models": models,
+    }))
+}
+
+#[tauri::command]
+fn doubao_login(state: State<'_, AppState>) -> Result<(), String> {
+    state.doubao.login()
 }
 
 #[tauri::command]
@@ -902,6 +938,7 @@ pub fn run() {
                 gateway,
                 catalog,
                 workbuddy: Arc::new(WorkBuddy::new(&config_dir)),
+                doubao: Arc::new(Doubao::default()),
                 workbuddy_auto_attempt: Mutex::new(None),
                 workbuddy_resume_error: Mutex::new(None),
             });
@@ -969,7 +1006,7 @@ pub fn run() {
             let opted_in: Vec<String> = snapshot
                 .providers
                 .iter()
-                .filter(|p| p.id != "workbuddy" && p.enabled && p.auto_checkin)
+                .filter(|p| p.id == "trae" && p.enabled && p.auto_checkin)
                 .map(|p| p.id.clone())
                 .collect();
             if !opted_in.is_empty() {
@@ -1035,6 +1072,8 @@ pub fn run() {
             test_model,
             relay_stop,
             list_models,
+            doubao_status,
+            doubao_login,
             credential_info,
             config_get,
             relay_prefs_update,

@@ -107,7 +107,7 @@ function PixelLink() {
   );
 }
 
-type Props = { onDetails: () => void; provider: string; enabled: boolean; running: boolean; connected: boolean };
+type Props = { onDetails: () => void; provider: string; enabled: boolean; running: boolean; connected?: boolean; unavailable?: string };
 
 function TrafficDetails({ request, live, stats, provider }: {
   request: ActiveRequest; live: boolean; stats?: RelayStats; provider: string;
@@ -141,10 +141,10 @@ function TrafficDetails({ request, live, stats, provider }: {
   );
 }
 
-export function ProviderActivity({ onDetails, provider, enabled, running, connected }: Props) {
+export function ProviderActivity({ onDetails, provider, enabled, running, connected, unavailable }: Props) {
   const { active, phase, label, offline, stats } = useActivity(provider);
   const idle = offline ? "请求状态暂不可用" : !running ? "转接服务已停止"
-    : !enabled ? "供应商已停用" : !connected ? "账号未接入" : "当前空闲";
+    : !enabled ? "供应商已停用" : unavailable || (connected === false ? "账号未接入" : "当前空闲");
   const names = new Set(active.map((r) => r.model));
   const effort = active[0]?.effort;
   const current = active.find(r => r.streaming) ?? active[0] ?? stats?.last;

@@ -28,7 +28,7 @@ export type ModelInfo = {
   display: string;
   /** Context window of the wire profile in use (tokens). */
   contextWindow: number | null;
-  contextSource: "catalog" | "workbuddy" | "reference";
+  contextSource: "catalog" | "workbuddy" | "reference" | "doubao";
   supportedEfforts: ReasoningEffort[] | null;
   maxOutputTokens: number | null;
   /** True when the catalog offers a `__max` profile for this model. */
@@ -165,6 +165,16 @@ export type ProbeResult = {
 export const testModel = (model: string) => call<ProbeResult>("test_model", { model });
 
 export const listModels = (force = false) => call<ModelInfo[]>("list_models", { force });
+
+export type DoubaoStatus = {
+  installed: boolean;
+  loggedIn: boolean | null;
+  failure: string | null;
+  models: ModelInfo[];
+};
+
+export const doubaoStatus = (force = false) => call<DoubaoStatus>("doubao_status", { force });
+export const doubaoLogin = () => call<void>("doubao_login");
 
 export const credentialInfo = () => call<CredentialInfo | null>("credential_info");
 

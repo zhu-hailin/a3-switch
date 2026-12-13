@@ -153,6 +153,13 @@ impl Default for AppConfig {
                     }),
                     ..Default::default()
                 },
+                // Model discovery does not grant permission to run Work tools.
+                ProviderConfig {
+                    id: "doubao".into(),
+                    name: "豆包".into(),
+                    enabled: false,
+                    ..Default::default()
+                },
             ],
             settings: Settings::default(),
         }
@@ -205,6 +212,20 @@ impl ConfigStore {
     pub async fn provider_enabled(&self, id: &str) -> bool {
         let config = self.inner.lock().await;
         config.providers.iter().any(|p| p.id == id && p.enabled)
+    }
+
+    /// 读取某个 provider 的适配参数（模型 key、客户端版本等）。
+    pub async fn provider_text(&self, id: &str, key: &str) -> Option<String> {
+        let config = self.inner.lock().await;
+        config
+            .providers
+            .iter()
+            .find(|p| p.id == id)
+            .and_then(|p| p.options.get(key))
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
     }
 
     pub async fn reasoning_effort(&self) -> Effort {

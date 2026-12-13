@@ -7,7 +7,7 @@ import type {
 import type { CheckinView, UsageView } from "../App";
 import { ProviderActivity } from "./ProviderActivity";
 import { AccountPanel, CreditsPanel } from "./AccountCredits";
-import { ProviderMark } from "./icons";
+import { ProviderMark, providerName } from "./icons";
 
 type Props = {
   onDetails: () => void;
@@ -44,7 +44,7 @@ export function ProviderPage({
   const providerTitle = (
     <div className="page-title">
       <ProviderMark id={provider.id} size={30} />
-      <h1>{provider.name}</h1>
+      <h1>{providerName(provider)}</h1>
     </div>
   );
 
