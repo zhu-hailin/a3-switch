@@ -26,6 +26,7 @@ import {
   workbuddySetAuth,
   workbuddyStatus,
   workbuddyAuthorize,
+  workbuddyLogin,
   type AppConfig,
   type AppInfo,
   type CredentialInfo,
@@ -41,6 +42,7 @@ import { ModelList, type ModelSelection } from "./components/ModelList";
 import { ProviderPage } from "./components/ProviderPage";
 import { SettingsPage, type Theme } from "./components/SettingsPage";
 import { Sidebar, isSettingsPage } from "./components/Sidebar";
+import { CloudAccounts } from "./components/CloudAccounts";
 import { UpdatePage, useUpdates } from "./components/UpdatePage";
 import { WorkBuddyPage } from "./components/WorkBuddyPage";
 import {
@@ -316,6 +318,22 @@ export default function App() {
     }
   };
 
+  /** Browser login issues both accessToken and refreshToken so renewal can work. */
+  const loginWorkbuddy = async () => {
+    setBusy("login");
+    setError(null);
+    try {
+      await workbuddyLogin();
+      wbCredits.reset();
+      await Promise.all([loadWorkbuddy(true), refresh()]);
+    } catch (e) {
+      setError(message(e));
+      throw e;
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const savePrefs = async (patch: Partial<RelayPrefs>) => {
     setBusy("prefs");
     setError(null);
@@ -458,7 +476,7 @@ export default function App() {
   const details = current.endsWith("/interactions");
   const providers = useMemo(() => config?.providers ?? [], [config]);
   const provider = providers.find((p) => p.id === current.split("/")[0]) ?? null;
-  const page = isSettingsPage(current) ? current : provider?.id ?? "overview";
+  const page = current === "cloud" || isSettingsPage(current) ? current : provider?.id ?? "overview";
   const modelsByProvider = useMemo(() => {
     const grouped: Record<string, ModelInfo[]> = {};
     for (const item of providers) grouped[item.id] = [];
@@ -493,6 +511,8 @@ export default function App() {
           {error && <div className="notice" role="alert">{error}</div>}
           {!ready ? (
             <p className="empty" role="status">正在读取本机状态…</p>
+          ) : page === "cloud" ? (
+            <CloudAccounts />
           ) : details && provider ? (
             <Interactions provider={provider.id} onBack={() => open(provider.id)} />
           ) : page === "models" ? (
@@ -549,6 +569,7 @@ export default function App() {
               }
               onReconnect={loadWorkbuddy}
               onSaveAuth={saveWorkbuddyAuth}
+              onLogin={loginWorkbuddy}
             />
           ) : provider && provider.id === "trae" ? (
             <ProviderPage
@@ -589,6 +610,7 @@ export default function App() {
               onToggleRelay={() => void toggleRelay()}
               wb={wb}
               onAuthorize={() => void authorizeWorkbuddy()}
+              onLogin={() => void loginWorkbuddy().catch(() => {})}
               onCreateKey={createAccessKey}
               onDeleteKey={deleteAccessKey}
               onOpenProvider={open}

@@ -9,7 +9,7 @@ use tokio::{
 
 use super::{executable, ApiError};
 
-fn command() -> Result<Command, ApiError> {
+pub(super) fn command() -> Result<Command, ApiError> {
     let mut task = Command::new(executable()?);
     #[cfg(windows)]
     task.creation_flags(0x08000000);

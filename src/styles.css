@@ -181,6 +181,12 @@ code {
   scrollbar-width: thin;
 }
 
+.cloud-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .nav-group {
   display: grid;
   gap: 3px;
@@ -1000,6 +1006,7 @@ code {
   .sidebar-nav {
     grid-column: 1 / -1;
   }
+  .sidebar-nav:not(.settings-nav) > * { flex-shrink: 0; }
   .settings-nav { flex-wrap: wrap; }
   .settings-row.release-asset { grid-template-columns: minmax(0, 1fr); }
 

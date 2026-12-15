@@ -25,10 +25,17 @@ use tokio::sync::Mutex;
 use super::{effort::Effort, gateway::ModelInfo, wb_session};
 
 const CN_CHAT: &str = "https://copilot.tencent.com";
+const CN_AUTH: &str = "https://www.workbuddy.cn";
+const CN_AUTH_ORIGIN: &str = "https://www.workbuddy.cn";
 const CN_ORIGIN: &str = "https://www.codebuddy.cn";
 const GLOBAL_CHAT: &str = "https://www.workbuddy.ai";
 const DEFAULT_VERSION: &str = "5.7.6";
 const AUTH_FILE_NAME: &str = "workbuddy-auth.json";
+const LOGIN_PLATFORM: &str = "workbuddy";
+const LOGIN_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+const LOGIN_PENDING_CODE: i64 = 11217;
+const ACCOUNT_PENDING_CODE: i64 = 12151;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkBuddyError {
@@ -68,6 +75,55 @@ impl WorkBuddyAuth {
     fn global(&self) -> bool {
         self.domain.trim().to_ascii_lowercase().ends_with("workbuddy.ai")
     }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginSession {
+    pub state: String,
+    pub auth_url: String,
+}
+
+fn response_code(payload: &Value) -> Option<i64> {
+    payload.get("code").and_then(|value| {
+        value
+            .as_i64()
+            .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+    })
+}
+
+fn token_value(data: &Value) -> String {
+    ["accessToken", "access_token", "token"]
+        .iter()
+        .find_map(|key| data.get(*key).and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn refresh_value(data: &Value) -> String {
+    ["refreshToken", "refresh_token"]
+        .iter()
+        .find_map(|key| data.get(*key).and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn domain_value(data: &Value) -> String {
+    data.get("domain")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn text_value(data: &Value, keys: &[&str]) -> String {
+    keys.iter()
+        .find_map(|key| data.get(*key).and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_string()
 }
 
 /// Where the credential file lives. `WB_AUTH_FILE` wins; otherwise the app
@@ -329,6 +385,222 @@ impl WorkBuddy {
 
     pub async fn warning(&self) -> Option<String> { self.warning.lock().await.clone() }
 
+    /// Headers shared by the WorkBuddy web-login endpoints.
+    fn login_headers(
+        &self,
+        with_auth: bool,
+        token: Option<&str>,
+        uid: &str,
+        enterprise_id: &str,
+        domain: &str,
+    ) -> Vec<(String, String)> {
+        let mut headers = vec![
+            ("Accept".to_string(), "application/json, text/plain, */*".to_string()),
+            ("X-Requested-With".to_string(), "XMLHttpRequest".to_string()),
+            ("Origin".to_string(), CN_AUTH_ORIGIN.to_string()),
+            ("Referer".to_string(), format!("{CN_AUTH_ORIGIN}/")),
+            ("User-Agent".to_string(), self.user_agent()),
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("X-IDE-Type".to_string(), "WorkBuddy".to_string()),
+            ("X-IDE-Name".to_string(), "WorkBuddy".to_string()),
+            ("X-IDE-Version".to_string(), self.version.clone()),
+            ("X-Product".to_string(), "SaaS".to_string()),
+        ];
+        if !domain.trim().is_empty() {
+            headers.push(("X-Domain".to_string(), domain.trim().to_string()));
+        }
+        if with_auth {
+            if let Some(token) = token.map(str::trim).filter(|value| !value.is_empty()) {
+                headers.push(("Authorization".to_string(), format!("Bearer {token}")));
+            }
+        } else {
+            headers.push(("X-No-Authorization".to_string(), "true".to_string()));
+        }
+        if uid.trim().is_empty() {
+            headers.push(("X-No-User-Id".to_string(), "true".to_string()));
+        } else {
+            headers.push(("X-User-Id".to_string(), uid.trim().to_string()));
+        }
+        if enterprise_id.trim().is_empty() {
+            headers.push(("X-No-Enterprise-Id".to_string(), "true".to_string()));
+            headers.push(("X-No-Tenant-Id".to_string(), "true".to_string()));
+        } else {
+            headers.push(("X-Enterprise-Id".to_string(), enterprise_id.trim().to_string()));
+            headers.push(("X-Tenant-Id".to_string(), enterprise_id.trim().to_string()));
+        }
+        headers.push(("X-No-Department-Info".to_string(), "true".to_string()));
+        headers
+    }
+
+    /// Ask WorkBuddy for a fresh browser-login state and URL. The caller opens
+    /// the URL and then polls [`Self::complete_login`] for the issued token pair.
+    pub async fn begin_login(&self) -> Result<LoginSession, WorkBuddyError> {
+        self.begin_login_at(CN_AUTH).await
+    }
+
+    async fn begin_login_at(&self, base: &str) -> Result<LoginSession, WorkBuddyError> {
+        let url = format!("{base}/v2/plugin/auth/state?platform={LOGIN_PLATFORM}");
+        let mut request = self
+            .http
+            .post(url)
+            .timeout(Duration::from_secs(25))
+            .json(&json!({}));
+        for (name, value) in self.login_headers(false, None, "", "", "www.workbuddy.cn") {
+            request = request.header(name, value);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
+        let status = response.status().as_u16();
+        let payload: Value = response.json().await.unwrap_or_else(|_| json!({}));
+        let data = payload.get("data").cloned().unwrap_or(Value::Null);
+        let state = data.get("state").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let auth_url = data.get("authUrl").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if status >= 400 || state.is_empty() || auth_url.is_empty() {
+            let message = payload
+                .get("msg")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or("WorkBuddy 登录服务未返回登录地址。");
+            return Err(WorkBuddyError::Other(format!("无法发起 WorkBuddy 登录：{message}")));
+        }
+        Ok(LoginSession { state, auth_url })
+    }
+
+    /// Wait for the browser login to finish and turn the issued token pair into
+    /// a saved-compatible credential. Polling gives up after five minutes.
+    pub async fn complete_login(&self, state: &str) -> Result<WorkBuddyAuth, WorkBuddyError> {
+        self.complete_login_at(CN_AUTH, state).await
+    }
+
+    async fn complete_login_at(&self, base: &str, state: &str) -> Result<WorkBuddyAuth, WorkBuddyError> {
+        let state = state.trim();
+        if state.is_empty()
+            || !state.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+        {
+            return Err(WorkBuddyError::Other("WorkBuddy 登录状态无效，请重新点击登录。".into()));
+        }
+        let token_url = format!("{base}/v2/plugin/auth/token?state={state}");
+        let deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
+        let auth_data: Value = loop {
+            let mut request = self.http.get(&token_url).timeout(Duration::from_secs(20));
+            for (name, value) in self.login_headers(false, None, "", "", "www.workbuddy.cn") {
+                request = request.header(name, value);
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
+            let status = response.status().as_u16();
+            let payload: Value = response.json().await.unwrap_or_else(|_| json!({}));
+            let code = response_code(&payload);
+            if code == Some(LOGIN_PENDING_CODE) {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(WorkBuddyError::Other("WorkBuddy 登录超时，请重新点击登录。".into()));
+                }
+                tokio::time::sleep(LOGIN_POLL_INTERVAL).await;
+                continue;
+            }
+            if status >= 400 || code != Some(0) {
+                let message = payload
+                    .get("msg")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or("WorkBuddy 登录失败。");
+                let code = code.map(|value| value.to_string()).unwrap_or_else(|| status.to_string());
+                return Err(WorkBuddyError::Other(format!("WorkBuddy 登录失败（code {code}）：{message}")));
+            }
+            let data = payload.get("data").cloned().unwrap_or(Value::Null);
+            if token_value(&data).is_empty() {
+                return Err(WorkBuddyError::Other("WorkBuddy 登录响应缺少 accessToken。".into()));
+            }
+            break data;
+        };
+
+        let access_token = token_value(&auth_data);
+        let refresh_token = refresh_value(&auth_data);
+        if refresh_token.is_empty() {
+            return Err(WorkBuddyError::Other(
+                "WorkBuddy 登录响应缺少 refreshToken，无法开启自动续期。".into(),
+            ));
+        }
+        let domain = {
+            let value = domain_value(&auth_data);
+            if value.is_empty() { "www.workbuddy.cn".to_string() } else { value }
+        };
+        let mut uid = text_value(&auth_data, &["uid"]);
+        let mut enterprise_id = text_value(&auth_data, &["enterpriseId", "enterprise_id"]);
+        let (account_uid, account_enterprise) = self
+            .fetch_login_account(base, &access_token, &domain)
+            .await?;
+        if !account_uid.is_empty() {
+            uid = account_uid;
+        }
+        if !account_enterprise.is_empty() {
+            enterprise_id = account_enterprise;
+        }
+        Ok(WorkBuddyAuth { access_token, refresh_token, uid, enterprise_id, domain })
+    }
+
+    async fn fetch_login_account(
+        &self,
+        base: &str,
+        token: &str,
+        domain: &str,
+    ) -> Result<(String, String), WorkBuddyError> {
+        let url = format!("{base}/v2/plugin/account");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let mut request = self.http.get(&url).timeout(Duration::from_secs(20));
+            for (name, value) in self.login_headers(true, Some(token), "", "", domain) {
+                request = request.header(name, value);
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
+            let status = response.status().as_u16();
+            let payload: Value = response.json().await.unwrap_or_else(|_| json!({}));
+            let code = response_code(&payload);
+            if code == Some(ACCOUNT_PENDING_CODE) {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(WorkBuddyError::Other("读取 WorkBuddy 账号信息超时。".into()));
+                }
+                tokio::time::sleep(LOGIN_POLL_INTERVAL).await;
+                continue;
+            }
+            if status >= 400 || code != Some(0) {
+                let message = payload
+                    .get("msg")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or("读取 WorkBuddy 账号信息失败。");
+                return Err(WorkBuddyError::Other(format!("已登录，但账号信息读取失败：{message}")));
+            }
+            let data = payload.get("data").cloned().unwrap_or(Value::Null);
+            let mut uid = text_value(&data, &["uid"]);
+            let mut enterprise_id = text_value(&data, &["enterpriseId", "enterprise_id"]);
+            if uid.is_empty() {
+                if let Some(first) = data
+                    .get("accounts")
+                    .and_then(Value::as_array)
+                    .and_then(|rows| rows.first())
+                {
+                    uid = text_value(first, &["uid"]);
+                    let first_enterprise = text_value(first, &["enterpriseId", "enterprise_id"]);
+                    if !first_enterprise.is_empty() {
+                        enterprise_id = first_enterprise;
+                    }
+                }
+            }
+            if uid.is_empty() {
+                return Err(WorkBuddyError::Other("WorkBuddy 登录响应缺少账号 uid。".into()));
+            }
+            return Ok((uid, enterprise_id));
+        }
+    }
+
     pub async fn session_info(&self) -> (Option<String>, bool) {
         let auth = self.auth.lock().await;
         let expires_at = wb_session::expiry(&auth.access_token)
@@ -481,53 +753,67 @@ impl WorkBuddy {
                 "WorkBuddy access token 已过期，且没有 refreshToken 可续期。".into(),
             ));
         }
-        let base = if auth.global() { GLOBAL_CHAT } else { CN_CHAT };
+        let base = if auth.global() { GLOBAL_CHAT } else { CN_AUTH };
         #[cfg(test)]
         let base = if auth.domain.starts_with("http://127.0.0.1:") { &auth.domain } else { base };
-        let origin = if auth.global() { GLOBAL_CHAT } else { CN_ORIGIN };
+        let origin = if auth.global() { GLOBAL_CHAT } else { CN_AUTH_ORIGIN };
         let mut request = self
             .http
             .post(format!("{base}/v2/plugin/auth/token/refresh"))
             .timeout(Duration::from_secs(25))
             .header("Accept", "application/json, text/plain, */*")
+            .header("Content-Type", "application/json")
             .header("X-Requested-With", "XMLHttpRequest")
             .header("Origin", origin)
             .header("Referer", format!("{origin}/"))
             .header("User-Agent", self.user_agent())
+            .header("Authorization", format!("Bearer {}", auth.access_token))
             .header("X-Refresh-Token", auth.refresh_token.trim())
-            .header("X-Auth-Refresh-Source", "workbuddy");
-        if !auth.enterprise_id.trim().is_empty() {
-            request = request.header("X-Enterprise-Id", auth.enterprise_id.trim());
+            .header("X-Auth-Refresh-Source", "plugin")
+            .json(&json!({}));
+        if !auth.domain.trim().is_empty() {
+            request = request.header("X-Domain", auth.domain.trim());
         }
+        if !auth.uid.trim().is_empty() {
+            request = request.header("X-User-Id", auth.uid.trim());
+        } else {
+            request = request.header("X-No-User-Id", "true");
+        }
+        if !auth.enterprise_id.trim().is_empty() {
+            request = request
+                .header("X-Enterprise-Id", auth.enterprise_id.trim())
+                .header("X-Tenant-Id", auth.enterprise_id.trim());
+        } else {
+            request = request
+                .header("X-No-Enterprise-Id", "true")
+                .header("X-No-Tenant-Id", "true");
+        }
+        request = request.header("X-No-Department-Info", "true");
         let response = request
             .send()
             .await
             .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
         let status = response.status().as_u16();
         let payload: Value = response.json().await.unwrap_or_else(|_| json!({}));
-        let data = payload.get("data").cloned().unwrap_or(payload);
-        let token = data
-            .get("accessToken")
-            .or_else(|| data.get("access_token"))
-            .or_else(|| data.get("token"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
+        let message = payload
+            .get("msg")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or("续期失败，请重新验证授权。")
             .to_string();
+        let data = payload.get("data").cloned().unwrap_or(Value::Null);
+        let data = if data.is_object() { data } else { payload };
+        let token = token_value(&data);
         if status >= 400 || token.is_empty() {
             return Err(WorkBuddyError::Http {
                 status,
-                body: "续期失败，请重新验证授权。".into(),
+                body: message,
             });
         }
         auth.access_token = token.clone();
-        if let Some(next) = data
-            .get("refreshToken")
-            .or_else(|| data.get("refresh_token"))
-            .and_then(|v| v.as_str())
-        {
-            if !next.is_empty() {
-                auth.refresh_token = next.to_string();
-            }
+        let next = refresh_value(&data);
+        if !next.is_empty() {
+            auth.refresh_token = next;
         }
         if !self.path.as_os_str().is_empty() {
             // Keep the new token in memory even if the server rotated it and disk is full.
@@ -926,6 +1212,54 @@ mod tests {
         assert_eq!(reopened.auth.lock().await.refresh_token,"next");
         assert_eq!(wb_session::load(&original).unwrap().0.refresh_token,"old");
         assert!(wb_session::load(&path).unwrap().1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn browser_login_waits_for_token_and_keeps_refresh_token() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use axum::{routing::{get, post}, Router, Json};
+        let polls = Arc::new(AtomicUsize::new(0));
+        let token_polls = polls.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/v2/plugin/auth/state", post(|headers: axum::http::HeaderMap| async move {
+                assert_eq!(headers["x-domain"].to_str().unwrap(), "www.workbuddy.cn");
+                Json(json!({"code":0,"data":{
+                    "state":"login-state-1",
+                    "authUrl":"https://www.workbuddy.cn/login?state=login-state-1"
+                }}))
+            }))
+            .route("/v2/plugin/auth/token", get(move || {
+                let polls = token_polls.clone();
+                async move {
+                    if polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Json(json!({"code":11217,"msg":"login ing..."}))
+                    } else {
+                        Json(json!({"code":0,"data":{
+                            "accessToken":"access-1","refreshToken":"refresh-1","domain":"www.workbuddy.cn"
+                        }}))
+                    }
+                }
+            }))
+            .route("/v2/plugin/account", get(|headers: axum::http::HeaderMap| async move {
+                assert_eq!(headers["authorization"].to_str().unwrap(), "Bearer access-1");
+                Json(json!({"code":0,"data":{"uid":"uid-1","enterpriseId":"ent-1"}}))
+            }));
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = WorkBuddy::unconfigured_for_test();
+        let session = client.begin_login_at(&base).await.unwrap();
+        assert_eq!(session.state, "login-state-1");
+        assert_eq!(session.auth_url, "https://www.workbuddy.cn/login?state=login-state-1");
+        let auth = client.complete_login_at(&base, &session.state).await.unwrap();
+        assert_eq!(auth.access_token, "access-1");
+        assert_eq!(auth.refresh_token, "refresh-1");
+        assert_eq!(auth.uid, "uid-1");
+        assert_eq!(auth.enterprise_id, "ent-1");
+        assert_eq!(auth.domain, "www.workbuddy.cn");
+        assert!(polls.load(Ordering::SeqCst) >= 2);
         task.abort();
     }
 

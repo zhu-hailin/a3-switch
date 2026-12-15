@@ -1,4 +1,5 @@
 //! Doubao Work provider using the vendor's non-interactive CLI.
+mod acp;
 mod cli;
 pub mod client;
 pub mod convert;
@@ -25,7 +26,7 @@ struct Catalog {
 #[derive(Default)]
 pub struct Doubao {
     catalog: Mutex<Catalog>,
-    tasks: Mutex<()>,
+    tasks: Mutex<Option<acp::Worker>>,
     #[cfg(test)]
     pub(crate) fixture: Option<Vec<String>>,
 }
@@ -97,6 +98,21 @@ fn executable() -> Result<PathBuf, ApiError> {
 }
 
 impl Doubao {
+    // Warm only the official transport. No conversation, prompt or model usage.
+    pub async fn warm(&self) {
+        let Ok(mut worker) = self.tasks.try_lock() else { return };
+        if worker.is_none() && self.installed() {
+            if let Ok(Ok(ready)) = tokio::time::timeout(Duration::from_secs(5), acp::Worker::start()).await {
+                *worker = Some(ready);
+            }
+        }
+    }
+
+    pub async fn reset_worker(&self) {
+        self.tasks.lock().await.take();
+    }
+
+
     pub fn installed(&self) -> bool {
         executable().is_ok()
     }
@@ -120,6 +136,7 @@ impl Doubao {
     }
 
     pub async fn models(&self, force: bool) -> Result<Vec<ModelInfo>, ApiError> {
+        if force { self.reset_worker().await; }
         let mut cache = self.catalog.lock().await;
         if !force && cache.refreshed.is_some_and(|t| t.elapsed() < FRESH) {
             return Ok(cache.rows.clone());
@@ -164,7 +181,7 @@ impl Doubao {
                 "豆包工作单次输入最多 262144 个字符、1 MiB。请先压缩上下文或减少工具。",
             ));
         }
-        let _guard = self.tasks.lock().await;
+        let mut worker = self.tasks.lock().await;
         #[cfg(test)]
         if let Some(lines) = &self.fixture {
             let mut output = cli::Stream::default();
@@ -175,10 +192,11 @@ impl Doubao {
         }
         let result = tokio::time::timeout(
             Duration::from_secs(240),
-            cli::invoke(model, effort, prompt, &mut emit),
+            acp::run(&mut worker, model, effort, prompt, &mut emit),
         )
         .await
         .map_err(|_| ApiError::new(StatusCode::GATEWAY_TIMEOUT, "豆包工作请求超时。"))?;
+        drop(worker);
         if let Err(error) = &result {
             let mut cache = self.catalog.lock().await;
             if error.status == StatusCode::UNAUTHORIZED || error.status == StatusCode::NOT_FOUND {
@@ -196,7 +214,7 @@ impl Doubao {
             "result":{"type":"model_list","models":[{"id":"flash","name":"Flash","efforts":["low","high"]},{"id":"pro","name":"Pro"}]}})).unwrap();
         Self {
             catalog: Mutex::new(cache),
-            tasks: Mutex::new(()),
+            tasks: Mutex::new(None),
             fixture: Some(lines.iter().map(|s| s.to_string()).collect()),
         }
     }

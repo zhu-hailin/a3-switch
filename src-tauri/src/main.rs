@@ -284,6 +284,13 @@ async fn relay_start(
         shutdown: Some(tx),
     });
     drop(guard);
+    if state.config.provider_enabled("doubao").await {
+        let db = state.doubao.clone();
+        tokio::spawn(async move {
+            db.warm().await;
+            let _ = db.models(false).await;
+        });
+    }
     // The listener is already running. A failed restoration must not take Trae down.
     if state.config.provider_enabled("workbuddy").await
         && !state.workbuddy.configured().await
@@ -340,6 +347,8 @@ async fn relay_stop(state: State<'_, AppState>) -> Result<(), String> {
             let _ = tx.send(());
         }
     }
+    drop(guard);
+    state.doubao.reset_worker().await;
     Ok(())
 }
 
@@ -625,6 +634,20 @@ async fn workbuddy_authorize(state: State<'_, AppState>) -> Result<serde_json::V
     connect_workbuddy(state, None).await
 }
 
+/// Open WorkBuddy's official browser login and save the issued token pair.
+#[tauri::command]
+async fn workbuddy_login(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let session = state.workbuddy.begin_login().await.map_err(|e| e.to_string())?;
+    open::that_detached(&session.auth_url)
+        .map_err(|e| format!("无法打开浏览器完成 WorkBuddy 登录：{e}"))?;
+    let auth = state
+        .workbuddy
+        .complete_login(&session.state)
+        .await
+        .map_err(|e| e.to_string())?;
+    connect_workbuddy(state, Some(auth)).await
+}
+
 async fn connect_workbuddy(state: State<'_, AppState>, auth: Option<relay::workbuddy::WorkBuddyAuth>) -> Result<serde_json::Value, String> {
     {
         let mut last_attempt = state.workbuddy_auto_attempt.lock().await;
@@ -821,7 +844,8 @@ async fn provider_update(
     id: String,
     patch: ProviderPatch,
 ) -> Result<ProviderConfig, String> {
-    state
+    let switch = if id == "doubao" { patch.enabled } else { None };
+    let updated = state
         .config
         .update(|cfg| {
             let Some(provider) = cfg.providers.iter_mut().find(|p| p.id == id) else {
@@ -846,7 +870,16 @@ async fn provider_update(
             Ok(provider.clone())
         })
         .await
-        .and_then(|result| result)
+        .and_then(|result| result)?;
+    if let Some(enabled) = switch {
+        let db = state.doubao.clone();
+        if enabled && state.relay.lock().await.is_some() {
+            tokio::spawn(async move { db.warm().await });
+        } else {
+            db.reset_worker().await;
+        }
+    }
+    Ok(updated)
 }
 
 // --- misc --------------------------------------------------------------------
@@ -1088,6 +1121,7 @@ pub fn run() {
             workbuddy_status,
             workbuddy_usage,
             workbuddy_authorize,
+            workbuddy_login,
             workbuddy_models,
             workbuddy_set_auth,
             keys_list,

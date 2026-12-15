@@ -13,6 +13,7 @@ type Props = {
   onToggleRelay: () => void;
   wb: WorkBuddyStatus | null;
   onAuthorize: () => void;
+  onLogin: () => void;
   onCreateKey: (name: string) => Promise<CreatedKey>;
   onDeleteKey: (id: string) => Promise<void>;
   onOpenProvider: (id: string) => void;
@@ -32,6 +33,7 @@ export function OverviewPage({
   onToggleRelay,
   wb,
   onAuthorize,
+  onLogin,
   onCreateKey,
   onDeleteKey,
   onOpenProvider,
@@ -84,11 +86,19 @@ export function OverviewPage({
         {running && wb && (!wb.configured || wb.failure || !enabled.some(p => p.id === "workbuddy")) && (
           <div className="settings-row">
             <span>WorkBuddy</span>
-            {wb.configured || wb.savedAuth
-                ? <button type="button" className="button button-primary" disabled={!!busy} onClick={onAuthorize}>
-                    {busy === "authorize" ? "验证中…" : "一键授权"}
-                  </button>
-                : <button type="button" className="button" onClick={() => onOpenProvider("workbuddy")}>首次接入</button>}
+            <div className="section-actions">
+              <button type="button" className="button button-primary" disabled={!!busy} onClick={onLogin}>
+                {busy === "login" ? "等待登录…" : "登录 WorkBuddy"}
+              </button>
+              {(wb.configured || wb.savedAuth) && (
+                <button type="button" className="button" disabled={!!busy} onClick={onAuthorize}>
+                  {busy === "authorize" ? "验证中…" : "一键授权"}
+                </button>
+              )}
+              {!(wb.configured || wb.savedAuth) && (
+                <button type="button" className="button" onClick={() => onOpenProvider("workbuddy")}>首次接入</button>
+              )}
+            </div>
           </div>
         )}
       </section>

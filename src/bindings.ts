@@ -201,6 +201,7 @@ export const workbuddyUsage = () =>
   call<{ balance: number; quota: number | null }>("workbuddy_usage");
 export const workbuddyStatus = (force = false) => call<WorkBuddyStatus>("workbuddy_status", { force });
 export const workbuddyAuthorize = () => call<{ models: number }>("workbuddy_authorize");
+export const workbuddyLogin = () => call<{ models: number }>("workbuddy_login");
 export const workbuddyModels = (force = false) => call<ModelInfo[]>("workbuddy_models", { force });
 
 export type WorkBuddyCheckin = {
