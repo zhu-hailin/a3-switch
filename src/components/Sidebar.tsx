@@ -1,6 +1,6 @@
-import { ArrowLeft, Boxes, Cable, CircleArrowDown, LayoutGrid, Settings, SlidersHorizontal } from "lucide-react";
+import { ArrowLeft, Boxes, Cable, CircleArrowDown, Cloud, LayoutGrid, Settings, SlidersHorizontal } from "lucide-react";
 import type { ProviderConfig } from "../bindings";
-import { ProviderMark } from "./icons";
+import { ProviderMark, providerName } from "./icons";
 import { ActivitySignal } from "./ProviderActivity";
 
 const appIcon = new URL("../assets/a3switch-logo.svg", import.meta.url).href;
@@ -67,8 +67,8 @@ export function Sidebar({
         </button>
 
         {providers.length > 0 && (
-          <div className="nav-group">
-            <p className="nav-label">供应商</p>
+          <div className="nav-group" role="group" aria-labelledby="local-label">
+            <p className="nav-label" id="local-label">本地供应商</p>
             {providers.map((provider) => (
               <button
                 key={provider.id}
@@ -78,12 +78,20 @@ export function Sidebar({
                 aria-current={current === provider.id ? "page" : undefined}
               >
                 <ProviderMark id={provider.id} />
-                <span>{provider.name}</span>
+                <span>{providerName(provider)}</span>
                 <ActivitySignal provider={provider.id} />
               </button>
             ))}
           </div>
         )}
+        <div className="nav-group" role="group" aria-labelledby="cloud-label">
+          <p className="nav-label" id="cloud-label">云端供应商</p>
+          <button type="button" className="nav-item" onClick={() => onSelect("cloud")}
+            aria-current={current === "cloud" ? "page" : undefined}>
+            <Cloud size={18} aria-hidden="true" />
+            <span>云端账号</span>
+          </button>
+        </div>
       </nav>
 
       <div className="sidebar-footer">

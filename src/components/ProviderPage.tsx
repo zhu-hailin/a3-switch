@@ -7,9 +7,10 @@ import type {
 import type { CheckinView, UsageView } from "../App";
 import { ProviderActivity } from "./ProviderActivity";
 import { AccountPanel, CreditsPanel } from "./AccountCredits";
-import { ProviderMark } from "./icons";
+import { ProviderMark, providerName } from "./icons";
 
 type Props = {
+  onDetails: () => void;
   provider: ProviderConfig;
   credential: CredentialInfo | null;
   modelList: ReactNode;
@@ -35,6 +36,7 @@ export function ProviderPage({
   checkin,
   usage,
   checkinBusy,
+  onDetails,
   onToggleEnabled,
   onToggleCheckin,
   onCheckinNow,
@@ -42,7 +44,7 @@ export function ProviderPage({
   const providerTitle = (
     <div className="page-title">
       <ProviderMark id={provider.id} size={30} />
-      <h1>{provider.name}</h1>
+      <h1>{providerName(provider)}</h1>
     </div>
   );
 
@@ -76,7 +78,7 @@ export function ProviderPage({
           </label>
         </div>
       </header>
-      <ProviderActivity provider={provider.id} enabled={provider.enabled}
+      <ProviderActivity onDetails={onDetails} provider={provider.id} enabled={provider.enabled}
         running={!!status?.running} connected={!!credential?.userIdPresent} />
       </div>
 
@@ -84,11 +86,12 @@ export function ProviderPage({
         login={credential?.userIdPresent ? "已登录" : "未接入"}
         expiresAt={credential?.expiresAt}
         refreshable={credential?.refreshable}
-        source={credential?.source === "local-storage" ? "本机登录状态" : credential?.source || "—"}
+        source={credential?.source === "local-storage" ? "本机登录状态" : credential?.source === "cloud-account" ? "云端账号池" : credential?.source || "—"}
         gateway={String(provider.options?.baseUrl ?? "—")}
         status={status}
       />
       <CreditsPanel provider={provider.id} usage={usage} checked={checkin?.checkedIn}
+        deviceChecked={checkin?.didCheckedIn === true}
         credits={checkin?.credits} streak={checkin?.streakDays} busy={checkinBusy} disabled={!credential || checkin?.enable === false}
         unavailable={checkin?.enable === false} onClaim={onCheckinNow} />
 

@@ -36,6 +36,7 @@ type Props = {
   onManage?: (target: string) => void;
   onChange?: (changes: ModelSelection[]) => void;
   saving?: boolean;
+  initialFilter?: string;
 };
 
 function probeSummary(probe: ProbeResult) {
@@ -47,10 +48,10 @@ function probeSummary(probe: ProbeResult) {
 
 /** Model rows stay stable when status changes elsewhere in the app. */
 export const ModelList = memo(function ModelList({
-  models, providers, running, onManage, onChange, saving,
+  models, providers, running, onManage, onChange, saving, initialFilter = "",
 }: Props) {
   const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState("");
+  const [filter, setFilter] = useState(initialFilter);
   const [onlySelected, setOnlySelected] = useState(false);
   const [sort, setSort] = useState<"none" | "descending" | "ascending">("none");
   const SortIcon = sort === "none" ? ArrowUpDown : sort === "descending" ? ArrowDown : ArrowUp;
@@ -68,11 +69,12 @@ export const ModelList = memo(function ModelList({
     return ids;
   }, [models, byProvider]);
 
+  const scoped = useMemo(() => filter ? models.filter(m => m.provider === filter) : models, [models, filter]);
+  const selectedCount = scoped.filter(m => selected.has(m.clientId)).length;
   const needle = query.trim().toLowerCase();
   const visible = useMemo(() => {
     const words = needle.split(/\s+/).filter(Boolean);
-    const rows = models.filter(m => {
-      if (filter && m.provider !== filter) return false;
+    const rows = scoped.filter(m => {
       if (onlySelected && !selected.has(m.clientId)) return false;
       const text = `${m.clientId} ${m.display}（${providerLabel(m.provider)}）`.toLowerCase();
       return words.every(word => text.includes(word));
@@ -84,12 +86,12 @@ export const ModelList = memo(function ModelList({
       });
     }
     return rows;
-  }, [models, filter, needle, onlySelected, selected, sort]);
+  }, [scoped, needle, onlySelected, selected, sort]);
 
   const checkedCount = visible.filter(m => selected.has(m.clientId)).length;
 
   function update(rows: ModelInfo[], checked: boolean) {
-    if (!onChange || saving) return;
+    if (!onChange || saving || !rows.length) return;
     const next = new Set(selected);
     for (const m of rows) {
       if (checked) next.add(m.clientId);
@@ -145,7 +147,7 @@ export const ModelList = memo(function ModelList({
       </div>
       {onChange && (
         <div className="model-count muted">
-          <span>已选 {selected.size} / {models.length} · {visible.length} 个匹配</span>
+          <span>已选 {selectedCount} / {scoped.length}{needle && ` · ${visible.length} 个匹配`}</span>
           <label><input type="checkbox" checked={onlySelected}
             onChange={event => setOnlySelected(event.target.checked)} />仅看已选</label>
         </div>
@@ -157,7 +159,7 @@ export const ModelList = memo(function ModelList({
               : needle ? "没有匹配的模型。" : "暂无可用模型，请检查账号或刷新列表。"}
           </p>
         ) : (
-          <table className="model-table" aria-label="可用模型">
+          <table className="model-table" aria-label="模型目录">
             <thead>
               <tr>
                 <th scope="col">

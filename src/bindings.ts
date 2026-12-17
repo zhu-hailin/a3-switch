@@ -191,7 +191,100 @@ export const workbuddyUsage = () =>
   call<{ balance: number; quota: number | null }>("workbuddy_usage");
 export const workbuddyStatus = (force = false) => call<WorkBuddyStatus>("workbuddy_status", { force });
 export const workbuddyAuthorize = () => call<{ models: number }>("workbuddy_authorize");
+export const workbuddyLogin = () => call<{ models: number }>("workbuddy_login");
 export const workbuddyModels = (force = false) => call<ModelInfo[]>("workbuddy_models", { force });
+
+export type TraeCloudAccount = {
+  uid: string;
+  nickname: string;
+  addedAt: string;
+  expiresAt: string | null;
+  refreshable: boolean;
+  active: boolean;
+  lastError: string | null;
+};
+
+export type TraeCloudAccounts = {
+  activeUid: string | null;
+  accounts: TraeCloudAccount[];
+};
+
+export type TraeAddPrepared = {
+  storagePath: string;
+  backupPath: string;
+  clearedKeys: string[];
+  opened: boolean;
+};
+
+export type TraeAddPoll = {
+  status: "pending" | "added";
+  accounts: TraeCloudAccounts | null;
+  activeChanged: boolean;
+};
+
+export const traeCloudAccounts = () =>
+  call<TraeCloudAccounts>("trae_cloud_accounts");
+export const traeCloudImport = () =>
+  call<TraeCloudAccounts>("trae_cloud_import");
+export const traeCloudPrepareAdd = () =>
+  call<TraeAddPrepared>("trae_cloud_prepare_add");
+export const traeCloudPollAdd = () =>
+  call<TraeAddPoll>("trae_cloud_poll_add");
+export const traeCloudCancelAdd = () =>
+  call<void>("trae_cloud_cancel_add");
+export const traeCloudSwitch = (uid: string) =>
+  call<TraeCloudAccounts>("trae_cloud_switch", { uid });
+export const traeCloudRemove = (uid: string) =>
+  call<TraeCloudAccounts>("trae_cloud_remove", { uid });
+export const traeCloudRename = (uid: string, name: string) =>
+  call<TraeCloudAccounts>("trae_cloud_rename", { uid, name });
+
+export type TraeCloudUsage = {
+  uid: string;
+  balance: number | null;
+  quota: number | null;
+};
+
+export const traeCloudUsages = (force = false) =>
+  call<TraeCloudUsage[]>("trae_cloud_usages", { force });
+
+export type WorkBuddyCloudAccount = {
+  uid: string;
+  nickname: string;
+  avatarUrl: string;
+  addedAt: string;
+  expiresAt: string | null;
+  refreshable: boolean;
+  active: boolean;
+  lastError: string | null;
+};
+
+export type WorkBuddyCloudAccounts = {
+  activeUid: string | null;
+  autoRenew: boolean;
+  accounts: WorkBuddyCloudAccount[];
+};
+
+export type WorkBuddyCloudUsage = {
+  uid: string;
+  balance: number | null;
+  quota: number | null;
+};
+
+export const workbuddyCloudAccounts = () =>
+  call<WorkBuddyCloudAccounts>("workbuddy_cloud_accounts");
+export const workbuddyCloudLogin = () =>
+  call<WorkBuddyCloudAccounts>("workbuddy_cloud_login");
+export const workbuddyCloudSwitch = (uid: string) =>
+  call<WorkBuddyCloudAccounts>("workbuddy_cloud_switch", { uid });
+export const workbuddyCloudRemove = (uid: string) =>
+  call<WorkBuddyCloudAccounts>("workbuddy_cloud_remove", { uid });
+export const workbuddyCloudRename = (uid: string, name: string) =>
+  call<WorkBuddyCloudAccounts>("workbuddy_cloud_rename", { uid, name });
+export const workbuddyCloudSetAutoRenew = (enabled: boolean) =>
+  call<WorkBuddyCloudAccounts>("workbuddy_cloud_set_auto_renew", { enabled });
+export const workbuddyCloudUsages = (force = false) =>
+  call<WorkBuddyCloudUsage[]>("workbuddy_cloud_usages", { force });
 
 export type WorkBuddyCheckin = {
   credit: number;
@@ -210,6 +303,18 @@ export type WorkBuddyCheckinStatus = {
 };
 export const workbuddyCheckinStatus = (sync = false) =>
   call<WorkBuddyCheckinStatus>("workbuddy_checkin_status", { sync });
+
+export type WorkBuddyCloudCheckinResult = {
+  uid: string;
+  outcome: WorkBuddyCheckin | null;
+  error: string | null;
+};
+export type WorkBuddyCloudCheckinReport = {
+  activeUid: string | null;
+  results: WorkBuddyCloudCheckinResult[];
+};
+export const workbuddyCloudCheckin = () =>
+  call<WorkBuddyCloudCheckinReport>("workbuddy_cloud_checkin");
 
 export const workbuddySetAuth = (input: {
   accessToken: string;
@@ -267,3 +372,28 @@ export const downloadUpdate = (id: number) => call<string>("download_update", { 
 export const installUpdate = (id: number) => call<void>("install_update", { id });
 export const openReleases = () => call<void>("open_releases");
 export const openUpdateFolder = () => call<void>("open_update_folder");
+
+export type InteractionRow = {
+  id: number; provider: string; source: string; model: string; started: number;
+  elapsed: number; done: boolean; error: string | null; calls: number; tokens: number;
+  exact: boolean; phase: string; revision: number;
+};
+export type InteractionPart = {
+  kind: "input" | "result" | "call" | "text"; at: number; name: string; id: string;
+  text: string; clipped: boolean; failed: boolean;
+};
+export type Interaction = {
+  row: InteractionRow; protocol: string; requested: string; effort: ActiveRequest["effort"];
+  stream: boolean; bytes: number; messages: number; tools: number;
+  converted: number | null; sent: number | null; upstream: number | null; headers: number | null;
+  first: number | null; thinking: number | null; thought_ms: number; fragments: number;
+  input: number | null; raw: string | null; finish: string | null;
+  parts: InteractionPart[]; clipped: boolean; dropped: boolean;
+  links: { id: string; request: number; result: InteractionPart }[];
+};
+export const interactionList = (provider: string) =>
+  call<InteractionRow[]>("interaction_list", { provider });
+export const interactionDetail = (provider: string, id: number) =>
+  call<Interaction | null>("interaction_detail", { provider, id });
+export const interactionClear = (provider: string) =>
+  call<void>("interaction_clear", { provider });

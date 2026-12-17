@@ -39,3 +39,8 @@ export function providerLabel(id: string) {
   if (id === "workbuddy") return "WorkBuddy";
   return id;
 }
+
+/** Display name, with the provider label standing in for an empty config name. */
+export function providerName(provider: { id: string; name: string }) {
+  return provider.name || providerLabel(provider.id);
+}

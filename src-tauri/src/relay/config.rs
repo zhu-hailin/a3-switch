@@ -175,17 +175,24 @@ impl ConfigStore {
             .ok()
             .and_then(|text| serde_json::from_str::<AppConfig>(&text).ok())
             .unwrap_or_default();
+        let mut changed = false;
+        let before = config.providers.len();
+        config.providers.retain(|provider| provider.id != "doubao");
+        if config.providers.len() != before {
+            changed = true;
+        }
         // Configs written before a provider shipped would never see it, because
         // the file always wins over the defaults. Backfill any missing entries.
-        if let Some(added) = ensure_known_providers(&mut config) {
+        if ensure_known_providers(&mut config).is_some() {
+            changed = true;
+        }
+        if changed {
             let text = serde_json::to_string_pretty(&config).unwrap_or_default();
             let tmp = path.with_extension("json.tmp");
             if std::fs::create_dir_all(dir).is_ok()
                 && std::fs::write(&tmp, text).is_ok()
                 && std::fs::rename(&tmp, &path).is_ok()
-            {
-                let _ = added;
-            }
+            {}
         }
         Self {
             path,
@@ -205,6 +212,20 @@ impl ConfigStore {
     pub async fn provider_enabled(&self, id: &str) -> bool {
         let config = self.inner.lock().await;
         config.providers.iter().any(|p| p.id == id && p.enabled)
+    }
+
+    /// 读取某个 provider 的适配参数（模型 key、客户端版本等）。
+    pub async fn provider_text(&self, id: &str, key: &str) -> Option<String> {
+        let config = self.inner.lock().await;
+        config
+            .providers
+            .iter()
+            .find(|p| p.id == id)
+            .and_then(|p| p.options.get(key))
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
     }
 
     pub async fn reasoning_effort(&self) -> Effort {
@@ -271,4 +292,36 @@ pub fn mask_key(key: &str) -> String {
     let head: String = chars[..3].iter().collect();
     let tail: String = chars[chars.len() - 4..].iter().collect();
     format!("{head}{}{tail}", "•".repeat(8))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn legacy_doubao_provider_is_removed_from_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = AppConfig {
+            providers: vec![
+                ProviderConfig { id: "trae".into(), name: "Trae".into(), enabled: true, ..Default::default() },
+                ProviderConfig { id: "workbuddy".into(), name: "WorkBuddy".into(), enabled: true, ..Default::default() },
+                ProviderConfig { id: "doubao".into(), name: "豆包".into(), enabled: true, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_string(&legacy).unwrap(),
+        )
+        .unwrap();
+        let store = ConfigStore::load(dir.path());
+        let loaded = store.get().await;
+        assert!(loaded.providers.iter().all(|provider| provider.id != "doubao"));
+        assert!(loaded.providers.iter().any(|provider| provider.id == "workbuddy"));
+        let disk: AppConfig = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("config.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(disk.providers.iter().all(|provider| provider.id != "doubao"));
+    }
 }

@@ -80,7 +80,7 @@ impl Effort {
 
     /// Prefer a supported level at or below the request. Never turn off
     /// reasoning just because the lowest enabled level is higher.
-    fn fit(self, options: &[Self]) -> Option<Self> {
+    pub(super) fn fit(self, options: &[Self]) -> Option<Self> {
         if self == Self::Auto {
             return None;
         }

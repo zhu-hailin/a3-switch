@@ -98,7 +98,7 @@ export const demoWbModels: ModelInfo[] = [
 }));
 
 export const demoUsage = { balance: 791.25, quota: 900 };
-export const demoCheckin = { checkedIn: true, credits: 100, enable: true };
+export const demoCheckin = { checkedIn: true, didCheckedIn: false, credits: 100, enable: true };
 
 export const demoWb: WorkBuddyStatus = {
   refreshable: true, encrypted: true, expiresAt: new Date(Date.now() + 14 * 86400_000).toISOString(),

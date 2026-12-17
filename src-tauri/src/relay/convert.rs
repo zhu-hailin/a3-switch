@@ -126,6 +126,18 @@ pub fn tool_arguments(arguments: Option<&Value>) -> String {
     }
 }
 
+// Trae reads assistant history under function_call, even though its tool
+// definitions use function. WorkBuddy uses function for both.
+const TRAE_HISTORY_FUNCTION: &str = "function_call";
+
+fn history_call(field: &str, id: &str, name: &str, arguments: Option<&Value>) -> Value {
+    json!({
+        "id": id,
+        "type": "function",
+        (field): {"name": name, "arguments": tool_arguments(arguments)}
+    })
+}
+
 /// Convert OpenAI tool definitions to the gateway's FunctionDefinition.
 /// `parameters` must be a serialized JSON string; the object shape is
 /// rejected with HTTP 400 before model dispatch.
@@ -269,7 +281,7 @@ pub fn to_trae_messages(messages: Option<&Value>) -> Result<Vec<Value>, ApiError
             if let Some(Value::Array(calls)) = obj.get("tool_calls") {
                 let mut native = Vec::new();
                 for call in calls {
-                    let fn_def = call.get("function").cloned().unwrap_or(Value::Null);
+                    let fn_def = call.get("function").unwrap_or(&Value::Null);
                     let name = fn_def
                         .get("name")
                         .and_then(|v| v.as_str())
@@ -278,14 +290,12 @@ pub fn to_trae_messages(messages: Option<&Value>) -> Result<Vec<Value>, ApiError
                     if name.is_empty() {
                         continue;
                     }
-                    native.push(json!({
-                        "id": call.get("id").and_then(|v| v.as_str()).unwrap_or(""),
-                        "type": "function",
-                        "function": {
-                            "name": name,
-                            "arguments": tool_arguments(fn_def.get("arguments")),
-                        }
-                    }));
+                    native.push(history_call(
+                        TRAE_HISTORY_FUNCTION,
+                        call.get("id").and_then(Value::as_str).unwrap_or(""),
+                        name,
+                        fn_def.get("arguments"),
+                    ));
                 }
                 if !native.is_empty() {
                     item.insert("tool_calls".into(), Value::Array(native));
@@ -410,12 +420,12 @@ const ANTHROPIC_MODEL_FAMILY: &[(&str, &[&str])] = &[
     ("claude-opus-5", &["deepseek-v4.1-flash", "deepseek-v4", "deepseek"]),
     ("claude-sonnet-5-5", &["glm-5.3", "glm-5", "glm"]),
     ("claude-sonnet-5", &["glm-5.3", "glm-5", "glm"]),
-    ("claude-haiku-5-5", &["minimax-m4", "minimax", "doubao"]),
-    ("claude-haiku-5", &["minimax-m4", "minimax", "doubao"]),
+    ("claude-haiku-5-5", &["minimax-m4", "minimax"]),
+    ("claude-haiku-5", &["minimax-m4", "minimax"]),
     ("claude-fable-5", &["deepseek-v4.1-flash", "deepseek-v4", "deepseek"]),
     ("opus", &["deepseek-v4.1-flash", "deepseek-v4", "deepseek"]),
     ("sonnet", &["glm-5.3", "glm-5", "glm"]),
-    ("haiku", &["minimax-m4", "minimax", "doubao"]),
+    ("haiku", &["minimax-m4", "minimax"]),
     ("fable", &["deepseek-v4.1-flash", "deepseek-v4", "deepseek"]),
 ];
 
@@ -455,7 +465,7 @@ pub fn anthropic_alias(requested: &str, names: &[String]) -> String {
     patterns[0].to_string()
 }
 
-/// Join text and tool_result content of an Anthropic content value.
+/// Join text and tool results without losing ToolSearch's structured matches.
 pub fn anthropic_text(content: Option<&Value>) -> String {
     match content {
         Some(Value::String(s)) => s.clone(),
@@ -466,6 +476,17 @@ pub fn anthropic_text(content: Option<&Value>) -> String {
                     Some("text") => {
                         if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
                             parts.push(text.to_string());
+                        }
+                    }
+                    // Neither upstream understands Anthropic tool_reference blocks.
+                    // Keep each match in the result, never as a new tool or call.
+                    Some("tool_reference") => {
+                        if let Some(name) = block.get("tool_name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                        {
+                            parts.push(format!("Available tool: {name}"));
                         }
                     }
                     Some("tool_result") => match block.get("content") {
@@ -522,10 +543,10 @@ pub struct AnthropicRequest {
     pub(super) generation_extra: Map<String, Value>,
 }
 
-/// Translate an Anthropic Messages request into OpenAI messages + model.
+/// Translate an Anthropic Messages request into Trae's native format.
 pub fn from_anthropic(body: &Value, names: &[String]) -> Result<AnthropicRequest, ApiError> {
     let tools = anthropic_tools(body.get("tools"));
-    convert_anthropic(body, names, tools)
+    convert_anthropic(body, names, tools, TRAE_HISTORY_FUNCTION)
 }
 
 /// WorkBuddy expects OpenAI JSON schemas. Move them out of the request
@@ -544,13 +565,14 @@ pub(super) fn workbuddy_from_anthropic(
             function_definition(tool, schema)
         })
         .collect();
-    convert_anthropic(&body, names, tools)
+    convert_anthropic(&body, names, tools, "function")
 }
 
 fn convert_anthropic(
     body: &Value,
     names: &[String],
     tools: Vec<Value>,
+    history_function: &str,
 ) -> Result<AnthropicRequest, ApiError> {
     let requested = body.get("model").and_then(|v| v.as_str()).unwrap_or("").trim();
     let mut messages = Vec::new();
@@ -594,16 +616,17 @@ fn convert_anthropic(
                 let calls: Vec<Value> = blocks
                     .iter()
                     .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
-                    .filter(|b| b.get("name").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false))
-                    .map(|block| {
-                        json!({
-                            "id": block.get("id").and_then(|v| v.as_str()).unwrap_or(""),
-                            "type": "function",
-                            "function": {
-                                "name": block.get("name").and_then(|v| v.as_str()).unwrap_or(""),
-                                "arguments": tool_arguments(block.get("input")),
-                            }
-                        })
+                    .filter_map(|block| {
+                        let name = block.get("name")?.as_str()?;
+                        if name.is_empty() {
+                            return None;
+                        }
+                        Some(history_call(
+                            history_function,
+                            block.get("id").and_then(Value::as_str).unwrap_or(""),
+                            name,
+                            block.get("input"),
+                        ))
                     })
                     .collect();
                 if !calls.is_empty() {
@@ -619,6 +642,12 @@ fn convert_anthropic(
                 .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
             {
                 let inner_text = anthropic_text(block.get("content"));
+                // The upstream tool message has no separate Anthropic is_error flag.
+                let inner_text = if block.get("is_error").and_then(Value::as_bool) == Some(true) {
+                    format!("[Tool error] {inner_text}")
+                } else {
+                    inner_text
+                };
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": block.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or(""),
@@ -660,6 +689,135 @@ mod tests {
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
     #[test]
+    fn trae_messages_keep_parallel_call_names_and_arguments_in_native_history() {
+        let body = json!({
+            "model":"demo",
+            "tools":[{"name":"Lookup","input_schema":{"type":"object"}}],
+            "messages":[
+                {"role":"user","content":"Archive the confirmed record."},
+                {"role":"assistant","content":[
+                    {"type":"text","text":"Checking both."},
+                    {"type":"tool_use","id":"a","name":"Lookup","input":{"code":"CA64W2"}},
+                    {"type":"tool_use","id":"b","name":"Lookup","input":{"code":"L7HG63"}}
+                ]},
+                {"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"a","content":"pending"},
+                    {"type":"tool_result","tool_use_id":"b","content":"confirmed"}
+                ]}
+            ]
+        });
+        let req = from_anthropic(&body, &[]).unwrap();
+        let mut extra = req.generation_extra;
+        extra.insert("tools".into(), Value::Array(req.tools));
+        let (wire, _) = build_chat_body("demo", "demo", req.messages, 1, extra);
+        assert_eq!(wire["tools"][0]["function"]["name"], "Lookup");
+        assert_eq!(wire["messages"][1]["content"][0]["text"], "Checking both.");
+        for (i, (id, code)) in [("a", "CA64W2"), ("b", "L7HG63")].iter().enumerate() {
+            let call = &wire["messages"][1]["tool_calls"][i];
+            assert_eq!(*call, json!({
+                "id":id,"type":"function",
+                "function_call":{"name":"Lookup","arguments":json!({"code":code}).to_string()}
+            }));
+            assert_eq!(wire["messages"][i + 2]["tool_call_id"], *id);
+        }
+    }
+
+    #[test]
+    fn trae_chat_completions_preserve_serialized_call_arguments() {
+        let args = r#"{"file":"records_4z3b.json"}"#;
+        let messages = json!([
+            {"role":"user","content":"Read the downloaded file."},
+            {"role":"assistant","tool_calls":[
+                {"id":"a","type":"function","function":{"name":"Download","arguments":args}}
+            ]},
+            {"role":"tool","tool_call_id":"a","content":"saved"}
+        ]);
+        let converted = to_trae_messages(Some(&messages)).unwrap();
+        let (wire, _) = build_chat_body("demo", "demo", converted, 1, Map::new());
+        assert_eq!(wire["messages"][1]["tool_calls"][0], json!({
+            "id":"a","type":"function","function_call":{"name":"Download","arguments":args}
+        }));
+        assert_eq!(wire["messages"][2]["tool_call_id"], "a");
+    }
+
+    #[test]
+    fn parallel_results_distinguish_failed_and_successful_tools() {
+        let body = json!({"model":"demo","messages":[
+            {"role":"user","content":"Read both bins."},
+            {"role":"assistant","content":[
+                {"type":"tool_use","id":"a","name":"read","input":{"bin":"A"}},
+                {"type":"tool_use","id":"b","name":"read","input":{"bin":"B"}}
+            ]},
+            {"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"b","content":"none","is_error":false},
+                {"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"none"}],"is_error":true}
+            ]}
+        ]});
+        for req in [from_anthropic(&body, &[]).unwrap(), workbuddy_from_anthropic(body, &[]).unwrap()] {
+            assert_eq!(req.messages.len(), 4);
+            assert_eq!(req.messages[2]["tool_call_id"], "b");
+            assert_eq!(req.messages[2]["content"][0]["text"], "none");
+            assert_eq!(req.messages[3]["tool_call_id"], "a");
+            assert_eq!(req.messages[3]["content"][0]["text"], "[Tool error] none");
+        }
+    }
+
+    #[test]
+    fn tool_search_references_reach_both_providers_as_correlated_results() {
+        let body = json!({
+            "model":"demo", "stream":true,
+            "tools":[
+                {"name":"ToolSearch","input_schema":{"type":"object"}},
+                {"name":"WebSearch","defer_loading":true,"input_schema":{"type":"object"}},
+                {"name":"WebFetch","defer_loading":true,"input_schema":{"type":"object"}}
+            ],
+            "messages":[
+                {"role":"user","content":"Find the reference."},
+                {"role":"assistant","content":[
+                    {"type":"tool_use","id":"a","name":"Status","input":{}},
+                    {"type":"tool_use","id":"b","name":"ToolSearch","input":{}}
+                ]},
+                {"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"b","content":[
+                        {"type":"tool_reference","tool_name":"WebSearch"},
+                        {"type":"tool_reference","tool_name":"WebFetch"}
+                    ]},
+                    {"type":"tool_result","tool_use_id":"a","content":"ready"},
+                    {"type":"text","text":"Tool loaded."}
+                ]}
+            ]
+        });
+        for req in [from_anthropic(&body, &[]).unwrap(), workbuddy_from_anthropic(body, &[]).unwrap()] {
+            assert_eq!(req.tools.len(), 3);
+            assert_eq!(req.messages.len(), 5);
+            assert_eq!(req.messages[2]["role"], "tool");
+            assert_eq!(req.messages[2]["tool_call_id"], "b");
+            assert_eq!(req.messages[2]["content"][0]["text"], "Available tool: WebSearch\nAvailable tool: WebFetch");
+            assert_eq!(req.messages[3]["tool_call_id"], "a");
+            assert_eq!(req.messages[3]["content"][0]["text"], "ready");
+            assert_eq!(req.messages[4]["content"][0]["text"], "Tool loaded.");
+        }
+    }
+
+    #[test]
+    fn tool_search_mixed_result_preserves_order_without_registering_tools() {
+        let body = json!({"model":"demo","messages":[
+            {"role":"user","content":"lookup"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"s","name":"ToolSearch","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"s","content":[
+                {"type":"text","text":"one"},
+                {"type":"tool_reference","tool_name":"mcp__docs__read"},
+                {"type":"tool_reference","tool_name":"  "},
+                {"type":"tool_reference"},
+                {"type":"text","text":"two"}
+            ]}]}
+        ]});
+        let req = from_anthropic(&body, &[]).unwrap();
+        assert!(req.tools.is_empty());
+        assert_eq!(req.messages[2]["content"][0]["text"], "one\nAvailable tool: mcp__docs__read\ntwo");
+    }
+
+    #[test]
     fn anthropic_tool_schema_is_serialized_exactly_once() {
         let schema = json!({"type":"object","properties":{"city":{"type":"string"}}});
         let request = json!({
@@ -699,6 +857,10 @@ mod tests {
         assert_eq!(req.tools[1]["function"]["parameters"], json!({"type":"object"}));
         assert_eq!(req.tool_choice.as_deref(), Some("lookup"));
         assert_eq!(req.messages[1]["tool_calls"][0]["id"], "c1");
+        assert_eq!(req.messages[1]["tool_calls"][0]["function"], json!({
+            "name":"lookup","arguments":r#"{"number":42}"#
+        }));
+        assert!(req.messages[1]["tool_calls"][0].get("function_call").is_none());
         assert_eq!(req.messages[2]["tool_call_id"], "c1");
         assert_eq!(req.generation_extra["max_tokens"], 160);
     }

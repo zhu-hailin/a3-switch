@@ -29,7 +29,8 @@ pub async fn probe_model(state: RelayState, model: &str) -> Result<ProbeResult, 
         "messages": [{"role": "user", "content": "Reply with only OK."}]
     });
     let started = Instant::now();
-    tokio::time::timeout(Duration::from_secs(45), async {
+    let seconds = 45;
+    tokio::time::timeout(Duration::from_secs(seconds), async {
         let response = anthropic_handler(
             State(state),
             Extension(RequestStarted(started)),
@@ -41,7 +42,7 @@ pub async fn probe_model(state: RelayState, model: &str) -> Result<ProbeResult, 
         read_probe(response, started).await
     })
     .await
-    .map_err(|_| "测速超过 45 秒，已停止。".to_owned())?
+    .map_err(|_| format!("测速超过 {seconds} 秒，已停止。"))?
 }
 
 async fn read_probe(response: Response, started: Instant) -> Result<ProbeResult, String> {

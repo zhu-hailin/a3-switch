@@ -87,6 +87,7 @@ type CreditsProps = {
   provider: string;
   usage: UsageView | null;
   checked?: boolean;
+  deviceChecked?: boolean;
   credits?: number;
   streak?: number;
   busy: boolean;
@@ -96,13 +97,14 @@ type CreditsProps = {
   children?: ReactNode;
 };
 
-export function CreditsPanel({provider, usage, checked, credits, streak, busy, disabled, unavailable, onClaim, children}: CreditsProps) {
+export function CreditsPanel({provider, usage, checked, deviceChecked, credits, streak, busy, disabled, unavailable, onClaim, children}: CreditsProps) {
+  const deviceOnly = deviceChecked === true && checked !== true;
   return (
     <section className="section" data-provider={provider} aria-labelledby="credits-title">
       <div className="section-heading">
         <h2 id="credits-title">额度与签到</h2>
-        <button type="button" className="button" disabled={busy || disabled} onClick={onClaim}>
-          {busy ? "签到中…" : checked ? "补签一次" : "立即签到"}
+        <button type="button" className="button" disabled={busy || disabled || deviceOnly} onClick={onClaim}>
+          {busy ? "签到中…" : deviceOnly ? "今日已签到" : checked ? "补签一次" : "立即签到"}
         </button>
       </div>
       <dl className="settings-list">
@@ -134,6 +136,16 @@ export function CreditsPanel({provider, usage, checked, credits, streak, busy, d
                   </span>
                 )}
                 {streak != null && streak > 0 && <span className="checkin-streak">连续 {streak} 天</span>}
+              </div>
+            ) : deviceOnly ? (
+              <div className="checkin-reward">
+                <span className="checkin-signed">
+                  <svg viewBox="0 0 12 12" width="13" height="13" aria-hidden="true">
+                    <path fill="currentColor" d="M0 5h2v2h2v2h1V7h2V5h2V3h2V1h1v4h-2v2H8v2H6v2H3V9H1V7H0z" />
+                  </svg>
+                  本设备今日已签到
+                </span>
+                {credits != null && credits > 0 && <span className="checkin-streak">明日可领 {credits} 积分</span>}
               </div>
             ) : (
               <span>未签到

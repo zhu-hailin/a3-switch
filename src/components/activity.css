@@ -104,6 +104,11 @@
 [data-phase="idle"] .pixel-aerial { fill: currentColor; }
 [data-phase="waiting"] .pixel-flight { animation: packet 1.25s steps(18) infinite; }
 [data-phase="output"] .pixel-flight { animation: packet .8s steps(18) infinite reverse; }
+[data-phase="output"] .pixel-packet {
+  transform-box: fill-box;
+  transform-origin: center;
+  transform: scaleX(-1);
+}
 [data-phase="output"] .pixel-caret { animation: typing .95s steps(3) infinite; }
 [data-phase="output"] .pixel-bot { animation: bounce-bot .64s steps(2) infinite alternate; }
 [data-phase="waiting"] .pixel-stars { animation: spark .9s steps(2) infinite alternate; }

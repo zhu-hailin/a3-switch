@@ -1,3 +1,4 @@
+import { Interactions } from "./components/Interactions";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useUsage, useWorkbuddyCredits } from "./useCredits";
 import { RefreshCw } from "lucide-react";
@@ -22,6 +23,7 @@ import {
   workbuddySetAuth,
   workbuddyStatus,
   workbuddyAuthorize,
+  workbuddyLogin,
   type AppConfig,
   type AppInfo,
   type CredentialInfo,
@@ -36,6 +38,7 @@ import { ModelList, type ModelSelection } from "./components/ModelList";
 import { ProviderPage } from "./components/ProviderPage";
 import { SettingsPage, type Theme } from "./components/SettingsPage";
 import { Sidebar, isSettingsPage } from "./components/Sidebar";
+import { CloudAccounts } from "./components/CloudAccounts";
 import { UpdatePage, useUpdates } from "./components/UpdatePage";
 import { WorkBuddyPage } from "./components/WorkBuddyPage";
 import {
@@ -50,6 +53,7 @@ import {
 } from "./demo";
 
 const previewThemeKey = "a3switch.preview.theme";
+const noModels: ModelInfo[] = [];
 
 function readPreviewTheme(): Theme {
   try {
@@ -65,13 +69,14 @@ function message(error: unknown) {
   return "操作失败";
 }
 
-export type CheckinView = { checkedIn: boolean; credits: number; streakDays?: number; enable: boolean };
+export type CheckinView = { checkedIn: boolean; didCheckedIn: boolean; credits: number; streakDays?: number; enable: boolean };
 export type UsageView = { updatedAt?: number; stale?: boolean; balance: number | null; quota: number | null };
 
 /** Trae returns snake_case payloads; read them defensively. */
 function parseCheckin(raw: Record<string, unknown>): CheckinView {
   return {
     checkedIn: raw.checked_in === true,
+    didCheckedIn: raw.did_checked_in === true,
     credits: Number(raw.credits ?? 0),
     streakDays: Number(raw.streak_days ?? raw.consecutive_days ?? 0),
     enable: raw.enable !== false,
@@ -100,7 +105,9 @@ export default function App() {
   const [credential, setCredential] = useState<CredentialInfo | null>(
     demo ? demoCredential : null
   );
-  const [models, setModels] = useState<ModelInfo[]>(demo ? demoModels : []);
+  const [models, setModels] = useState<ModelInfo[]>(
+    demo ? demoModels : []
+  );
   const [current, setCurrent] = useState(() => {
     const hash = window.location.hash.replace(/^#/, "");
     return hash || "overview";
@@ -152,6 +159,7 @@ export default function App() {
 
   /** Keep the hash in step so a view can be linked and reloaded. */
   const open = useCallback((target: string) => {
+    if (target === current) return;
     if (isSettingsPage(target) && !isSettingsPage(current)) returnTo.current = current;
     setCurrent(target);
     try {
@@ -279,6 +287,34 @@ export default function App() {
     }
   };
 
+  const refreshAfterTraeChange = async () => {
+    traeBalance.reset();
+    try {
+      setCredential(await credentialInfo());
+    } catch {
+      setCredential(null);
+    }
+    void loadTraeCheckin();
+    void listModels(true).then(setModels).catch(() => undefined);
+    await refresh();
+  };
+
+  /** Browser login issues both accessToken and refreshToken so renewal can work. */
+  const loginWorkbuddy = async () => {
+    setBusy("login");
+    setError(null);
+    try {
+      await workbuddyLogin();
+      wbCredits.reset();
+      await Promise.all([loadWorkbuddy(true), refresh()]);
+    } catch (e) {
+      setError(message(e));
+      throw e;
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const savePrefs = async (patch: Partial<RelayPrefs>) => {
     setBusy("prefs");
     setError(null);
@@ -343,7 +379,10 @@ export default function App() {
           await checkinNow();
           void traeBalance.refresh();
         } catch (e) {
-          setError("自动签到开启，但本次签到失败：" + message(e));
+          const detail = message(e);
+          if (!detail.includes("已经签到")) {
+            setError("自动签到开启，但本次签到失败：" + detail);
+          }
         }
         await loadTraeCheckin();
       }
@@ -417,17 +456,33 @@ export default function App() {
     }
   }
 
-  const provider = config?.providers.find((p) => p.id === current) ?? null;
-  const providers = config?.providers ?? [];
-  const page = isSettingsPage(current) ? current : provider?.id ?? "overview";
+  const details = current.endsWith("/interactions");
+  const providers = useMemo(() => config?.providers ?? [], [config]);
+  const provider = providers.find((p) => p.id === current.split("/")[0]) ?? null;
+  const page = current === "cloud" || isSettingsPage(current) ? current : provider?.id ?? "overview";
+  const modelsByProvider = useMemo(() => {
+    const grouped: Record<string, ModelInfo[]> = {};
+    for (const item of providers) grouped[item.id] = [];
+    for (const model of allModels) {
+      (grouped[model.provider] ??= []).push(model);
+    }
+    return grouped;
+  }, [allModels, providers]);
+  const modelCounts = useMemo(
+    () => Object.fromEntries(
+      providers.map((item) => [item.id, modelsByProvider[item.id]?.length ?? 0])
+    ),
+    [providers, modelsByProvider]
+  );
   const providerList = provider && (
-    <ModelList models={provider.id === "workbuddy" ? wbModels : models}
+    <ModelList models={modelsByProvider[provider.id] ?? noModels}
       providers={providers} running={!!status?.running} onManage={open} />
   );
 
   return (
     <div className="shell">
       <Sidebar
+        key={isSettingsPage(page) ? "settings" : "main"}
         providers={providers}
         current={page}
         onSelect={open}
@@ -436,10 +491,20 @@ export default function App() {
       />
 
       <main className="workspace">
-        <div className="workspace-scroll" key={page}>
+        <div className="workspace-scroll" key={current}>
           {error && <div className="notice" role="alert">{error}</div>}
           {!ready ? (
             <p className="empty" role="status">正在读取本机状态…</p>
+          ) : page === "cloud" ? (
+            <CloudAccounts
+              onWorkbuddyChanged={async () => {
+                wbCredits.reset();
+                await Promise.all([loadWorkbuddy(true), refresh()]);
+              }}
+              onTraeChanged={refreshAfterTraeChange}
+            />
+          ) : details && provider ? (
+            <Interactions provider={provider.id} onBack={() => open(provider.id)} />
           ) : page === "models" ? (
             <div className="page-content model-settings">
               <header className="page-heading">
@@ -486,20 +551,23 @@ export default function App() {
               onClaimed={() => wbCredits.sync(true)}
               modelList={providerList}
               busy={busy}
+              onDetails={() => open(provider.id + "/interactions")}
               onToggleEnabled={(enabled) => void setProviderEnabled(provider.id, enabled)}
               onToggleCheckin={(autoCheckin) =>
                 void setProviderCheckin(provider.id, autoCheckin)
               }
               onReconnect={loadWorkbuddy}
               onSaveAuth={saveWorkbuddyAuth}
+              onLogin={loginWorkbuddy}
             />
-          ) : provider ? (
+          ) : provider && provider.id === "trae" ? (
             <ProviderPage
               provider={provider}
               credential={credential}
               modelList={providerList}
               status={status}
               busy={busy}
+              onDetails={() => open(provider.id + "/interactions")}
               onToggleEnabled={(enabled) => void setProviderEnabled(provider.id, enabled)}
               onToggleCheckin={(autoCheckin) =>
                 void setProviderCheckin(provider.id, autoCheckin)
@@ -513,11 +581,12 @@ export default function App() {
             <OverviewPage
               status={status}
               config={config}
-              modelCounts={{ trae: models.length, workbuddy: wbModels.length }}
+              modelCounts={modelCounts}
               busy={busy}
               onToggleRelay={() => void toggleRelay()}
               wb={wb}
               onAuthorize={() => void authorizeWorkbuddy()}
+              onLogin={() => void loginWorkbuddy().catch(() => {})}
               onCreateKey={createAccessKey}
               onDeleteKey={deleteAccessKey}
               onOpenProvider={open}

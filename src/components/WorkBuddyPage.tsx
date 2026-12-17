@@ -11,9 +11,10 @@ import { ProviderActivity } from "./ProviderActivity";
 import { AccountPanel, CreditsPanel } from "./AccountCredits";
 import { demoCheckin } from "../demo";
 import type { UsageView } from "../App";
-import { ProviderMark } from "./icons";
+import { ProviderMark, providerName } from "./icons";
 
 type Props = {
+  onDetails: () => void;
   provider: ProviderConfig;
   status: RelayStatus | null;
   wb: WorkBuddyStatus | null;
@@ -31,6 +32,7 @@ type Props = {
     uid?: string;
     domain?: string;
   }) => Promise<void>;
+  onLogin: () => Promise<void>;
 };
 
 /**
@@ -49,10 +51,12 @@ export function WorkBuddyPage({
   onClaimed,
   modelList,
   busy,
+  onDetails,
   onToggleEnabled,
   onToggleCheckin,
   onSaveAuth,
   onReconnect,
+  onLogin,
 }: Props) {
   const running = status?.running ?? false;
   const configured = wb?.configured ?? false;
@@ -67,7 +71,7 @@ export function WorkBuddyPage({
   const [checkinNote, setCheckinNote] = useState("");
   const lastCheckin = checkin?.outcome;
   const checked = checkin?.checkedIn;
-  const [mode, setMode] = useState<"authorize" | "manual" | null>(null);
+  const [mode, setMode] = useState<"authorize" | "login" | "manual" | null>(null);
   const expired = /HTTP (401|403)|已过期/.test(wb?.failure ?? "");
   const canAuthorize = !!(configured || wb?.savedAuth);
   const connected = configured && !wb?.failure && provider.enabled;
@@ -98,6 +102,22 @@ export function WorkBuddyPage({
     }
   };
 
+  const login = async () => {
+    setMode("login");
+    setSaving(true);
+    setFailure("");
+    try {
+      await onLogin();
+      setAccessToken("");
+      setRefreshToken("");
+    } catch (error) {
+      setFailure(String(error instanceof Error ? error.message : error));
+    } finally {
+      setSaving(false);
+      setMode(null);
+    }
+  };
+
   const claim = async () => {
     setCheckinBusy(true);
     setCheckinNote("");
@@ -117,7 +137,7 @@ export function WorkBuddyPage({
       <header className="page-heading">
         <div className="page-title">
           <ProviderMark id={provider.id} size={30} />
-          <h1>{provider.name}</h1>
+          <h1>{providerName(provider)}</h1>
         </div>
         <div className="page-switches">
           <label className="switch-field">
@@ -144,7 +164,7 @@ export function WorkBuddyPage({
           </label>
         </div>
       </header>
-      <ProviderActivity provider={provider.id} enabled={provider.enabled}
+      <ProviderActivity onDetails={onDetails} provider={provider.id} enabled={provider.enabled}
         running={running} connected={connected} />
       </div>
 
@@ -155,11 +175,20 @@ export function WorkBuddyPage({
         source={configured ? (wb?.encrypted ? "本机加密凭据" : "本机凭据文件") : "—"}
         gateway={wb?.baseUrl}
         status={status}
-        action={!connected && canAuthorize && (
-          <button type="button" className="button button-primary" disabled={saving || !running || busy === "authorize"}
-            onClick={() => void submit("authorize")}>{mode === "authorize" ? "验证中…" : "一键授权"}</button>
+        action={!connected && (
+          <div className="section-actions">
+            <button type="button" className="button button-primary" disabled={saving}
+              onClick={() => void login()}>{mode === "login" ? "等待登录…" : "登录 WorkBuddy"}</button>
+            {canAuthorize && (
+              <button type="button" className="button" disabled={saving || !running || busy === "authorize"}
+                onClick={() => void submit("authorize")}>{mode === "authorize" ? "验证中…" : "一键授权"}</button>
+            )}
+          </div>
         )}
       >
+        {mode === "login" && (
+          <p className="muted">请在浏览器中完成 WorkBuddy 登录；成功后会自动接入并开启自动续期。</p>
+        )}
         {!connected && canAuthorize && !running && <p className="muted">请先在总览启动转接服务。</p>}
         {wb?.warning && <p className="notice is-bad" role="alert">{wb.warning}</p>}
         {failure && <p className="notice is-bad" role="alert">{failure}</p>}

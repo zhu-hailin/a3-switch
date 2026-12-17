@@ -1,4 +1,5 @@
 mod access;
+pub mod history;
 pub mod activity;
 pub mod auth;
 pub mod config;

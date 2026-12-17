@@ -392,7 +392,10 @@ fn split_provider(model: &str) -> (Option<&'static str>, &str) {
 }
 
 pub fn model_id(name: &str, provider: &str) -> String {
-    let label = if provider == "workbuddy" { "WorkBuddy" } else { "Trae" };
+    let label = match provider {
+        "workbuddy" => "WorkBuddy",
+        _ => "Trae",
+    };
     format!("{name}（{label}）")
 }
 
@@ -430,6 +433,7 @@ async fn route_chat<'a>(
         Ok(_) => return Err(ApiError::bad_request("请求体须为 JSON 对象。")),
         Err(_) => return Err(ApiError::bad_request("请求体不是有效 JSON。")),
     };
+    let bytes = raw_body.len();
     drop(raw_body);
     let requested = body.get("model").and_then(Value::as_str).unwrap_or("").trim();
     let stripped = convert::strip_context_suffix(requested);
@@ -440,15 +444,17 @@ async fn route_chat<'a>(
         return Err(ApiError::bad_request("需要 model 字段。"));
     }
     check_hint(hint, split_provider(&model).0)?;
+    let client_model = requested.to_owned();
     body["model"] = Value::String(model);
     let workbuddy = if hint == Some("workbuddy") {
         Some(state.workbuddy().await?)
     } else {
-        if !state.provider_enabled("trae").await {
-            return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Trae 供应商未启用。"));
-        }
         None
     };
+    // A bare id still routes to Trae, so only check Trae when WorkBuddy did not claim it.
+    if workbuddy.is_none() && !state.provider_enabled("trae").await {
+        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Trae 供应商未启用。"));
+    }
     let provider = if workbuddy.is_some() { "workbuddy" } else { "trae" };
     let agent = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
     let source = if agent.contains("harness") || agent.contains("dsh-desktop") {
@@ -462,7 +468,9 @@ async fn route_chat<'a>(
     } else {
         "OpenAI 兼容客户端"
     };
-    let activity = state.activity.start(provider, body["model"].as_str().unwrap(), source);
+    let mut activity = state.activity.start(provider, body["model"].as_str().unwrap(), source);
+    activity.trace.request(&body, bytes, &client_model, uri.path().ends_with("/messages"));
+    activity.publish();
     let setting = match &state.managed_keys {
         Some(config) => config.reasoning_effort().await,
         None => Effort::Auto,
@@ -479,21 +487,23 @@ async fn models_handler(State(state): State<RelayState>, headers: HeaderMap) -> 
         provider_models(&state, "trae", true),
         provider_models(&state, "workbuddy", state.workbuddy.is_some()),
     );
-    let data = match (trae, wb) {
-        (Ok(mut rows), Ok(more)) => {
-            rows.extend(more);
-            rows
+    let mut data = Vec::new();
+    let mut first_error = None;
+    for (label, result) in [("trae", trae), ("workbuddy", wb)] {
+        match result {
+            Ok(mut rows) => data.append(&mut rows),
+            Err(e) => {
+                super::log::write(&format!("{label} catalog failed status={}", e.status));
+                first_error.get_or_insert(e);
+            }
         }
-        (Err(e), Ok(rows)) if !rows.is_empty() => {
-            super::log::write(&format!("trae catalog failed status={}", e.status));
-            rows
+    }
+    // 一个上游挂了不该拖垮其他供应商；只有全部失败才把错误抛给客户端。
+    if data.is_empty() {
+        if let Some(e) = first_error {
+            return e.into_response();
         }
-        (Ok(rows), Err(e)) if !rows.is_empty() => {
-            super::log::write(&format!("workbuddy catalog failed status={}", e.status));
-            rows
-        }
-        (Err(e), _) | (_, Err(e)) => return e.into_response(),
-    };
+    }
     axum::Json(json!({"object":"list", "data":data})).into_response()
 }
 
@@ -894,6 +904,17 @@ enum StreamEvent {
 }
 
 impl StreamEvent {
+    fn record(&self, activity: &mut Pending) {
+        match self {
+            Self::Text(text) => activity.trace.text(text),
+            Self::Reasoning(_) => activity.trace.thought(),
+            Self::ToolCalls(parts) => {
+                for part in parts { activity.trace.tool(part); }
+            }
+        }
+        activity.progress(self.units());
+    }
+
     // Approximate four ASCII characters or one CJK character per token.
     fn units(&self) -> u64 {
         let count = |s: &str| s.chars().map(|c| if c.is_ascii() { 1u64 } else { 4 }).sum::<u64>();
@@ -905,6 +926,7 @@ impl StreamEvent {
 }
 
 fn record_outcome(activity: &mut Pending, result: &StreamResult, outcome: &Result<(), ApiError>) {
+    activity.trace.outcome(result.usage.get("prompt_tokens").and_then(Value::as_u64), result.raw_finish.as_deref());
     match outcome {
         Ok(()) => activity.complete(result.usage.get("completion_tokens").and_then(Value::as_u64)),
         Err(e) => activity.fail(e),
@@ -981,7 +1003,7 @@ fn chunk(model: &str, request_id: &str, delta: Value, finish: Option<&str>, usag
 }
 
 fn record_effort(
-    activity: &Pending, provider: &str, model: &str, requested: Effort, applied: Option<&'static str>,
+    activity: &mut Pending, provider: &str, model: &str, requested: Effort, applied: Option<&'static str>,
 ) {
     activity.resolved(model, applied);
     if requested != Effort::Auto {
@@ -1031,7 +1053,7 @@ async fn openai_handler(
     let model = reply_id.unwrap_or(model);
     let mut extra = convert::openai_gateway_extra(&body);
     drop(body);
-    record_effort(&activity, "trae", &config_name, effort, level);
+    record_effort(&mut activity, "trae", &config_name, effort, level);
     if let Some(value) = level {
         extra.insert("reasoning_effort_level".into(), json!(value));
     }
@@ -1042,12 +1064,15 @@ async fn openai_handler(
         config_source,
         extra,
     );
+    activity.trace.converted();
     let credential_started = Instant::now();
     let cred = match state.store.get().await {
         Ok(c) => c,
         Err(e) => return failed(&mut activity, ApiError::from(e)),
     };
     timing.credential_wait = credential_started.elapsed();
+    activity.trace.sending();
+    activity.publish();
     let (response, upstream_timing) = match state
         .gateway
         .stream_chat(upstream, &cred.token, &cred.user_id)
@@ -1056,6 +1081,8 @@ async fn openai_handler(
         Ok(r) => r,
         Err(e) => return failed(&mut activity, ApiError::from(e)),
     };
+    activity.trace.headers(upstream_timing.request_bytes, upstream_timing.sent_at);
+    activity.publish();
 
     if stream {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1065,7 +1092,7 @@ async fn openai_handler(
             let mut result = StreamResult::new();
             let mut sent_role = false;
             let outcome = collect_stream(response, &mut result, |event| {
-                activity.progress(event.units());
+                event.record(&mut activity);
                 let mut delta = match event {
                     StreamEvent::Text(t) => json!({"content": t}),
                     StreamEvent::Reasoning(r) => json!({"reasoning_content": r}),
@@ -1087,6 +1114,7 @@ async fn openai_handler(
                 Ok(()) => {
                     let finish =
                         normalize_finish_reason(&result.finish, !result.tool_parts.is_empty()).openai;
+                    activity.trace.client(finish);
                     let usage = if result.usage.is_empty() {
                         None
                     } else {
@@ -1115,7 +1143,7 @@ async fn openai_handler(
 
     let mut result = StreamResult::new();
     let outcome = collect_stream(response, &mut result, |event| {
-        activity.progress(event.units());
+        event.record(&mut activity);
         Ok(())
     }).await;
     timing.log("openai", &request_id, &wire_name, &upstream_timing, &result);
@@ -1130,11 +1158,13 @@ async fn openai_handler(
         message.insert("reasoning_content".into(), json!(result.reasoning_parts.join("")));
     }
     let calls = convert::aggregate_tool_calls(&result.tool_parts);
+    activity.trace.aggregated_ids(&calls);
     let has_tool_calls = !calls.is_empty();
     if has_tool_calls {
         message.insert("tool_calls".into(), Value::Array(calls));
     }
     let finish = normalize_finish_reason(&result.finish, has_tool_calls).openai;
+    activity.trace.client(finish);
     result.log_trae_done("openai", "response done:", &request_id, !has_tool_calls);
     let mut completion = json!({
         "id": request_id,
@@ -1181,6 +1211,21 @@ fn normalize_finish_reason(finish: &str, has_tool_calls: bool) -> FinishReasons 
     }
 }
 
+// Claude Code may append a system reminder after the tool results.
+fn latest_tool_results(body: &Value) -> (usize, usize) {
+    let Some(turn) = body.get("messages").and_then(Value::as_array)
+        .and_then(|messages| messages.iter().rev().find(|m| m["role"] != "system"))
+        .filter(|m| m["role"] == "user")
+    else {
+        return (0, 0);
+    };
+    turn["content"].as_array().into_iter().flatten()
+        .filter(|b| b["type"] == "tool_result")
+        .fold((0, 0), |(total, failed), b| {
+            (total + 1, failed + usize::from(b["is_error"] == true))
+        })
+}
+
 async fn anthropic_handler(
     State(state): State<RelayState>,
     Extension(RequestStarted(started)): Extension<RequestStarted>,
@@ -1199,8 +1244,9 @@ async fn anthropic_handler(
     // Record the shape of every turn. Without this a failure only reaches the
     // user as "disconnected", and the cause (size, tool count, model) is lost.
     let request_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
+    let (results, errors) = latest_tool_results(&body);
     super::log::write(&format!(
-        "anthropic/trae enter body={}KB tools={} msgs={} stream={} model={} request_id={request_id}",
+        "anthropic/trae enter body={}KB tools={} msgs={} stream={} model={} request_id={request_id} tool_results={results} tool_errors={errors}",
         timing.input_bytes / 1024,
         body.get("tools").and_then(|t| t.as_array()).map(|a| a.len()).unwrap_or(0),
         body.get("messages").and_then(|m| m.as_array()).map(|a| a.len()).unwrap_or(0),
@@ -1233,7 +1279,7 @@ async fn anthropic_handler(
     };
     timing.catalog_wait += catalog_started.elapsed();
     let mut extra = req.generation_extra;
-    record_effort(&activity, "trae", &config_name, effort, level);
+    record_effort(&mut activity, "trae", &config_name, effort, level);
     if let Some(value) = level {
         extra.insert("reasoning_effort_level".into(), json!(value));
     }
@@ -1252,12 +1298,15 @@ async fn anthropic_handler(
         config_source,
         extra,
     );
+    activity.trace.converted();
     let credential_started = Instant::now();
     let cred = match state.store.get().await {
         Ok(c) => c,
         Err(e) => return failed(&mut activity, ApiError::from(e)),
     };
     timing.credential_wait = credential_started.elapsed();
+    activity.trace.sending();
+    activity.publish();
     let (response, upstream_timing) = match state
         .gateway
         .stream_chat(upstream, &cred.token, &cred.user_id)
@@ -1271,6 +1320,8 @@ async fn anthropic_handler(
             return failed(&mut activity, ApiError::from(e));
         }
     };
+    activity.trace.headers(upstream_timing.request_bytes, upstream_timing.sent_at);
+    activity.publish();
     let model_name = reply_id.unwrap_or(req.model);
 
     if req.stream {
@@ -1280,8 +1331,12 @@ async fn anthropic_handler(
             streamer.start(&request_id, &model_name);
             let mut result = StreamResult::new();
             let outcome = collect_stream(response, &mut result, |event| {
-                activity.progress(event.units());
-                streamer.on_event(event)
+                event.record(&mut activity);
+                streamer.on_event(event)?;
+                for (slot, id) in streamer.generated_ids.drain(..) {
+                    activity.trace.generated_id(slot, &id);
+                }
+                Ok(())
             }).await;
             record_outcome(&mut activity, &result, &outcome);
             if let Err(e) = outcome {
@@ -1299,6 +1354,7 @@ async fn anthropic_handler(
                 return;
             }
             let (delta_sent, stop_sent) = streamer.finish(&result);
+            activity.trace.client(normalize_finish_reason(&result.finish, !streamer.tool_blocks.is_empty()).anthropic);
             result.log_trae_done(
                 "anthropic",
                 &format!("stream done: delta_sent={delta_sent} stop_sent={stop_sent}"),
@@ -1312,7 +1368,7 @@ async fn anthropic_handler(
 
     let mut result = StreamResult::new();
     let outcome = collect_stream(response, &mut result, |event| {
-        activity.progress(event.units());
+        event.record(&mut activity);
         Ok(())
     }).await;
     timing.log("anthropic", &request_id, &wire_name, &upstream_timing, &result);
@@ -1326,6 +1382,7 @@ async fn anthropic_handler(
         content.push(json!({"type": "text", "text": text}));
     }
     let calls = convert::aggregate_tool_calls(&result.tool_parts);
+    activity.trace.aggregated_ids(&calls);
     for call in &calls {
         let arguments_str = call
             .get("function")
@@ -1348,6 +1405,7 @@ async fn anthropic_handler(
     let output_tokens = result.usage.get("completion_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
     let has_tool_calls = !calls.is_empty();
     let finish = normalize_finish_reason(&result.finish, has_tool_calls).anthropic;
+    activity.trace.client(finish);
     result.log_trae_done("anthropic", "response done:", &request_id, !has_tool_calls);
     (
         StatusCode::OK,
@@ -1380,6 +1438,7 @@ struct AnthropicStreamer {
     block_index: u32,
     tool_blocks: std::collections::HashMap<u32, u32>,
     tool_pending: std::collections::HashMap<u32, ToolFragment>,
+    generated_ids: Vec<(u32, String)>,
 }
 
 impl AnthropicStreamer {
@@ -1392,6 +1451,7 @@ impl AnthropicStreamer {
             block_index: 0,
             tool_blocks: std::collections::HashMap::new(),
             tool_pending: std::collections::HashMap::new(),
+            generated_ids: Vec::new(),
         }
     }
 
@@ -1543,17 +1603,20 @@ impl AnthropicStreamer {
                     let index = self.block_index;
                     self.block_index += 1;
                     self.tool_blocks.insert(slot, index);
+                    let id = if id.is_empty() {
+                        let generated = format!("toolu_{}", uuid::Uuid::new_v4().simple());
+                        self.generated_ids.push((slot, generated.clone()));
+                        generated
+                    } else {
+                        id.to_owned()
+                    };
                     self.emit(
                         "content_block_start",
                         json!({
                             "type": "content_block_start", "index": index,
                             "content_block": {
                                 "type": "tool_use",
-                                "id": if id.is_empty() {
-                                    format!("toolu_{}", uuid::Uuid::new_v4().simple())
-                                } else {
-                                    id.to_owned()
-                                },
+                                "id": id,
                                 "name": fragment.name,
                                 "input": {}
                             }
@@ -1624,11 +1687,16 @@ async fn wb_openai_response(
     let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
 
     let level = wb.apply_effort(&mut body, effort).await;
-    record_effort(&activity, "workbuddy", body["model"].as_str().unwrap(), effort, level);
-    let response = match wb.stream_chat(body).await {
+    record_effort(&mut activity, "workbuddy", body["model"].as_str().unwrap(), effort, level);
+    activity.trace.converted();
+    activity.trace.sending();
+    activity.publish();
+    let (response, bytes, sent) = match wb.stream_chat(body).await {
         Ok(r) => r,
         Err(e) => return failed(&mut activity, ApiError::upstream(e.to_string())),
     };
+    activity.trace.headers(bytes, sent);
+    activity.publish();
 
     if stream {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1638,7 +1706,7 @@ async fn wb_openai_response(
             let mut result = StreamResult::new();
             let mut sent_role = false;
             let outcome = collect_openai_stream(response, &mut result, |event| {
-                activity.progress(event.units());
+                event.record(&mut activity);
                 let mut delta = match event {
                     StreamEvent::Text(t) => json!({"content": t}),
                     StreamEvent::Reasoning(r) => json!({"reasoning_content": r}),
@@ -1663,6 +1731,7 @@ async fn wb_openai_response(
                     } else {
                         result.finish.as_str()
                     };
+                    activity.trace.client(finish);
                     let usage = if result.usage.is_empty() {
                         None
                     } else {
@@ -1683,7 +1752,7 @@ async fn wb_openai_response(
 
     let mut result = StreamResult::new();
     let outcome = collect_openai_stream(response, &mut result, |event| {
-        activity.progress(event.units());
+        event.record(&mut activity);
         Ok(())
     }).await;
     record_outcome(&mut activity, &result, &outcome);
@@ -1698,10 +1767,12 @@ async fn wb_openai_response(
     }
     let mut finish = result.finish.clone();
     let calls = convert::aggregate_tool_calls(&result.tool_parts);
+    activity.trace.aggregated_ids(&calls);
     if !calls.is_empty() {
         message.insert("tool_calls".into(), Value::Array(calls));
         finish = "tool_calls".into();
     }
+    activity.trace.client(&finish);
     let mut completion = json!({
         "id": request_id,
         "object": "chat.completion",
@@ -1745,11 +1816,16 @@ async fn wb_anthropic_response(
     }
     let mut upstream = workbuddy::chat_body(&req.model, req.messages, extra);
     let level = wb.apply_effort(&mut upstream, effort).await;
-    record_effort(&activity, "workbuddy", &req.model, effort, level);
-    let response = match wb.stream_chat(upstream).await {
+    record_effort(&mut activity, "workbuddy", &req.model, effort, level);
+    activity.trace.converted();
+    activity.trace.sending();
+    activity.publish();
+    let (response, bytes, sent) = match wb.stream_chat(upstream).await {
         Ok(r) => r,
         Err(e) => return failed(&mut activity, ApiError::upstream(e.to_string())),
     };
+    activity.trace.headers(bytes, sent);
+    activity.publish();
     let request_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
     let model_name = reply_id.unwrap_or(req.model);
 
@@ -1760,13 +1836,18 @@ async fn wb_anthropic_response(
             streamer.start(&request_id, &model_name);
             let mut result = StreamResult::new();
             let outcome = collect_openai_stream(response, &mut result, |event| {
-                activity.progress(event.units());
-                streamer.on_event(event)
+                event.record(&mut activity);
+                streamer.on_event(event)?;
+                for (slot, id) in streamer.generated_ids.drain(..) {
+                    activity.trace.generated_id(slot, &id);
+                }
+                Ok(())
             }).await;
             record_outcome(&mut activity, &result, &outcome);
             match outcome {
                 Ok(()) => {
                     streamer.finish(&result);
+                    activity.trace.client(normalize_finish_reason(&result.finish, !streamer.tool_blocks.is_empty()).anthropic);
                 }
                 Err(error) => streamer.error(error),
             }
@@ -1776,7 +1857,7 @@ async fn wb_anthropic_response(
 
     let mut result = StreamResult::new();
     let outcome = collect_openai_stream(response, &mut result, |event| {
-        activity.progress(event.units());
+        event.record(&mut activity);
         Ok(())
     }).await;
     record_outcome(&mut activity, &result, &outcome);
@@ -1789,6 +1870,7 @@ async fn wb_anthropic_response(
         content.push(json!({"type": "text", "text": text}));
     }
     let calls = convert::aggregate_tool_calls(&result.tool_parts);
+    activity.trace.aggregated_ids(&calls);
     for call in &calls {
         let arguments_str = call
             .get("function")
@@ -1807,6 +1889,7 @@ async fn wb_anthropic_response(
     if content.is_empty() {
         content.push(json!({"type": "text", "text": ""}));
     }
+    activity.trace.client(normalize_finish_reason(&result.finish, !calls.is_empty()).anthropic);
     let input_tokens = result.usage.get("prompt_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
     let output_tokens = result.usage.get("completion_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
     (
@@ -2100,6 +2183,19 @@ mod tests {
         std::fs::remove_dir(dir).unwrap();
     }
 
+    #[test]
+    fn tool_result_counts_exclude_history_and_skip_trailing_system_reminders() {
+        let mut body = json!({"messages":[
+            {"role":"user","content":[{"type":"tool_result","is_error":true}]},
+            {"role":"assistant","content":[]},
+            {"role":"user","content":[{"type":"tool_result","is_error":true},{"type":"tool_result"},{"type":"text"}]},
+            {"role":"system","content":"reminder"}
+        ]});
+        assert_eq!(latest_tool_results(&body), (2, 1));
+        body["messages"][2]["content"] = json!("continue");
+        assert_eq!(latest_tool_results(&body), (0, 0));
+    }
+
     #[tokio::test]
     async fn effort_reaches_trae_for_claude_code_and_openai_after_alias_resolution() {
         let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
@@ -2187,6 +2283,13 @@ mod tests {
         assert_eq!(stats["inputTokens"], 12);
         assert_eq!(stats["outputTokens"], 2);
         assert!(stats["firstTextMs"].is_number());
+        let id = json!(activity.history.list("trae"))[0]["id"].as_u64().unwrap();
+        let detail = json!(activity.history.detail("trae", id));
+        assert_eq!(detail["input"], 12);
+        assert_eq!(detail["fragments"], 1);
+        assert_eq!(detail["raw"], "stop");
+        assert!(detail["first"].is_number() && detail["headers"].is_number());
+        assert_eq!(detail["row"]["tokens"], 2);
         assert_eq!(json!(activity.snapshot(None).await)["requests"], json!([]));
         upstream.abort();
     }
@@ -2211,6 +2314,7 @@ mod tests {
         let update = state.activity.snapshot(started["revision"].as_u64());
         let cleared = tokio::time::timeout(Duration::from_secs(1), update).await.unwrap();
         assert_eq!(json!(cleared)["requests"], json!([]));
+        assert!(json!(state.activity.history.list("trae"))[0]["error"].as_str().unwrap().contains("取消"));
     }
 
     #[tokio::test]
@@ -2324,6 +2428,11 @@ mod tests {
             let stats = &snapshot["stats"]["workbuddy"];
             assert_eq!(stats["success"], index + 1);
             assert_eq!(stats["last"]["tokens"], 19);
+            let detail = json!(state.activity.history.detail("workbuddy",stats["last"]["id"].as_u64().unwrap()));
+            assert_eq!(detail["stream"], stream);
+            assert_eq!(detail["row"]["tokens"],19);
+            assert_eq!(detail["parts"][1]["text"],"ok");
+            assert!(detail["upstream"].as_u64().unwrap()>0);
             assert_eq!(stats["last"]["estimated"], false);
             assert!(stats["last"]["first_ms"].is_number());
         }

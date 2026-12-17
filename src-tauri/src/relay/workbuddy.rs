@@ -15,8 +15,9 @@
 //! `normalize` and `sanitize_text` exist for exactly those reasons — they are
 //! load-bearing, not defensive decoration.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -25,10 +26,21 @@ use tokio::sync::Mutex;
 use super::{effort::Effort, gateway::ModelInfo, wb_session};
 
 const CN_CHAT: &str = "https://copilot.tencent.com";
+const CN_AUTH: &str = "https://www.workbuddy.cn";
+const CN_AUTH_ORIGIN: &str = "https://www.workbuddy.cn";
 const CN_ORIGIN: &str = "https://www.codebuddy.cn";
 const GLOBAL_CHAT: &str = "https://www.workbuddy.ai";
 const DEFAULT_VERSION: &str = "5.7.6";
 const AUTH_FILE_NAME: &str = "workbuddy-auth.json";
+const CLOUD_ACCOUNTS_FILE: &str = "workbuddy-cloud-accounts.json";
+const LOGIN_PLATFORM: &str = "workbuddy";
+const LOGIN_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+const LOGIN_PENDING_CODE: i64 = 11217;
+const ACCOUNT_PENDING_CODE: i64 = 12151;
+const RENEW_WINDOW_SECONDS: i64 = 10 * 24 * 60 * 60;
+const RENEW_RETRY_SECONDS: i64 = 3600;
+const CLOUD_USAGE_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkBuddyError {
@@ -68,6 +80,253 @@ impl WorkBuddyAuth {
     fn global(&self) -> bool {
         self.domain.trim().to_ascii_lowercase().ends_with("workbuddy.ai")
     }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginSession {
+    pub state: String,
+    pub auth_url: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct LoginResult {
+    pub auth: WorkBuddyAuth,
+    pub nickname: String,
+    pub avatar_url: String,
+}
+
+struct LoginAccountInfo {
+    uid: String,
+    enterprise_id: String,
+    nickname: String,
+    avatar_url: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct CloudAccount {
+    uid: String,
+    nickname: String,
+    alias: String,
+    avatar_url: String,
+    added_at: String,
+    auth: WorkBuddyAuth,
+    last_error: Option<String>,
+    retry_after: Option<i64>,
+}
+
+impl Default for CloudAccount {
+    fn default() -> Self {
+        Self {
+            uid: String::new(),
+            nickname: String::new(),
+            alias: String::new(),
+            avatar_url: String::new(),
+            added_at: String::new(),
+            auth: WorkBuddyAuth::default(),
+            last_error: None,
+            retry_after: None,
+        }
+    }
+}
+
+fn default_auto_renew() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct CloudAccountsFile {
+    version: u32,
+    active_uid: Option<String>,
+    #[serde(default = "default_auto_renew")]
+    auto_renew: bool,
+    accounts: Vec<CloudAccount>,
+}
+
+impl Default for CloudAccountsFile {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            active_uid: None,
+            auto_renew: true,
+            accounts: Vec::new(),
+        }
+    }
+}
+
+impl CloudAccountsFile {
+    fn upsert(
+        &mut self,
+        uid: &str,
+        auth: &WorkBuddyAuth,
+        nickname: Option<&str>,
+        avatar_url: Option<&str>,
+    ) {
+        let nickname = nickname.map(str::trim).filter(|text| !text.is_empty());
+        let avatar_url = avatar_url.map(str::trim).filter(|text| !text.is_empty());
+        if let Some(entry) = self.accounts.iter_mut().find(|entry| entry.uid == uid) {
+            entry.auth = auth.clone();
+            if let Some(nickname) = nickname {
+                entry.nickname = nickname.to_string();
+            }
+            if let Some(avatar_url) = avatar_url {
+                entry.avatar_url = avatar_url.to_string();
+            }
+            if entry.nickname.trim().is_empty() {
+                entry.nickname = default_nickname(uid);
+            }
+            entry.last_error = None;
+            entry.retry_after = None;
+        } else {
+            self.accounts.push(CloudAccount {
+                uid: uid.to_string(),
+                nickname: nickname.map(str::to_string).unwrap_or_else(|| default_nickname(uid)),
+                alias: String::new(),
+                avatar_url: avatar_url.unwrap_or("").to_string(),
+                added_at: chrono::Utc::now().to_rfc3339(),
+                auth: auth.clone(),
+                last_error: None,
+                retry_after: None,
+            });
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudAccountView {
+    pub uid: String,
+    pub nickname: String,
+    pub avatar_url: String,
+    pub added_at: String,
+    pub expires_at: Option<String>,
+    pub refreshable: bool,
+    pub active: bool,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudAccountsView {
+    pub active_uid: Option<String>,
+    pub auto_renew: bool,
+    pub accounts: Vec<CloudAccountView>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudAccountUsage {
+    pub uid: String,
+    pub balance: Option<f64>,
+    pub quota: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedCloudUsage {
+    balance: Option<f64>,
+    quota: Option<f64>,
+    fetched_at: Instant,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudCheckinResult {
+    pub uid: String,
+    pub outcome: Option<CheckinOutcome>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudCheckinReport {
+    pub active_uid: Option<String>,
+    pub results: Vec<CloudCheckinResult>,
+}
+
+fn renew_due(token: &str, now: i64) -> bool {
+    wb_session::due_within(token, now, RENEW_WINDOW_SECONDS)
+}
+
+fn account_key(auth: &WorkBuddyAuth) -> String {
+    let uid = auth.uid.trim();
+    if uid.is_empty() { "local".to_string() } else { uid.to_string() }
+}
+
+fn default_nickname(uid: &str) -> String {
+    if uid.trim().is_empty() || uid == "local" {
+        return "当前账号".to_string();
+    }
+    let short: String = uid.chars().take(8).collect();
+    format!("账号 {short}")
+}
+
+fn expiry_iso(token: &str) -> Option<String> {
+    wb_session::expiry(token)
+        .and_then(|exp| chrono::DateTime::from_timestamp(exp, 0))
+        .map(|date| date.to_rfc3339())
+}
+
+fn response_code(payload: &Value) -> Option<i64> {
+    payload.get("code").and_then(|value| {
+        value
+            .as_i64()
+            .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+    })
+}
+
+fn token_value(data: &Value) -> String {
+    ["accessToken", "access_token", "token"]
+        .iter()
+        .find_map(|key| data.get(*key).and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn refresh_value(data: &Value) -> String {
+    ["refreshToken", "refresh_token"]
+        .iter()
+        .find_map(|key| data.get(*key).and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn domain_value(data: &Value) -> String {
+    data.get("domain")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn text_value(data: &Value, keys: &[&str]) -> String {
+    keys.iter()
+        .find_map(|key| data.get(*key).and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn profile_text(data: &Value, keys: &[&str]) -> String {
+    for key in keys {
+        let Some(value) = data.get(*key) else { continue };
+        let text = if let Some(text) = value.as_str() {
+            text.trim()
+        } else if let Some(text) = value.get("text").and_then(Value::as_str) {
+            text.trim()
+        } else if let Some(text) = value.get("value").and_then(Value::as_str) {
+            text.trim()
+        } else {
+            ""
+        };
+        if !text.is_empty() {
+            return text.to_string();
+        }
+    }
+    String::new()
 }
 
 /// Where the credential file lives. `WB_AUTH_FILE` wins; otherwise the app
@@ -241,6 +500,9 @@ pub struct WorkBuddy {
     encrypted: bool,
     warning: Mutex<Option<String>>,
     previous: Option<PathBuf>,
+    cloud_path: PathBuf,
+    cloud: Mutex<CloudAccountsFile>,
+    cloud_usage_cache: Mutex<HashMap<String, CachedCloudUsage>>,
     http: reqwest::Client,
     version: String,
     models: Mutex<Option<Vec<ModelInfo>>>,
@@ -255,6 +517,9 @@ impl WorkBuddy {
             auth: Mutex::new(WorkBuddyAuth::default()),
             path: PathBuf::new(),
             encrypted: false, warning: Mutex::new(None), previous: None,
+            cloud_path: PathBuf::new(),
+            cloud: Mutex::new(CloudAccountsFile::default()),
+            cloud_usage_cache: Mutex::new(HashMap::new()),
             http: reqwest::Client::new(),
             version: DEFAULT_VERSION.into(),
             models: Mutex::new(None),
@@ -286,22 +551,73 @@ impl WorkBuddy {
         if encrypted && !protected && auth.is_usable() {
             warning = wb_session::save(&path, &auth, true).err();
         }
+        let cloud_path = config_dir.join(CLOUD_ACCOUNTS_FILE);
+        let mut cloud_loaded = true;
+        let cloud = if cloud_path.exists() {
+            match wb_session::load_json::<CloudAccountsFile>(&cloud_path) {
+                Ok((file, _)) => file,
+                Err(error) => {
+                    cloud_loaded = false;
+                    if warning.is_none() {
+                        warning = Some(error);
+                    }
+                    CloudAccountsFile::default()
+                }
+            }
+        } else {
+            CloudAccountsFile::default()
+        };
         let version = std::env::var("WB_CLIENT_VERSION")
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| DEFAULT_VERSION.to_string());
-        Self {
+        let client = Self {
             account: tokio::sync::RwLock::new(()),
             auth: Mutex::new(auth),
             path, encrypted, previous, warning: Mutex::new(warning),
+            cloud_path, cloud: Mutex::new(cloud),
+            cloud_usage_cache: Mutex::new(HashMap::new()),
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(30))
                 .build()
                 .unwrap_or_default(),
             version,
             models: Mutex::new(None),
+        };
+        if cloud_loaded {
+            client.sync_active_cloud_account_on_startup();
         }
+        client
+    }
+
+    fn sync_active_cloud_account_on_startup(&self) {
+        let Ok(mut cloud) = self.cloud.try_lock() else { return };
+        let auth = match self.auth.try_lock() {
+            Ok(auth) => auth.clone(),
+            Err(_) => return,
+        };
+        if !auth.is_usable() {
+            return;
+        }
+        let key = account_key(&auth);
+        cloud.upsert(&key, &auth, None, None);
+        cloud.active_uid = Some(key);
+        if let Err(error) = self.write_cloud(&cloud) {
+            // Keep the loaded credential usable; surface the vault problem on next store.
+            if let Ok(mut warning) = self.warning.try_lock() {
+                if warning.is_none() {
+                    *warning = Some(error);
+                }
+            }
+        }
+    }
+
+    fn write_cloud(&self, cloud: &CloudAccountsFile) -> Result<(), String> {
+        if self.cloud_path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        wb_session::save_json(&self.cloud_path, cloud, cfg!(windows))
     }
 
     pub fn has_saved_auth(&self) -> bool {
@@ -329,6 +645,673 @@ impl WorkBuddy {
 
     pub async fn warning(&self) -> Option<String> { self.warning.lock().await.clone() }
 
+    /// Headers shared by the WorkBuddy web-login endpoints.
+    fn login_headers(
+        &self,
+        with_auth: bool,
+        token: Option<&str>,
+        uid: &str,
+        enterprise_id: &str,
+        domain: &str,
+    ) -> Vec<(String, String)> {
+        let mut headers = vec![
+            ("Accept".to_string(), "application/json, text/plain, */*".to_string()),
+            ("X-Requested-With".to_string(), "XMLHttpRequest".to_string()),
+            ("Origin".to_string(), CN_AUTH_ORIGIN.to_string()),
+            ("Referer".to_string(), format!("{CN_AUTH_ORIGIN}/")),
+            ("User-Agent".to_string(), self.user_agent()),
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("X-IDE-Type".to_string(), "WorkBuddy".to_string()),
+            ("X-IDE-Name".to_string(), "WorkBuddy".to_string()),
+            ("X-IDE-Version".to_string(), self.version.clone()),
+            ("X-Product".to_string(), "SaaS".to_string()),
+        ];
+        if !domain.trim().is_empty() {
+            headers.push(("X-Domain".to_string(), domain.trim().to_string()));
+        }
+        if with_auth {
+            if let Some(token) = token.map(str::trim).filter(|value| !value.is_empty()) {
+                headers.push(("Authorization".to_string(), format!("Bearer {token}")));
+            }
+        } else {
+            headers.push(("X-No-Authorization".to_string(), "true".to_string()));
+        }
+        if uid.trim().is_empty() {
+            headers.push(("X-No-User-Id".to_string(), "true".to_string()));
+        } else {
+            headers.push(("X-User-Id".to_string(), uid.trim().to_string()));
+        }
+        if enterprise_id.trim().is_empty() {
+            headers.push(("X-No-Enterprise-Id".to_string(), "true".to_string()));
+            headers.push(("X-No-Tenant-Id".to_string(), "true".to_string()));
+        } else {
+            headers.push(("X-Enterprise-Id".to_string(), enterprise_id.trim().to_string()));
+            headers.push(("X-Tenant-Id".to_string(), enterprise_id.trim().to_string()));
+        }
+        headers.push(("X-No-Department-Info".to_string(), "true".to_string()));
+        headers
+    }
+
+    /// Ask WorkBuddy for a fresh browser-login state and URL. The caller opens
+    /// the URL and then polls [`Self::complete_login`] for the issued token pair.
+    pub async fn begin_login(&self) -> Result<LoginSession, WorkBuddyError> {
+        self.begin_login_at(CN_AUTH).await
+    }
+
+    async fn begin_login_at(&self, base: &str) -> Result<LoginSession, WorkBuddyError> {
+        let url = format!("{base}/v2/plugin/auth/state?platform={LOGIN_PLATFORM}");
+        let mut request = self
+            .http
+            .post(url)
+            .timeout(Duration::from_secs(25))
+            .json(&json!({}));
+        for (name, value) in self.login_headers(false, None, "", "", "www.workbuddy.cn") {
+            request = request.header(name, value);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
+        let status = response.status().as_u16();
+        let payload: Value = response.json().await.unwrap_or_else(|_| json!({}));
+        let data = payload.get("data").cloned().unwrap_or(Value::Null);
+        let state = data.get("state").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let auth_url = data.get("authUrl").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if status >= 400 || state.is_empty() || auth_url.is_empty() {
+            let message = payload
+                .get("msg")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or("WorkBuddy 登录服务未返回登录地址。");
+            return Err(WorkBuddyError::Other(format!("无法发起 WorkBuddy 登录：{message}")));
+        }
+        Ok(LoginSession { state, auth_url })
+    }
+
+    /// Wait for the browser login to finish and turn the issued token pair into
+    /// a saved-compatible credential. Polling gives up after five minutes.
+    pub async fn complete_login(&self, state: &str) -> Result<LoginResult, WorkBuddyError> {
+        self.complete_login_at(CN_AUTH, state).await
+    }
+
+    async fn complete_login_at(&self, base: &str, state: &str) -> Result<LoginResult, WorkBuddyError> {
+        let state = state.trim();
+        if state.is_empty()
+            || !state.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+        {
+            return Err(WorkBuddyError::Other("WorkBuddy 登录状态无效，请重新点击登录。".into()));
+        }
+        let token_url = format!("{base}/v2/plugin/auth/token?state={state}");
+        let deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
+        let auth_data: Value = loop {
+            let mut request = self.http.get(&token_url).timeout(Duration::from_secs(20));
+            for (name, value) in self.login_headers(false, None, "", "", "www.workbuddy.cn") {
+                request = request.header(name, value);
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
+            let status = response.status().as_u16();
+            let payload: Value = response.json().await.unwrap_or_else(|_| json!({}));
+            let code = response_code(&payload);
+            if code == Some(LOGIN_PENDING_CODE) {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(WorkBuddyError::Other("WorkBuddy 登录超时，请重新点击登录。".into()));
+                }
+                tokio::time::sleep(LOGIN_POLL_INTERVAL).await;
+                continue;
+            }
+            if status >= 400 || code != Some(0) {
+                let message = payload
+                    .get("msg")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or("WorkBuddy 登录失败。");
+                let code = code.map(|value| value.to_string()).unwrap_or_else(|| status.to_string());
+                return Err(WorkBuddyError::Other(format!("WorkBuddy 登录失败（code {code}）：{message}")));
+            }
+            let data = payload.get("data").cloned().unwrap_or(Value::Null);
+            if token_value(&data).is_empty() {
+                return Err(WorkBuddyError::Other("WorkBuddy 登录响应缺少 accessToken。".into()));
+            }
+            break data;
+        };
+
+        let access_token = token_value(&auth_data);
+        let refresh_token = refresh_value(&auth_data);
+        if refresh_token.is_empty() {
+            return Err(WorkBuddyError::Other(
+                "WorkBuddy 登录响应缺少 refreshToken，无法开启自动续期。".into(),
+            ));
+        }
+        let domain = {
+            let value = domain_value(&auth_data);
+            if value.is_empty() { "www.workbuddy.cn".to_string() } else { value }
+        };
+        let mut uid = text_value(&auth_data, &["uid"]);
+        let mut enterprise_id = text_value(&auth_data, &["enterpriseId", "enterprise_id"]);
+        let info = self.fetch_login_account(base, &access_token, &domain).await?;
+        if !info.uid.is_empty() {
+            uid = info.uid.clone();
+        }
+        if !info.enterprise_id.is_empty() {
+            enterprise_id = info.enterprise_id;
+        }
+        let nickname = if info.nickname.is_empty() {
+            default_nickname(&uid)
+        } else {
+            info.nickname
+        };
+        Ok(LoginResult {
+            auth: WorkBuddyAuth { access_token, refresh_token, uid, enterprise_id, domain },
+            nickname,
+            avatar_url: info.avatar_url,
+        })
+    }
+
+    async fn fetch_login_account(
+        &self,
+        base: &str,
+        token: &str,
+        domain: &str,
+    ) -> Result<LoginAccountInfo, WorkBuddyError> {
+        let url = format!("{base}/v2/plugin/account");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let mut request = self.http.get(&url).timeout(Duration::from_secs(20));
+            for (name, value) in self.login_headers(true, Some(token), "", "", domain) {
+                request = request.header(name, value);
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
+            let status = response.status().as_u16();
+            let payload: Value = response.json().await.unwrap_or_else(|_| json!({}));
+            let code = response_code(&payload);
+            if code == Some(ACCOUNT_PENDING_CODE) {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(WorkBuddyError::Other("读取 WorkBuddy 账号信息超时。".into()));
+                }
+                tokio::time::sleep(LOGIN_POLL_INTERVAL).await;
+                continue;
+            }
+            if status >= 400 || code != Some(0) {
+                let message = payload
+                    .get("msg")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or("读取 WorkBuddy 账号信息失败。");
+                return Err(WorkBuddyError::Other(format!("已登录，但账号信息读取失败：{message}")));
+            }
+            let data = payload.get("data").cloned().unwrap_or(Value::Null);
+            let mut source = &data;
+            let mut uid = text_value(&data, &["uid"]);
+            let mut enterprise_id = text_value(&data, &["enterpriseId", "enterprise_id"]);
+            if uid.is_empty() {
+                if let Some(first) = data
+                    .get("accounts")
+                    .and_then(Value::as_array)
+                    .and_then(|rows| rows.first())
+                {
+                    source = first;
+                    uid = text_value(first, &["uid"]);
+                    let first_enterprise = text_value(first, &["enterpriseId", "enterprise_id"]);
+                    if !first_enterprise.is_empty() {
+                        enterprise_id = first_enterprise;
+                    }
+                }
+            }
+            if uid.is_empty() {
+                return Err(WorkBuddyError::Other("WorkBuddy 登录响应缺少账号 uid。".into()));
+            }
+            let nickname = profile_text(source, &["nickname", "name", "nickName"]);
+            let avatar_url = profile_text(source, &["avatarUrl", "avatar_url", "avatar"]);
+            return Ok(LoginAccountInfo { uid, enterprise_id, nickname, avatar_url });
+        }
+    }
+
+    /// Add or update an account in the cloud vault without touching the active login.
+    pub async fn add_cloud_account(&self, login: &LoginResult) -> Result<(), WorkBuddyError> {
+        let key = account_key(&login.auth);
+        let mut cloud = self.cloud.lock().await;
+        cloud.upsert(&key, &login.auth, Some(&login.nickname), Some(&login.avatar_url));
+        self.write_cloud(&cloud).map_err(WorkBuddyError::Other)?;
+        drop(cloud);
+        self.invalidate_cloud_usage(&key).await;
+        Ok(())
+    }
+
+    pub async fn cloud_accounts(&self) -> Result<CloudAccountsView, WorkBuddyError> {
+        let live = self.auth.lock().await.clone();
+        let live_uid = if live.is_usable() { Some(account_key(&live)) } else { None };
+        let cloud = self.cloud.lock().await.clone();
+        let active_uid = live_uid.clone().or(cloud.active_uid);
+        let mut accounts = Vec::with_capacity(cloud.accounts.len() + 1);
+        let mut saw_live = false;
+        for entry in &cloud.accounts {
+            let is_active = live_uid.as_deref() == Some(entry.uid.as_str());
+            let auth = if is_active { &live } else { &entry.auth };
+            if is_active {
+                saw_live = true;
+            }
+            let alias = entry.alias.trim();
+            let official = entry.nickname.trim();
+            let nickname = if !alias.is_empty() {
+                alias.to_string()
+            } else if official.is_empty() {
+                default_nickname(&entry.uid)
+            } else {
+                official.to_string()
+            };
+            accounts.push(CloudAccountView {
+                uid: entry.uid.clone(),
+                nickname,
+                avatar_url: entry.avatar_url.clone(),
+                added_at: entry.added_at.clone(),
+                expires_at: expiry_iso(&auth.access_token),
+                refreshable: auth.is_usable()
+                    && !auth.refresh_token.trim().is_empty()
+                    && auth.refresh_token != "PASTE_REFRESH_TOKEN",
+                active: is_active,
+                last_error: entry.last_error.clone(),
+            });
+        }
+        if let Some(uid) = &live_uid {
+            if !saw_live {
+                accounts.push(CloudAccountView {
+                    uid: uid.clone(),
+                    nickname: default_nickname(uid),
+                    avatar_url: String::new(),
+                    added_at: String::new(),
+                    expires_at: expiry_iso(&live.access_token),
+                    refreshable: live.is_usable()
+                        && !live.refresh_token.trim().is_empty()
+                        && live.refresh_token != "PASTE_REFRESH_TOKEN",
+                    active: true,
+                    last_error: None,
+                });
+            }
+        }
+        accounts.sort_by_key(|account| !account.active);
+        Ok(CloudAccountsView { active_uid, auto_renew: cloud.auto_renew, accounts })
+    }
+
+    /// Set a local-only display name for a cloud account. An empty name clears
+    /// the alias and falls back to the nickname reported by WorkBuddy.
+    pub async fn rename_cloud_account(
+        &self,
+        uid: &str,
+        name: &str,
+    ) -> Result<CloudAccountsView, WorkBuddyError> {
+        let uid = uid.trim();
+        let alias: String = name.trim().chars().take(32).collect();
+        {
+            let mut cloud = self.cloud.lock().await;
+            let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == uid) else {
+                return Err(WorkBuddyError::Other("找不到该账号。".into()));
+            };
+            entry.alias = alias;
+            self.write_cloud(&cloud).map_err(WorkBuddyError::Other)?;
+        }
+        self.cloud_accounts().await
+    }
+
+    pub async fn set_cloud_auto_renew(&self, enabled: bool) -> Result<CloudAccountsView, WorkBuddyError> {
+        {
+            let mut cloud = self.cloud.lock().await;
+            cloud.auto_renew = enabled;
+            self.write_cloud(&cloud).map_err(WorkBuddyError::Other)?;
+        }
+        self.cloud_accounts().await
+    }
+
+    async fn cloud_targets(&self) -> (Option<String>, Vec<(String, WorkBuddyAuth, bool)>) {
+        let live = self.auth.lock().await.clone();
+        let live_uid = if live.is_usable() { Some(account_key(&live)) } else { None };
+        let cloud = self.cloud.lock().await.clone();
+        let mut targets: Vec<(String, WorkBuddyAuth, bool)> = cloud
+            .accounts
+            .iter()
+            .filter_map(|entry| {
+                let active = live_uid.as_deref() == Some(entry.uid.as_str());
+                let auth = if active { live.clone() } else { entry.auth.clone() };
+                if !auth.is_usable() {
+                    return None;
+                }
+                Some((entry.uid.clone(), auth, active))
+            })
+            .collect();
+        if let Some(uid) = &live_uid {
+            if !targets.iter().any(|(existing, _, _)| existing == uid) {
+                targets.push((uid.clone(), live.clone(), true));
+            }
+        }
+        (live_uid, targets)
+    }
+
+    pub async fn cloud_usages(&self, force: bool) -> Vec<CloudAccountUsage> {
+        let (_, targets) = self.cloud_targets().await;
+        let now = Instant::now();
+        let mut results = Vec::with_capacity(targets.len());
+        let mut cached_hits: HashMap<String, CachedCloudUsage> = if force {
+            HashMap::new()
+        } else {
+            let cache = self.cloud_usage_cache.lock().await;
+            targets
+                .iter()
+                .filter_map(|(uid, _, _)| {
+                    cache
+                        .get(uid)
+                        .filter(|entry| now.duration_since(entry.fetched_at) < CLOUD_USAGE_TTL)
+                        .map(|entry| (uid.clone(), entry.clone()))
+                })
+                .collect()
+        };
+        for (uid, auth, active) in targets {
+            if let Some(hit) = cached_hits.remove(&uid) {
+                results.push(CloudAccountUsage {
+                    uid,
+                    balance: hit.balance,
+                    quota: hit.quota,
+                });
+                continue;
+            }
+            let summary = tokio::time::timeout(
+                Duration::from_secs(15),
+                self.cloud_usage_for(&uid, &auth, active),
+            )
+            .await
+            .ok()
+            .and_then(|result| result.ok());
+            let entry = CachedCloudUsage {
+                balance: summary.as_ref().map(|item| item.balance),
+                quota: summary.as_ref().and_then(|item| item.quota),
+                fetched_at: Instant::now(),
+            };
+            self.cloud_usage_cache.lock().await.insert(uid.clone(), entry.clone());
+            results.push(CloudAccountUsage {
+                uid,
+                balance: entry.balance,
+                quota: entry.quota,
+            });
+        }
+        let live_uids: std::collections::HashSet<String> =
+            results.iter().map(|item| item.uid.clone()).collect();
+        self.cloud_usage_cache
+            .lock()
+            .await
+            .retain(|uid, _| live_uids.contains(uid));
+        results
+    }
+
+    async fn invalidate_cloud_usage(&self, uid: &str) {
+        self.cloud_usage_cache.lock().await.remove(uid);
+    }
+
+    pub async fn cloud_checkin_all(&self) -> CloudCheckinReport {
+        let (active_uid, targets) = self.cloud_targets().await;
+        let work = targets.into_iter().map(|(uid, auth, active)| async move {
+            let result = tokio::time::timeout(Duration::from_secs(20), async {
+                if active {
+                    self.claim_checkin().await
+                } else {
+                    self.cloud_checkin_for(&uid, &auth).await
+                }
+            })
+            .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(_) => Err(WorkBuddyError::Other("签到超时".into())),
+            };
+            match result {
+                Ok(outcome) => CloudCheckinResult { uid, outcome: Some(outcome), error: None },
+                Err(error) => CloudCheckinResult {
+                    uid,
+                    outcome: None,
+                    error: Some(error.to_string()),
+                },
+            }
+        });
+        let results = futures_util::future::join_all(work).await;
+        {
+            let mut cache = self.cloud_usage_cache.lock().await;
+            for result in &results {
+                if result.outcome.is_some() {
+                    cache.remove(&result.uid);
+                }
+            }
+        }
+        CloudCheckinReport { active_uid, results }
+    }
+
+    async fn cloud_checkin_for(
+        &self,
+        uid: &str,
+        auth: &WorkBuddyAuth,
+    ) -> Result<CheckinOutcome, WorkBuddyError> {
+        let payload = self
+            .cloud_billing_for(uid, auth, "/billing/meter/daily-checkin")
+            .await?;
+        CheckinOutcome::from_payload(&payload)
+    }
+
+    async fn replace_cloud_auth(&self, uid: &str, previous: &WorkBuddyAuth, next: &WorkBuddyAuth) {
+        let mut cloud = self.cloud.lock().await;
+        if let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == uid) {
+            if entry.auth.refresh_token == previous.refresh_token {
+                entry.auth = next.clone();
+                entry.last_error = None;
+                entry.retry_after = None;
+                let _ = self.write_cloud(&cloud);
+            }
+        }
+    }
+
+    async fn cloud_billing_for(
+        &self,
+        uid: &str,
+        auth: &WorkBuddyAuth,
+        path: &str,
+    ) -> Result<Value, WorkBuddyError> {
+        let url = format!("{}{}", self.chat_base_for(auth), path);
+        let attempt = |auth: &WorkBuddyAuth| {
+            let client = self.http.clone();
+            let url = url.clone();
+            let headers = self.headers_for(auth);
+            async move {
+                let mut request = client.post(&url).timeout(Duration::from_secs(15));
+                for (name, value) in headers {
+                    request = request.header(name, value);
+                }
+                request.json(&json!({})).send().await
+            }
+        };
+        let response = attempt(auth)
+            .await
+            .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
+        let status = response.status().as_u16();
+        let response = if status == 401 || status == 403 {
+            let next = self.refresh_auth(auth).await?;
+            self.replace_cloud_auth(uid, auth, &next).await;
+            attempt(&next)
+                .await
+                .map_err(|e| WorkBuddyError::Transport(e.to_string()))?
+        } else {
+            response
+        };
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap_or_default();
+        let payload: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
+        let code = payload.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
+        if status >= 400 && code != 10001 {
+            return Err(WorkBuddyError::Http {
+                status,
+                body: text.chars().take(300).collect(),
+            });
+        }
+        Ok(payload)
+    }
+
+    async fn cloud_usage_for(
+        &self,
+        uid: &str,
+        auth: &WorkBuddyAuth,
+        active: bool,
+    ) -> Result<CreditSummary, WorkBuddyError> {
+        if active {
+            return self.usage().await;
+        }
+        let payload = self
+            .cloud_billing_for(uid, auth, "/billing/meter/get-user-resource-summary")
+            .await?;
+        credit_summary(&payload)
+            .ok_or_else(|| WorkBuddyError::Other("暂时无法读取 WorkBuddy 积分。".into()))
+    }
+
+    /// Flush the active login into the vault, then return the selected account's
+    /// credential after refreshing it if needed. The caller still validates and
+    /// installs it through `store_auth`, so a failed switch leaves the active login intact.
+    pub async fn prepare_cloud_switch(&self, uid: &str) -> Result<WorkBuddyAuth, WorkBuddyError> {
+        let uid = uid.trim();
+        if uid.is_empty() {
+            return Err(WorkBuddyError::Other("账号标识不能为空。".into()));
+        }
+        let current = self.auth.lock().await.clone();
+        let target = {
+            let mut cloud = self.cloud.lock().await;
+            if current.is_usable() {
+                let current_key = account_key(&current);
+                cloud.upsert(&current_key, &current, None, None);
+            }
+            let target = cloud
+                .accounts
+                .iter()
+                .find(|entry| entry.uid == uid)
+                .cloned()
+                .ok_or_else(|| WorkBuddyError::Other("找不到该账号，请重新登录后再切换。".into()))?;
+            self.write_cloud(&cloud).map_err(WorkBuddyError::Other)?;
+            target
+        };
+        let mut auth = target.auth;
+        if !auth.is_usable()
+            || auth.refresh_token.trim().is_empty()
+            || auth.refresh_token == "PASTE_REFRESH_TOKEN"
+        {
+            let message = "该账号授权不完整，请重新登录。";
+            self.mark_cloud_error(uid, message).await;
+            return Err(WorkBuddyError::Other(message.into()));
+        }
+        if renew_due(&auth.access_token, chrono::Utc::now().timestamp()) {
+            match self.refresh_auth(&auth).await {
+                Ok(next) => {
+                    auth = next;
+                    let mut cloud = self.cloud.lock().await;
+                    if let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == uid) {
+                        entry.auth = auth.clone();
+                        entry.last_error = None;
+                        entry.retry_after = None;
+                    }
+                    self.write_cloud(&cloud).map_err(WorkBuddyError::Other)?;
+                }
+                Err(error) => {
+                    let message = format!("账号授权已失效，请重新登录：{error}");
+                    self.mark_cloud_error(uid, &message).await;
+                    return Err(WorkBuddyError::Other(message));
+                }
+            }
+        }
+        Ok(auth)
+    }
+
+    pub async fn mark_cloud_error(&self, uid: &str, message: &str) {
+        let mut cloud = self.cloud.lock().await;
+        if let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == uid.trim()) {
+            entry.last_error = Some(message.to_string());
+            entry.retry_after = Some(chrono::Utc::now().timestamp() + 600);
+            let _ = self.write_cloud(&cloud);
+        }
+    }
+
+    pub async fn remove_cloud_account(&self, uid: &str) -> Result<CloudAccountsView, WorkBuddyError> {
+        let uid = uid.trim();
+        let live = self.auth.lock().await.clone();
+        let live_uid = if live.is_usable() { Some(account_key(&live)) } else { None };
+        {
+            let mut cloud = self.cloud.lock().await;
+            if live_uid.as_deref() == Some(uid)
+                || (live_uid.is_none() && cloud.active_uid.as_deref() == Some(uid))
+            {
+                return Err(WorkBuddyError::Other(
+                    "当前使用的账号不能删除，请先切换到其他账号。".into(),
+                ));
+            }
+            let before = cloud.accounts.len();
+            cloud.accounts.retain(|entry| entry.uid != uid);
+            if cloud.accounts.len() == before {
+                return Err(WorkBuddyError::Other("找不到该账号。".into()));
+            }
+            if cloud.active_uid.as_deref() == Some(uid) {
+                cloud.active_uid = live_uid.clone();
+            }
+            self.write_cloud(&cloud).map_err(WorkBuddyError::Other)?;
+        }
+        self.invalidate_cloud_usage(uid).await;
+        self.cloud_accounts().await
+    }
+
+    /// Keep pre-logged-in cloud accounts fresh while they wait in the vault.
+    pub async fn renew_cloud_if_due(&self) {
+        if self.cloud_path.as_os_str().is_empty() {
+            return;
+        }
+        let now = chrono::Utc::now().timestamp();
+        let candidates: Vec<CloudAccount> = {
+            let cloud = self.cloud.lock().await;
+            if !cloud.auto_renew {
+                return;
+            }
+            cloud
+                .accounts
+                .iter()
+                .filter(|entry| cloud.active_uid.as_deref() != Some(entry.uid.as_str()))
+                .filter(|entry| entry.retry_after.map_or(true, |retry_at| now >= retry_at))
+                .filter(|entry| {
+                    entry.auth.is_usable()
+                        && !entry.auth.refresh_token.trim().is_empty()
+                        && entry.auth.refresh_token != "PASTE_REFRESH_TOKEN"
+                        && renew_due(&entry.auth.access_token, now)
+                })
+                .cloned()
+                .collect()
+        };
+        for account in candidates {
+            let stale_refresh = account.auth.refresh_token.clone();
+            match self.refresh_auth(&account.auth).await {
+                Ok(next) => {
+                    let mut cloud = self.cloud.lock().await;
+                    if let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == account.uid) {
+                        if entry.auth.refresh_token == stale_refresh {
+                            entry.auth = next;
+                            entry.last_error = None;
+                            entry.retry_after = None;
+                            let _ = self.write_cloud(&cloud);
+                        }
+                    }
+                }
+                Err(error) => {
+                    let mut cloud = self.cloud.lock().await;
+                    if let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == account.uid) {
+                        entry.last_error = Some(format!("自动续期未完成：{error}"));
+                        entry.retry_after = Some(chrono::Utc::now().timestamp() + RENEW_RETRY_SECONDS);
+                        let _ = self.write_cloud(&cloud);
+                    }
+                }
+            }
+        }
+    }
+
     pub async fn session_info(&self) -> (Option<String>, bool) {
         let auth = self.auth.lock().await;
         let expires_at = wb_session::expiry(&auth.access_token)
@@ -340,9 +1323,13 @@ impl WorkBuddy {
 
     pub async fn renew_if_due(&self) {
         let _account = self.account.read().await;
+        let auto_renew = self.cloud.lock().await.auto_renew;
+        if !auto_renew {
+            return;
+        }
         let auth = self.auth.lock().await;
         if !auth.is_usable() || auth.refresh_token.is_empty()
-            || !wb_session::due(&auth.access_token, chrono::Utc::now().timestamp()) { return; }
+            || !renew_due(&auth.access_token, chrono::Utc::now().timestamp()) { return; }
         let stale = auth.access_token.clone();
         drop(auth);
         if let Err(e) = self.refresh(&stale).await {
@@ -365,6 +1352,17 @@ impl WorkBuddy {
     /// whether the token was accepted — an unusable token is rejected here
     /// rather than surfacing later as an opaque upstream 401.
     pub async fn store_auth(&self, auth: WorkBuddyAuth) -> Result<(), WorkBuddyError> {
+        self.store_auth_profile(auth, None, None).await
+    }
+
+    /// Same as [`Self::store_auth`], carrying optional profile fields for a new
+    /// active account while preserving existing cloud-account metadata.
+    pub async fn store_auth_profile(
+        &self,
+        auth: WorkBuddyAuth,
+        nickname: Option<&str>,
+        avatar_url: Option<&str>,
+    ) -> Result<(), WorkBuddyError> {
         if !auth.is_usable() {
             return Err(WorkBuddyError::Other("accessToken 不能为空。".into()));
         }
@@ -377,8 +1375,10 @@ impl WorkBuddy {
         let candidate = Self {
             account: tokio::sync::RwLock::new(()),
             auth: Mutex::new(auth), path: PathBuf::new(), encrypted: false,
-            warning: Mutex::new(None), previous: None, http: self.http.clone(),
-            version: self.version.clone(), models: Mutex::new(None),
+            warning: Mutex::new(None), previous: None,
+            cloud_path: PathBuf::new(), cloud: Mutex::new(CloudAccountsFile::default()),
+            cloud_usage_cache: Mutex::new(HashMap::new()),
+            http: self.http.clone(), version: self.version.clone(), models: Mutex::new(None),
         };
         let verified = candidate.models(true).await?;
         let auth = candidate.auth.into_inner();
@@ -386,10 +1386,24 @@ impl WorkBuddy {
         // Keep retries of an in-flight request on the same account and gateway.
         let _switch = self.account.write().await;
         let mut current = self.auth.lock().await;
+        let previous = if current.is_usable() { Some(current.clone()) } else { None };
         wb_session::save(&self.path, &auth, self.encrypted).map_err(WorkBuddyError::Other)?;
-        *current = auth;
+        *current = auth.clone();
         *models = Some(verified);
         *self.warning.lock().await = None;
+        let key = account_key(&auth);
+        {
+            let mut cloud = self.cloud.lock().await;
+            if let Some(previous) = previous {
+                let previous_key = account_key(&previous);
+                cloud.upsert(&previous_key, &previous, None, None);
+            }
+            cloud.upsert(&key, &auth, nickname, avatar_url);
+            cloud.active_uid = Some(key);
+            if let Err(error) = self.write_cloud(&cloud) {
+                *self.warning.lock().await = Some(error);
+            }
+        }
         Ok(())
     }
 
@@ -413,24 +1427,28 @@ impl WorkBuddy {
         Self { auth: Mutex::new(auth), ..Self::cached_for_test(vec![]) }
     }
 
-    async fn chat_base(&self) -> String {
+    fn chat_base_for(&self, auth: &WorkBuddyAuth) -> String {
         #[cfg(test)]
-        if let Some(url) = self.auth.lock().await.domain.strip_prefix("http://127.0.0.1:") {
+        if let Some(url) = auth.domain.strip_prefix("http://127.0.0.1:") {
             return format!("http://127.0.0.1:{url}");
         }
-        if self.auth.lock().await.global() {
+        if auth.global() {
             GLOBAL_CHAT.to_string()
         } else {
             CN_CHAT.to_string()
         }
     }
 
+    async fn chat_base(&self) -> String {
+        let auth = self.auth.lock().await;
+        self.chat_base_for(&auth)
+    }
+
     fn user_agent(&self) -> String {
         format!("WorkBuddy/{} Electron/{}", self.version, self.version)
     }
 
-    async fn headers(&self) -> (Vec<(String, String)>, String) {
-        let auth = self.auth.lock().await;
+    fn headers_for(&self, auth: &WorkBuddyAuth) -> Vec<(String, String)> {
         let origin = if auth.global() { GLOBAL_CHAT } else { CN_ORIGIN };
         let mut headers = vec![
             ("Accept".to_string(), "application/json, text/plain, */*".to_string()),
@@ -463,7 +1481,89 @@ impl WorkBuddy {
         } else {
             headers.push(("X-Domain".into(), auth.domain.trim().to_string()));
         }
-        (headers, auth.access_token.clone())
+        headers
+    }
+
+    async fn headers(&self) -> (Vec<(String, String)>, String) {
+        let auth = self.auth.lock().await;
+        (self.headers_for(&auth), auth.access_token.clone())
+    }
+
+    /// Exchange a refresh token for a new token pair without touching any lock.
+    async fn refresh_auth(&self, auth: &WorkBuddyAuth) -> Result<WorkBuddyAuth, WorkBuddyError> {
+        if auth.refresh_token.trim().is_empty() || auth.refresh_token == "PASTE_REFRESH_TOKEN" {
+            return Err(WorkBuddyError::Other(
+                "WorkBuddy access token 已过期，且没有 refreshToken 可续期。".into(),
+            ));
+        }
+        let base = if auth.global() { GLOBAL_CHAT } else { CN_AUTH };
+        #[cfg(test)]
+        let base = if auth.domain.starts_with("http://127.0.0.1:") { &auth.domain } else { base };
+        let origin = if auth.global() { GLOBAL_CHAT } else { CN_AUTH_ORIGIN };
+        let mut request = self
+            .http
+            .post(format!("{base}/v2/plugin/auth/token/refresh"))
+            .timeout(Duration::from_secs(25))
+            .header("Accept", "application/json, text/plain, */*")
+            .header("Content-Type", "application/json")
+            .header("X-Requested-With", "XMLHttpRequest")
+            .header("Origin", origin)
+            .header("Referer", format!("{origin}/"))
+            .header("User-Agent", self.user_agent())
+            .header("Authorization", format!("Bearer {}", auth.access_token))
+            .header("X-Refresh-Token", auth.refresh_token.trim())
+            .header("X-Auth-Refresh-Source", "plugin")
+            .json(&json!({}));
+        if !auth.domain.trim().is_empty() {
+            request = request.header("X-Domain", auth.domain.trim());
+        }
+        if !auth.uid.trim().is_empty() {
+            request = request.header("X-User-Id", auth.uid.trim());
+        } else {
+            request = request.header("X-No-User-Id", "true");
+        }
+        if !auth.enterprise_id.trim().is_empty() {
+            request = request
+                .header("X-Enterprise-Id", auth.enterprise_id.trim())
+                .header("X-Tenant-Id", auth.enterprise_id.trim());
+        } else {
+            request = request
+                .header("X-No-Enterprise-Id", "true")
+                .header("X-No-Tenant-Id", "true");
+        }
+        request = request.header("X-No-Department-Info", "true");
+        let response = request
+            .send()
+            .await
+            .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
+        let status = response.status().as_u16();
+        let payload: Value = response.json().await.unwrap_or_else(|_| json!({}));
+        let message = payload
+            .get("msg")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or("续期失败，请重新验证授权。")
+            .to_string();
+        let data = payload.get("data").cloned().unwrap_or(Value::Null);
+        let data = if data.is_object() { data } else { payload };
+        let token = token_value(&data);
+        if status >= 400 || token.is_empty() {
+            return Err(WorkBuddyError::Http {
+                status,
+                body: message,
+            });
+        }
+        let mut next = auth.clone();
+        next.access_token = token;
+        let rotated = refresh_value(&data);
+        if !rotated.is_empty() {
+            next.refresh_token = rotated;
+        }
+        let domain = domain_value(&data);
+        if !domain.is_empty() {
+            next.domain = domain;
+        }
+        Ok(next)
     }
 
     /// Exchange the refresh token for a new access token.
@@ -476,67 +1576,16 @@ impl WorkBuddy {
         if auth.access_token != stale {
             return Ok(auth.access_token.clone());
         }
-        if auth.refresh_token.trim().is_empty() {
-            return Err(WorkBuddyError::Other(
-                "WorkBuddy access token 已过期，且没有 refreshToken 可续期。".into(),
-            ));
-        }
-        let base = if auth.global() { GLOBAL_CHAT } else { CN_CHAT };
-        #[cfg(test)]
-        let base = if auth.domain.starts_with("http://127.0.0.1:") { &auth.domain } else { base };
-        let origin = if auth.global() { GLOBAL_CHAT } else { CN_ORIGIN };
-        let mut request = self
-            .http
-            .post(format!("{base}/v2/plugin/auth/token/refresh"))
-            .timeout(Duration::from_secs(25))
-            .header("Accept", "application/json, text/plain, */*")
-            .header("X-Requested-With", "XMLHttpRequest")
-            .header("Origin", origin)
-            .header("Referer", format!("{origin}/"))
-            .header("User-Agent", self.user_agent())
-            .header("X-Refresh-Token", auth.refresh_token.trim())
-            .header("X-Auth-Refresh-Source", "workbuddy");
-        if !auth.enterprise_id.trim().is_empty() {
-            request = request.header("X-Enterprise-Id", auth.enterprise_id.trim());
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
-        let status = response.status().as_u16();
-        let payload: Value = response.json().await.unwrap_or_else(|_| json!({}));
-        let data = payload.get("data").cloned().unwrap_or(payload);
-        let token = data
-            .get("accessToken")
-            .or_else(|| data.get("access_token"))
-            .or_else(|| data.get("token"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        if status >= 400 || token.is_empty() {
-            return Err(WorkBuddyError::Http {
-                status,
-                body: "续期失败，请重新验证授权。".into(),
-            });
-        }
-        auth.access_token = token.clone();
-        if let Some(next) = data
-            .get("refreshToken")
-            .or_else(|| data.get("refresh_token"))
-            .and_then(|v| v.as_str())
-        {
-            if !next.is_empty() {
-                auth.refresh_token = next.to_string();
-            }
-        }
+        let next = self.refresh_auth(&auth).await?;
+        *auth = next;
         if !self.path.as_os_str().is_empty() {
             // Keep the new token in memory even if the server rotated it and disk is full.
             *self.warning.lock().await = wb_session::save(&self.path, &auth, self.encrypted).err();
         }
-        Ok(token)
+        Ok(auth.access_token.clone())
     }
 
-    async fn post(&self, path: &str, body: Option<&Value>) -> Result<reqwest::Response, WorkBuddyError> {
+    async fn post(&self, path: &str, body: Option<&Value>) -> Result<(reqwest::Response,usize,std::time::Instant), WorkBuddyError> {
         let _account = self.account.read().await;
         if !self.configured().await {
             return Err(WorkBuddyError::NotConfigured(self.auth_path()));
@@ -551,14 +1600,19 @@ impl WorkBuddy {
                 Some(payload) => builder.json(payload),
                 None => builder,
             };
-            request.send()
+            async move {
+                let request = request.build()?;
+                let bytes = request.body().and_then(|body| body.as_bytes()).map_or(0, |b| b.len());
+                let sent = std::time::Instant::now();
+                self.http.execute(request).await.map(|response| (response, bytes, sent))
+            }
         };
         let (headers, token) = self.headers().await;
         let mut response = attempt(headers)
             .await
             .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
 
-        let status = response.status().as_u16();
+        let status = response.0.status().as_u16();
         if status == 401 || status == 403 {
             self.refresh(&token).await?;
             let (headers, _) = self.headers().await;
@@ -570,24 +1624,24 @@ impl WorkBuddy {
     }
 
     /// Open the raw chat SSE stream (always streaming upstream).
-    pub async fn stream_chat(&self, body: Value) -> Result<reqwest::Response, WorkBuddyError> {
+    pub async fn stream_chat(&self, body: Value) -> Result<(reqwest::Response,usize,std::time::Instant), WorkBuddyError> {
         let mut normalized = normalize(body);
         let response = self.post("/v2/chat/completions", Some(&normalized)).await?;
-        let status = response.status().as_u16();
+        let status = response.0.status().as_u16();
         if status < 400 {
             return Ok(response);
         }
-        let text = response.text().await.unwrap_or_default();
+        let text = response.0.text().await.unwrap_or_default();
         // Some models reject the reasoning effort the account defaults to and
         // answer 11150 until one is named explicitly.
         if status == 400 && text.contains("11150") && normalized.get("reasoning_effort").is_none() {
             normalized["reasoning_effort"] = json!("low");
             let retry = self.post("/v2/chat/completions", Some(&normalized)).await?;
-            let retry_status = retry.status().as_u16();
+            let retry_status = retry.0.status().as_u16();
             if retry_status < 400 {
                 return Ok(retry);
             }
-            let retry_text = retry.text().await.unwrap_or_default();
+            let retry_text = retry.0.text().await.unwrap_or_default();
             return Err(WorkBuddyError::Http {
                 status: retry_status,
                 body: retry_text.chars().take(400).collect(),
@@ -709,7 +1763,20 @@ impl WorkBuddy {
 
     pub async fn usage(&self) -> Result<CreditSummary, WorkBuddyError> {
         let payload = self.billing("/billing/meter/get-user-resource-summary").await?;
-        credit_summary(&payload).ok_or_else(|| WorkBuddyError::Other("暂时无法读取 WorkBuddy 积分。".into()))
+        let summary = credit_summary(&payload)
+            .ok_or_else(|| WorkBuddyError::Other("暂时无法读取 WorkBuddy 积分。".into()))?;
+        let live = self.auth.lock().await.clone();
+        if live.is_usable() {
+            self.cloud_usage_cache.lock().await.insert(
+                account_key(&live),
+                CachedCloudUsage {
+                    balance: Some(summary.balance),
+                    quota: summary.quota,
+                    fetched_at: Instant::now(),
+                },
+            );
+        }
+        Ok(summary)
     }
 
     /// Read-only recovery for a claim made in another client or a duplicate
@@ -732,7 +1799,7 @@ impl WorkBuddy {
     }
 
     async fn billing(&self, path: &str) -> Result<Value, WorkBuddyError> {
-        let response = self.post(path, Some(&json!({}))).await?;
+        let (response, _, _) = self.post(path, Some(&json!({}))).await?;
         let status = response.status().as_u16();
         let text = response.text().await.unwrap_or_default();
         let payload: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
@@ -921,6 +1988,332 @@ mod tests {
         assert_eq!(reopened.auth.lock().await.refresh_token,"next");
         assert_eq!(wb_session::load(&original).unwrap().0.refresh_token,"old");
         assert!(wb_session::load(&path).unwrap().1);
+        task.abort();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cloud_accounts_switch_overwrites_active_login_and_keeps_previous() {
+        use axum::{routing::get, Router, Json};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let domain = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route("/v3/config", get(|headers: axum::http::HeaderMap| async move {
+            if headers["authorization"].to_str().unwrap_or("") == "Bearer invalid" {
+                return Json(json!({"error":"denied"}));
+            }
+            Json(json!({"data":{"agents":[{"models":["test-model"]}]}}))
+        }));
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("test-app");
+        let path = dir.join(AUTH_FILE_NAME);
+        let active_a = WorkBuddyAuth {
+            access_token: "token-a".into(), refresh_token: "refresh-a".into(),
+            uid: "acct-a".into(), domain: domain.clone(), ..Default::default()
+        };
+        wb_session::save(&path, &active_a, false).unwrap();
+        let client = WorkBuddy::from_path(&dir, path.clone());
+        let listed = client.cloud_accounts().await.unwrap();
+        assert_eq!(listed.active_uid.as_deref(), Some("acct-a"));
+        assert_eq!(listed.accounts.len(), 1);
+        assert!(listed.accounts[0].active);
+
+        let login_b = LoginResult {
+            auth: WorkBuddyAuth {
+                access_token: "token-b".into(), refresh_token: "refresh-b".into(),
+                uid: "acct-b".into(), domain: domain.clone(), ..Default::default()
+            },
+            nickname: "朋友 B".into(),
+            avatar_url: "https://avatar.test/b.png".into(),
+        };
+        client.add_cloud_account(&login_b).await.unwrap();
+        assert_eq!(wb_session::load(&path).unwrap().0.access_token, "token-a");
+        let listed = client.cloud_accounts().await.unwrap();
+        assert_eq!(listed.accounts.len(), 2);
+        assert!(listed.accounts.iter().any(|a| a.uid == "acct-b" && !a.active && a.nickname == "朋友 B"));
+
+        let renamed = client.rename_cloud_account("acct-b", "本地备注 B").await.unwrap();
+        assert!(renamed.accounts.iter().any(|a| a.uid == "acct-b" && a.nickname == "本地备注 B"));
+        let reopened = WorkBuddy::from_path(&dir, path.clone());
+        assert!(reopened
+            .cloud_accounts()
+            .await
+            .unwrap()
+            .accounts
+            .iter()
+            .any(|a| a.uid == "acct-b" && a.nickname == "本地备注 B"));
+        let restored = reopened.rename_cloud_account("acct-b", "").await.unwrap();
+        assert!(restored.accounts.iter().any(|a| a.uid == "acct-b" && a.nickname == "朋友 B"));
+        let client = reopened;
+
+        let target = client.prepare_cloud_switch("acct-b").await.unwrap();
+        assert_eq!(target.access_token, "token-b");
+        client.store_auth(target).await.unwrap();
+        assert_eq!(wb_session::load(&path).unwrap().0.access_token, "token-b");
+        let listed = client.cloud_accounts().await.unwrap();
+        assert_eq!(listed.active_uid.as_deref(), Some("acct-b"));
+        assert!(listed.accounts.iter().any(|a| a.uid == "acct-a" && !a.active));
+        assert!(listed.accounts.iter().any(|a| a.uid == "acct-b" && a.active && a.nickname == "朋友 B"));
+        assert!(client.remove_cloud_account("acct-b").await.is_err());
+
+        let target = client.prepare_cloud_switch("acct-a").await.unwrap();
+        client.store_auth(target).await.unwrap();
+        assert_eq!(wb_session::load(&path).unwrap().0.access_token, "token-a");
+        let listed = client.remove_cloud_account("acct-b").await.unwrap();
+        assert_eq!(listed.accounts.len(), 1);
+        task.abort();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn inactive_cloud_accounts_renew_and_persist_rotated_refresh_token() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use axum::{routing::{get, post}, Router, Json};
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let refreshed = Arc::new(AtomicUsize::new(0));
+        let counter = refreshed.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let domain = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/v3/config", get(|| async {
+                Json(json!({"data":{"agents":[{"models":["test-model"]}]}}))
+            }))
+            .route("/v2/plugin/auth/token/refresh", post(move |headers: axum::http::HeaderMap| {
+                let counter = counter.clone();
+                async move {
+                    assert_eq!(headers["x-refresh-token"].to_str().unwrap(), "old-refresh-b");
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "accessToken": format!("test.{}.sig", URL_SAFE_NO_PAD.encode(br#"{"exp":9999999999}"#)),
+                        "refreshToken": "rotated-b"
+                    }))
+                }
+            }));
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("test-app");
+        let path = dir.join(AUTH_FILE_NAME);
+        let active_a = WorkBuddyAuth {
+            access_token: "token-a".into(), refresh_token: "refresh-a".into(),
+            uid: "acct-a".into(), domain: domain.clone(), ..Default::default()
+        };
+        wb_session::save(&path, &active_a, false).unwrap();
+        let client = WorkBuddy::from_path(&dir, path.clone());
+        let nine_days = chrono::Utc::now().timestamp() + 9 * 86400;
+        let due_token = format!(
+            "test.{}.sig",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"exp": nine_days})).unwrap())
+        );
+        let login_b = LoginResult {
+            auth: WorkBuddyAuth {
+                access_token: due_token,
+                refresh_token: "old-refresh-b".into(), uid: "acct-b".into(),
+                domain: domain.clone(), ..Default::default()
+            },
+            nickname: "朋友 B".into(),
+            avatar_url: String::new(),
+        };
+        client.add_cloud_account(&login_b).await.unwrap();
+        let view = client.set_cloud_auto_renew(false).await.unwrap();
+        assert!(!view.auto_renew);
+        client.renew_cloud_if_due().await;
+        assert_eq!(refreshed.load(Ordering::SeqCst), 0);
+        let view = client.set_cloud_auto_renew(true).await.unwrap();
+        assert!(view.auto_renew);
+        client.renew_cloud_if_due().await;
+        assert_eq!(refreshed.load(Ordering::SeqCst), 1);
+        {
+            let cloud = client.cloud.lock().await;
+            let b = cloud.accounts.iter().find(|a| a.uid == "acct-b").unwrap();
+            assert_eq!(b.auth.refresh_token, "rotated-b");
+            assert_eq!(wb_session::expiry(&b.auth.access_token), Some(9999999999));
+        }
+        client.renew_cloud_if_due().await;
+        assert_eq!(refreshed.load(Ordering::SeqCst), 1);
+        let reopened = WorkBuddy::from_path(&dir, path.clone());
+        let cloud = reopened.cloud.lock().await;
+        let b = cloud.accounts.iter().find(|a| a.uid == "acct-b").unwrap();
+        assert_eq!(b.auth.refresh_token, "rotated-b");
+        task.abort();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cloud_usages_report_each_account_and_auto_renew_persists() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use axum::{routing::post, Router, Json};
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let domain = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/billing/meter/get-user-resource-summary",
+            post(move |headers: axum::http::HeaderMap| {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let (balance, quota) = if headers["authorization"].to_str().unwrap_or("")
+                        == "Bearer token-a"
+                    {
+                        ("10.00", "100.00")
+                    } else {
+                        ("50.00", "200.00")
+                    };
+                    Json(json!({"data":{"TotalCredits":balance,"Packages":[
+                        {"CycleTotalCapacity":quota,"CycleRemainCapacity":balance}
+                    ]}}))
+                }
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("test-app");
+        let path = dir.join(AUTH_FILE_NAME);
+        let active_a = WorkBuddyAuth {
+            access_token: "token-a".into(), refresh_token: "refresh-a".into(),
+            uid: "acct-a".into(), domain: domain.clone(), ..Default::default()
+        };
+        wb_session::save(&path, &active_a, false).unwrap();
+        let client = WorkBuddy::from_path(&dir, path.clone());
+        let login_b = LoginResult {
+            auth: WorkBuddyAuth {
+                access_token: "token-b".into(), refresh_token: "refresh-b".into(),
+                uid: "acct-b".into(), domain: domain.clone(), ..Default::default()
+            },
+            nickname: "朋友 B".into(),
+            avatar_url: String::new(),
+        };
+        client.add_cloud_account(&login_b).await.unwrap();
+        let usages = client.cloud_usages(false).await;
+        let a = usages.iter().find(|row| row.uid == "acct-a").unwrap();
+        assert_eq!((a.balance, a.quota), (Some(10.0), Some(100.0)));
+        let b = usages.iter().find(|row| row.uid == "acct-b").unwrap();
+        assert_eq!((b.balance, b.quota), (Some(50.0), Some(200.0)));
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        let cached = client.cloud_usages(false).await;
+        assert_eq!(cached.len(), 2);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        let forced = client.cloud_usages(true).await;
+        assert_eq!(forced.len(), 2);
+        assert_eq!(requests.load(Ordering::SeqCst), 4);
+        let view = client.set_cloud_auto_renew(false).await.unwrap();
+        assert!(!view.auto_renew);
+        let reopened = WorkBuddy::from_path(&dir, path.clone());
+        assert!(!reopened.cloud_accounts().await.unwrap().auto_renew);
+        task.abort();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cloud_pool_checkin_claims_every_account_and_reports_duplicates() {
+        use axum::{http::StatusCode, response::IntoResponse, routing::post, Router, Json};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let domain = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/billing/meter/daily-checkin",
+            post(|headers: axum::http::HeaderMap| async move {
+                if headers["authorization"].to_str().unwrap_or("") == "Bearer token-a" {
+                    Json(json!({"code":0,"data":{
+                        "credit":100,"streak_days":3,"cumulative_days":3,"tomorrow_credit":100
+                    }}))
+                    .into_response()
+                } else {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"code":10001,"msg":"今天已签到，请明天再来"})),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("test-app");
+        let path = dir.join(AUTH_FILE_NAME);
+        let active_a = WorkBuddyAuth {
+            access_token: "token-a".into(), refresh_token: "refresh-a".into(),
+            uid: "acct-a".into(), domain: domain.clone(), ..Default::default()
+        };
+        wb_session::save(&path, &active_a, false).unwrap();
+        let client = WorkBuddy::from_path(&dir, path.clone());
+        let login_b = LoginResult {
+            auth: WorkBuddyAuth {
+                access_token: "token-b".into(), refresh_token: "refresh-b".into(),
+                uid: "acct-b".into(), domain: domain.clone(), ..Default::default()
+            },
+            nickname: "朋友 B".into(),
+            avatar_url: String::new(),
+        };
+        client.add_cloud_account(&login_b).await.unwrap();
+        let report = client.cloud_checkin_all().await;
+        assert_eq!(report.active_uid.as_deref(), Some("acct-a"));
+        assert_eq!(report.results.len(), 2);
+        let a = report.results.iter().find(|item| item.uid == "acct-a").unwrap();
+        let a_outcome = a.outcome.as_ref().unwrap();
+        assert_eq!(a_outcome.credit, 100);
+        assert_eq!(a_outcome.streak_days, 3);
+        assert!(!a_outcome.already);
+        assert!(a.error.is_none());
+        let b = report.results.iter().find(|item| item.uid == "acct-b").unwrap();
+        let b_outcome = b.outcome.as_ref().unwrap();
+        assert!(b_outcome.already);
+        assert_eq!(b_outcome.credit, 0);
+        assert!(b.error.is_none());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn browser_login_waits_for_token_and_keeps_refresh_token() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use axum::{routing::{get, post}, Router, Json};
+        let polls = Arc::new(AtomicUsize::new(0));
+        let token_polls = polls.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/v2/plugin/auth/state", post(|headers: axum::http::HeaderMap| async move {
+                assert_eq!(headers["x-domain"].to_str().unwrap(), "www.workbuddy.cn");
+                Json(json!({"code":0,"data":{
+                    "state":"login-state-1",
+                    "authUrl":"https://www.workbuddy.cn/login?state=login-state-1"
+                }}))
+            }))
+            .route("/v2/plugin/auth/token", get(move || {
+                let polls = token_polls.clone();
+                async move {
+                    if polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Json(json!({"code":11217,"msg":"login ing..."}))
+                    } else {
+                        Json(json!({"code":0,"data":{
+                            "accessToken":"access-1","refreshToken":"refresh-1","domain":"www.workbuddy.cn"
+                        }}))
+                    }
+                }
+            }))
+            .route("/v2/plugin/account", get(|headers: axum::http::HeaderMap| async move {
+                assert_eq!(headers["authorization"].to_str().unwrap(), "Bearer access-1");
+                Json(json!({"code":0,"data":{
+                    "uid":"uid-1","enterpriseId":"ent-1",
+                    "nickname":"小号","avatarUrl":"https://avatar.test/a.png"
+                }}))
+            }));
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = WorkBuddy::unconfigured_for_test();
+        let session = client.begin_login_at(&base).await.unwrap();
+        assert_eq!(session.state, "login-state-1");
+        assert_eq!(session.auth_url, "https://www.workbuddy.cn/login?state=login-state-1");
+        let login = client.complete_login_at(&base, &session.state).await.unwrap();
+        assert_eq!(login.auth.access_token, "access-1");
+        assert_eq!(login.auth.refresh_token, "refresh-1");
+        assert_eq!(login.auth.uid, "uid-1");
+        assert_eq!(login.auth.enterprise_id, "ent-1");
+        assert_eq!(login.auth.domain, "www.workbuddy.cn");
+        assert_eq!(login.nickname, "小号");
+        assert_eq!(login.avatar_url, "https://avatar.test/a.png");
+        assert!(polls.load(Ordering::SeqCst) >= 2);
         task.abort();
     }
 
