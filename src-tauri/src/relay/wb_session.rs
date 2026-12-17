@@ -3,6 +3,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
 };
+use serde::{de::DeserializeOwned, Serialize};
 use std::{io::Write, path::Path};
 
 #[cfg(windows)]
@@ -51,13 +52,13 @@ fn protect(_: &mut [u8], _: bool) -> Result<Vec<u8>, String> {
     Err("当前系统不支持 Windows 凭据保护".into())
 }
 
-pub fn load(path: &Path) -> Result<(WorkBuddyAuth, bool), String> {
+pub fn load_json<T: DeserializeOwned>(path: &Path) -> Result<(T, bool), String> {
     let bytes =
         std::fs::read(path).map_err(|_| "无法读取 A3Switch 凭据文件，请检查路径和权限。")?;
     let value: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|_| "凭据文件损坏，未覆盖原文件。")?;
     let encrypted = value.get("dpapi").is_some();
-    let auth = if encrypted {
+    let data = if encrypted {
         let mut blob = STANDARD
             .decode(value["dpapi"].as_str().ok_or("无效的凭据格式")?)
             .map_err(|_| "凭据密文损坏")?;
@@ -66,11 +67,11 @@ pub fn load(path: &Path) -> Result<(WorkBuddyAuth, bool), String> {
         serde_json::from_value(value)
     }
     .map_err(|_| "无法解析凭据")?;
-    Ok((auth, encrypted))
+    Ok((data, encrypted))
 }
 
-pub fn save(path: &Path, auth: &WorkBuddyAuth, encrypted: bool) -> Result<(), String> {
-    let mut bytes = serde_json::to_vec(auth).map_err(|_| "无法序列化凭据")?;
+pub fn save_json<T: Serialize>(path: &Path, value: &T, encrypted: bool) -> Result<(), String> {
+    let mut bytes = serde_json::to_vec(value).map_err(|_| "无法序列化凭据")?;
     if encrypted {
         let blob = protect(&mut bytes, true)?;
         bytes = serde_json::json!({"dpapi":STANDARD.encode(blob)})
@@ -92,6 +93,14 @@ pub fn save(path: &Path, auth: &WorkBuddyAuth, encrypted: bool) -> Result<(), St
     persist().map_err(|e| format!("凭据保存失败，请检查文件权限和磁盘空间。{e}"))
 }
 
+pub fn load(path: &Path) -> Result<(WorkBuddyAuth, bool), String> {
+    load_json(path)
+}
+
+pub fn save(path: &Path, auth: &WorkBuddyAuth, encrypted: bool) -> Result<(), String> {
+    save_json(path, auth, encrypted)
+}
+
 // Unverified expiry is only a scheduling hint; only the server can validate a session.
 pub fn expiry(token: &str) -> Option<i64> {
     let mut parts = token.split('.');
@@ -108,8 +117,13 @@ pub fn expiry(token: &str) -> Option<i64> {
         .filter(|exp| *exp > 0)
 }
 
+pub fn due_within(token: &str, now: i64, window_secs: i64) -> bool {
+    expiry(token).is_some_and(|exp| exp <= now + window_secs)
+}
+
+#[cfg(test)]
 pub fn due(token: &str, now: i64) -> bool {
-    expiry(token).is_some_and(|exp| exp <= now + 300)
+    due_within(token, now, 300)
 }
 
 #[cfg(test)]

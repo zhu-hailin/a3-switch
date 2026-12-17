@@ -4,7 +4,6 @@ pub mod activity;
 pub mod auth;
 pub mod config;
 pub mod convert;
-pub mod doubao;
 pub mod effort;
 pub mod error;
 pub mod gateway;

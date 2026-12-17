@@ -19,7 +19,6 @@ use a3_switch_lib::relay::{
     self,
     auth::CredentialStore,
     config,
-    doubao::Doubao,
     gateway::{Gateway, GatewayConfig},
     server,
     workbuddy::{CheckinOutcome, WorkBuddy},
@@ -38,8 +37,6 @@ pub struct AppState {
     catalog: Arc<server::Catalog>,
     /// The relay checks the current provider setting for each request.
     workbuddy: Arc<WorkBuddy>,
-    /// Shared Work CLI catalog and verification state.
-    doubao: Arc<Doubao>,
     /// Serializes claims and remembers the day of this process's auto attempt.
     workbuddy_auto_attempt: Mutex<Option<NaiveDate>>,
     workbuddy_resume_error: Mutex<Option<String>>,
@@ -268,8 +265,7 @@ async fn relay_start(
         Some(state.config.clone()),
         Some(state.workbuddy.clone()),
         state.activity.clone(),
-    )
-    .with_doubao(Some(state.doubao.clone()));
+    );
     let runner = server::serve(listener, relay_state.clone(), rx);
     *state.relay_key.lock().await = relay_key.clone();
     tokio::spawn(async move {
@@ -284,13 +280,6 @@ async fn relay_start(
         shutdown: Some(tx),
     });
     drop(guard);
-    if state.config.provider_enabled("doubao").await {
-        let db = state.doubao.clone();
-        tokio::spawn(async move {
-            db.warm().await;
-            let _ = db.models(false).await;
-        });
-    }
     // The listener is already running. A failed restoration must not take Trae down.
     if state.config.provider_enabled("workbuddy").await
         && !state.workbuddy.configured().await
@@ -348,7 +337,6 @@ async fn relay_stop(state: State<'_, AppState>) -> Result<(), String> {
         }
     }
     drop(guard);
-    state.doubao.reset_worker().await;
     Ok(())
 }
 
@@ -370,38 +358,6 @@ async fn list_models(state: State<'_, AppState>, force: Option<bool>) -> Result<
         max_output_tokens: m.max_output,
         supports_max_profile: snapshot.supports_max(&m.config_name),
     }).collect())
-}
-
-#[tauri::command]
-async fn doubao_status(state: State<'_, AppState>, force: Option<bool>) -> Result<serde_json::Value, String> {
-    let db = &state.doubao;
-    let installed = db.installed();
-    let (models, logged_in, error) = match db.models(force.unwrap_or(false)).await {
-        Ok(rows) => (rows, Some(true), None),
-        Err(e) => (Vec::new(), (e.status.as_u16() == 401).then_some(false), Some(e.message)),
-    };
-    let models: Vec<ModelInfo> = models.into_iter().map(|m| ModelInfo {
-        client_id: server::model_id(&m.config_name, "doubao"),
-        id: m.config_name,
-        provider: "doubao",
-        display: m.display,
-        context_window: m.context,
-        context_source: m.context_source,
-        supported_efforts: m.efforts,
-        max_output_tokens: m.max_output,
-        supports_max_profile: false,
-    }).collect();
-    Ok(serde_json::json!({
-        "installed": installed,
-        "loggedIn": logged_in,
-        "failure": error,
-        "models": models,
-    }))
-}
-
-#[tauri::command]
-fn doubao_login(state: State<'_, AppState>) -> Result<(), String> {
-    state.doubao.login()
 }
 
 #[tauri::command]
@@ -623,7 +579,7 @@ async fn workbuddy_set_auth(
         enterprise_id: enterprise_id.unwrap_or_default().trim().to_string(),
         domain: domain.unwrap_or_default().trim().to_string(),
     };
-    connect_workbuddy(state, Some(auth)).await
+    connect_workbuddy(&state, Some(auth), None).await
 }
 
 #[tauri::command]
@@ -631,7 +587,7 @@ async fn workbuddy_authorize(state: State<'_, AppState>) -> Result<serde_json::V
     if state.relay.lock().await.is_none() {
         return Err("请先启动转接服务。".into());
     }
-    connect_workbuddy(state, None).await
+    connect_workbuddy(&state, None, None).await
 }
 
 /// Open WorkBuddy's official browser login and save the issued token pair.
@@ -640,20 +596,141 @@ async fn workbuddy_login(state: State<'_, AppState>) -> Result<serde_json::Value
     let session = state.workbuddy.begin_login().await.map_err(|e| e.to_string())?;
     open::that_detached(&session.auth_url)
         .map_err(|e| format!("无法打开浏览器完成 WorkBuddy 登录：{e}"))?;
-    let auth = state
+    let login = state
         .workbuddy
         .complete_login(&session.state)
         .await
         .map_err(|e| e.to_string())?;
-    connect_workbuddy(state, Some(auth)).await
+    connect_workbuddy(
+        &state,
+        Some(login.auth),
+        Some((login.nickname, login.avatar_url)),
+    )
+    .await
 }
 
-async fn connect_workbuddy(state: State<'_, AppState>, auth: Option<relay::workbuddy::WorkBuddyAuth>) -> Result<serde_json::Value, String> {
+#[tauri::command]
+async fn workbuddy_cloud_accounts(
+    state: State<'_, AppState>,
+) -> Result<relay::workbuddy::CloudAccountsView, String> {
+    state.workbuddy.cloud_accounts().await.map_err(|e| e.to_string())
+}
+
+/// Log in another WorkBuddy account into the cloud vault without switching.
+#[tauri::command]
+async fn workbuddy_cloud_login(
+    state: State<'_, AppState>,
+) -> Result<relay::workbuddy::CloudAccountsView, String> {
+    let session = state.workbuddy.begin_login().await.map_err(|e| e.to_string())?;
+    open::that_detached(&session.auth_url)
+        .map_err(|e| format!("无法打开浏览器完成 WorkBuddy 登录：{e}"))?;
+    let login = state
+        .workbuddy
+        .complete_login(&session.state)
+        .await
+        .map_err(|e| e.to_string())?;
+    state
+        .workbuddy
+        .add_cloud_account(&login)
+        .await
+        .map_err(|e| e.to_string())?;
+    state.workbuddy.cloud_accounts().await.map_err(|e| e.to_string())
+}
+
+/// Switch the active WorkBuddy login to a saved cloud account.
+#[tauri::command]
+async fn workbuddy_cloud_switch(
+    state: State<'_, AppState>,
+    uid: String,
+) -> Result<relay::workbuddy::CloudAccountsView, String> {
+    let auth = state
+        .workbuddy
+        .prepare_cloud_switch(&uid)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Err(error) = connect_workbuddy(&state, Some(auth), None).await {
+        state.workbuddy.mark_cloud_error(&uid, &error).await;
+        return Err(error);
+    }
+    state.workbuddy.cloud_accounts().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn workbuddy_cloud_remove(
+    state: State<'_, AppState>,
+    uid: String,
+) -> Result<relay::workbuddy::CloudAccountsView, String> {
+    state
+        .workbuddy
+        .remove_cloud_account(&uid)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn workbuddy_cloud_rename(
+    state: State<'_, AppState>,
+    uid: String,
+    name: String,
+) -> Result<relay::workbuddy::CloudAccountsView, String> {
+    state
+        .workbuddy
+        .rename_cloud_account(&uid, &name)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn workbuddy_cloud_set_auto_renew(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<relay::workbuddy::CloudAccountsView, String> {
+    state
+        .workbuddy
+        .set_cloud_auto_renew(enabled)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn workbuddy_cloud_usages(
+    state: State<'_, AppState>,
+) -> Result<Vec<relay::workbuddy::CloudAccountUsage>, String> {
+    Ok(state.workbuddy.cloud_usages().await)
+}
+
+#[tauri::command]
+async fn workbuddy_cloud_checkin(
+    state: State<'_, AppState>,
+) -> Result<relay::workbuddy::CloudCheckinReport, String> {
+    let _guard = state.workbuddy_auto_attempt.lock().await;
+    let report = state.workbuddy.cloud_checkin_all().await;
+    if let Some(active_uid) = &report.active_uid {
+        if let Some(item) = report.results.iter().find(|item| &item.uid == active_uid) {
+            if let Some(outcome) = &item.outcome {
+                let _ = remember_checkin(&state, Local::now(), outcome).await;
+            }
+        }
+    }
+    Ok(report)
+}
+
+async fn connect_workbuddy(
+    state: &AppState,
+    auth: Option<relay::workbuddy::WorkBuddyAuth>,
+    profile: Option<(String, String)>,
+) -> Result<serde_json::Value, String> {
     {
         let mut last_attempt = state.workbuddy_auto_attempt.lock().await;
         let replacing = auth.is_some() || !state.workbuddy.configured().await;
         match auth {
-            Some(next) => state.workbuddy.store_auth(next).await,
+            Some(next) => match profile {
+                Some((nickname, avatar_url)) => state
+                    .workbuddy
+                    .store_auth_profile(next, Some(&nickname), Some(&avatar_url))
+                    .await,
+                None => state.workbuddy.store_auth(next).await,
+            },
             None => state.workbuddy.authorize().await,
         }.map_err(|e| e.to_string())?;
         *state.workbuddy_resume_error.lock().await = None;
@@ -844,8 +921,7 @@ async fn provider_update(
     id: String,
     patch: ProviderPatch,
 ) -> Result<ProviderConfig, String> {
-    let switch = if id == "doubao" { patch.enabled } else { None };
-    let updated = state
+    state
         .config
         .update(|cfg| {
             let Some(provider) = cfg.providers.iter_mut().find(|p| p.id == id) else {
@@ -870,16 +946,7 @@ async fn provider_update(
             Ok(provider.clone())
         })
         .await
-        .and_then(|result| result)?;
-    if let Some(enabled) = switch {
-        let db = state.doubao.clone();
-        if enabled && state.relay.lock().await.is_some() {
-            tokio::spawn(async move { db.warm().await });
-        } else {
-            db.reset_worker().await;
-        }
-    }
-    Ok(updated)
+        .and_then(|result| result)
 }
 
 // --- misc --------------------------------------------------------------------
@@ -971,7 +1038,6 @@ pub fn run() {
                 gateway,
                 catalog,
                 workbuddy: Arc::new(WorkBuddy::new(&config_dir)),
-                doubao: Arc::new(Doubao::default()),
                 workbuddy_auto_attempt: Mutex::new(None),
                 workbuddy_resume_error: Mutex::new(None),
             });
@@ -1030,6 +1096,7 @@ pub fn run() {
                     if state.config.provider_enabled("workbuddy").await {
                         state.workbuddy.renew_if_due().await;
                     }
+                    state.workbuddy.renew_cloud_if_due().await;
                     auto_checkin_workbuddy(&state).await;
                     tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 }
@@ -1105,8 +1172,6 @@ pub fn run() {
             test_model,
             relay_stop,
             list_models,
-            doubao_status,
-            doubao_login,
             credential_info,
             config_get,
             relay_prefs_update,
@@ -1122,6 +1187,14 @@ pub fn run() {
             workbuddy_usage,
             workbuddy_authorize,
             workbuddy_login,
+            workbuddy_cloud_accounts,
+            workbuddy_cloud_login,
+            workbuddy_cloud_switch,
+            workbuddy_cloud_remove,
+            workbuddy_cloud_rename,
+            workbuddy_cloud_set_auto_renew,
+            workbuddy_cloud_usages,
+            workbuddy_cloud_checkin,
             workbuddy_models,
             workbuddy_set_auth,
             keys_list,

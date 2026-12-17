@@ -10,12 +10,6 @@
   --pixel-spark: #a36313;
 }
 
-[data-provider="doubao"] {
-  --pixel: #2f5bd7;
-  --pixel-bg: #eef3ff;
-  --pixel-spark: #b47913;
-}
-
 [data-theme="dark"] [data-provider="trae"] {
   --pixel: #79e7a4;
   --pixel-bg: #172f25;
@@ -25,12 +19,6 @@
 [data-theme="dark"] [data-provider="workbuddy"] {
   --pixel: #7cd9f4;
   --pixel-bg: #152d36;
-  --pixel-spark: #ffcc6b;
-}
-
-[data-theme="dark"] [data-provider="doubao"] {
-  --pixel: #a8beff;
-  --pixel-bg: #1a2340;
   --pixel-spark: #ffcc6b;
 }
 

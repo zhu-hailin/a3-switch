@@ -1,6 +1,6 @@
 import { memo, useMemo, useState } from "react";
 import { ArrowDown, ArrowUp, ArrowUpDown, Gauge, Search } from "lucide-react";
-import { inTauri, testModel, type ModelInfo, type ProbeResult, type ProviderConfig, type ReasoningEffort } from "../bindings";
+import { inTauri, testModel, type ModelInfo, type ProbeResult, type ProviderConfig } from "../bindings";
 import { CopyButton } from "./CopyButton";
 import { effortLabel } from "./effort";
 import { providerLabel } from "./icons";
@@ -13,35 +13,15 @@ function compact(n: number | null) {
 }
 
 const UNKNOWN_HINT = "上游模型目录未提供该字段";
-const workLevels: ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
-
-function workLabel(level: ReasoningEffort) {
-  return level === "xhigh" ? "极高" : level === "max" ? "最高" : effortLabel(level);
-}
-
-function WorkEfforts({ levels }: { levels: ModelInfo["supportedEfforts"] }) {
-  if (!levels?.length) return <>—</>;
-  const label = levels.map(workLabel).join("、");
-  if (levels.some(level => !workLevels.includes(level))) return <>{label}</>;
-  return (
-    <span className="work-levels" title={label}>
-      <span className="sr-only">{label}</span>
-      {workLevels.map(level => <span key={level} aria-hidden="true" data-supported={levels.includes(level)}>
-        {levels.includes(level) ? workLabel(level) : "–"}
-      </span>)}
-    </span>
-  );
-}
 
 function contextHint(model: ModelInfo) {
-  const from = { catalog: "上游目录", workbuddy: "WorkBuddy 本机目录", reference: "WorkBuddy 内置参考值", doubao: "豆包工作模型目录" };
+  const from = { catalog: "上游目录", workbuddy: "WorkBuddy 本机目录", reference: "WorkBuddy 内置参考值" };
   const lines = [model.contextWindow
     ? `输入上限 ${model.contextWindow.toLocaleString("zh-CN")} tokens · ${from[model.contextSource]}`
     : UNKNOWN_HINT];
   if (model.supportedEfforts) {
     const levels = model.supportedEfforts.map(level =>
-      model.provider === "doubao" ? workLabel(level) :
-        model.provider === "trae" && level === "low" ? "轻量" : effortLabel(level));
+      model.provider === "trae" && level === "low" ? "轻量" : effortLabel(level));
     lines.push(levels.length ? "思考深度 · " + levels.join("、") : "不支持调节思考深度");
   }
   return lines.join("\n");
@@ -109,7 +89,6 @@ export const ModelList = memo(function ModelList({
   }, [scoped, needle, onlySelected, selected, sort]);
 
   const checkedCount = visible.filter(m => selected.has(m.clientId)).length;
-  const showEfforts = filter === "doubao" || (models.length > 0 && models.every(m => m.provider === "doubao"));
 
   function update(rows: ModelInfo[], checked: boolean) {
     if (!onChange || saving || !rows.length) return;
@@ -154,7 +133,7 @@ export const ModelList = memo(function ModelList({
         ) : (
           <div className="section-actions">
             <h2>模型</h2>
-            <span className="muted">{showEfforts ? `已选 ${selected.size} / ${models.length}` : `${models.length} 个`}</span>
+            <span className="muted">{models.length} 个</span>
           </div>
         )}
         <div className="section-actions">
@@ -194,7 +173,6 @@ export const ModelList = memo(function ModelList({
                     模型名称
                   </label>
                 </th>
-                {showEfforts ? <th className="work-efforts" scope="col">推理强度</th> : <>
                 <th scope="col" aria-sort={sort}>
                   <button type="button" className="context-sort" title="按上下文大小排序"
                     onClick={() => setSort(sort === "none" ? "descending" : sort === "descending" ? "ascending" : "none")}>
@@ -202,7 +180,6 @@ export const ModelList = memo(function ModelList({
                   </button>
                 </th>
                 <th scope="col">最大输出</th>
-                </>}
                 <th scope="col">操作</th>
               </tr>
             </thead>
@@ -237,16 +214,12 @@ export const ModelList = memo(function ModelList({
                         </span>
                       </label>
                     </td>
-                    {showEfforts ? <td className="work-efforts">
-                      <WorkEfforts levels={model.supportedEfforts} />
-                    </td> : <>
                     <td title={contextHint(model)} className={model.contextWindow && model.contextWindow >= 1_000_000 ? "long-context" : undefined}>
                       {compact(model.contextWindow)}
                     </td>
                     <td title={model.maxOutputTokens ? model.maxOutputTokens.toLocaleString("zh-CN") + " tokens" : UNKNOWN_HINT}>
                       {compact(model.maxOutputTokens)}
                     </td>
-                    </>}
                     <td>
                       <div className="model-actions">
                         <CopyButton compact value={id} label={"复制模型 ID " + id} />

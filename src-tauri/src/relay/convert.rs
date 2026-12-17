@@ -420,12 +420,12 @@ const ANTHROPIC_MODEL_FAMILY: &[(&str, &[&str])] = &[
     ("claude-opus-5", &["deepseek-v4.1-flash", "deepseek-v4", "deepseek"]),
     ("claude-sonnet-5-5", &["glm-5.3", "glm-5", "glm"]),
     ("claude-sonnet-5", &["glm-5.3", "glm-5", "glm"]),
-    ("claude-haiku-5-5", &["minimax-m4", "minimax", "doubao"]),
-    ("claude-haiku-5", &["minimax-m4", "minimax", "doubao"]),
+    ("claude-haiku-5-5", &["minimax-m4", "minimax"]),
+    ("claude-haiku-5", &["minimax-m4", "minimax"]),
     ("claude-fable-5", &["deepseek-v4.1-flash", "deepseek-v4", "deepseek"]),
     ("opus", &["deepseek-v4.1-flash", "deepseek-v4", "deepseek"]),
     ("sonnet", &["glm-5.3", "glm-5", "glm"]),
-    ("haiku", &["minimax-m4", "minimax", "doubao"]),
+    ("haiku", &["minimax-m4", "minimax"]),
     ("fable", &["deepseek-v4.1-flash", "deepseek-v4", "deepseek"]),
 ];
 

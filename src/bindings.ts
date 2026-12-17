@@ -28,7 +28,7 @@ export type ModelInfo = {
   display: string;
   /** Context window of the wire profile in use (tokens). */
   contextWindow: number | null;
-  contextSource: "catalog" | "workbuddy" | "reference" | "doubao";
+  contextSource: "catalog" | "workbuddy" | "reference";
   supportedEfforts: ReasoningEffort[] | null;
   maxOutputTokens: number | null;
   /** True when the catalog offers a `__max` profile for this model. */
@@ -166,16 +166,6 @@ export const testModel = (model: string) => call<ProbeResult>("test_model", { mo
 
 export const listModels = (force = false) => call<ModelInfo[]>("list_models", { force });
 
-export type DoubaoStatus = {
-  installed: boolean;
-  loggedIn: boolean | null;
-  failure: string | null;
-  models: ModelInfo[];
-};
-
-export const doubaoStatus = (force = false) => call<DoubaoStatus>("doubao_status", { force });
-export const doubaoLogin = () => call<void>("doubao_login");
-
 export const credentialInfo = () => call<CredentialInfo | null>("credential_info");
 
 /** Raw commercial responses; the shape is Trae's, so callers read defensively. */
@@ -204,6 +194,44 @@ export const workbuddyAuthorize = () => call<{ models: number }>("workbuddy_auth
 export const workbuddyLogin = () => call<{ models: number }>("workbuddy_login");
 export const workbuddyModels = (force = false) => call<ModelInfo[]>("workbuddy_models", { force });
 
+export type WorkBuddyCloudAccount = {
+  uid: string;
+  nickname: string;
+  avatarUrl: string;
+  addedAt: string;
+  expiresAt: string | null;
+  refreshable: boolean;
+  active: boolean;
+  lastError: string | null;
+};
+
+export type WorkBuddyCloudAccounts = {
+  activeUid: string | null;
+  autoRenew: boolean;
+  accounts: WorkBuddyCloudAccount[];
+};
+
+export type WorkBuddyCloudUsage = {
+  uid: string;
+  balance: number | null;
+  quota: number | null;
+};
+
+export const workbuddyCloudAccounts = () =>
+  call<WorkBuddyCloudAccounts>("workbuddy_cloud_accounts");
+export const workbuddyCloudLogin = () =>
+  call<WorkBuddyCloudAccounts>("workbuddy_cloud_login");
+export const workbuddyCloudSwitch = (uid: string) =>
+  call<WorkBuddyCloudAccounts>("workbuddy_cloud_switch", { uid });
+export const workbuddyCloudRemove = (uid: string) =>
+  call<WorkBuddyCloudAccounts>("workbuddy_cloud_remove", { uid });
+export const workbuddyCloudRename = (uid: string, name: string) =>
+  call<WorkBuddyCloudAccounts>("workbuddy_cloud_rename", { uid, name });
+export const workbuddyCloudSetAutoRenew = (enabled: boolean) =>
+  call<WorkBuddyCloudAccounts>("workbuddy_cloud_set_auto_renew", { enabled });
+export const workbuddyCloudUsages = () =>
+  call<WorkBuddyCloudUsage[]>("workbuddy_cloud_usages");
+
 export type WorkBuddyCheckin = {
   credit: number;
   streakDays: number;
@@ -221,6 +249,18 @@ export type WorkBuddyCheckinStatus = {
 };
 export const workbuddyCheckinStatus = (sync = false) =>
   call<WorkBuddyCheckinStatus>("workbuddy_checkin_status", { sync });
+
+export type WorkBuddyCloudCheckinResult = {
+  uid: string;
+  outcome: WorkBuddyCheckin | null;
+  error: string | null;
+};
+export type WorkBuddyCloudCheckinReport = {
+  activeUid: string | null;
+  results: WorkBuddyCloudCheckinResult[];
+};
+export const workbuddyCloudCheckin = () =>
+  call<WorkBuddyCloudCheckinReport>("workbuddy_cloud_checkin");
 
 export const workbuddySetAuth = (input: {
   accessToken: string;

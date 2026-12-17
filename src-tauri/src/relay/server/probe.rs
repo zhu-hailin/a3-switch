@@ -29,9 +29,7 @@ pub async fn probe_model(state: RelayState, model: &str) -> Result<ProbeResult, 
         "messages": [{"role": "user", "content": "Reply with only OK."}]
     });
     let started = Instant::now();
-    // A cold Work CLI can take over a minute before its first event.
-    let provider = super::split_provider(&super::convert::strip_context_suffix(model)).0;
-    let seconds = if provider == Some("doubao") { 120 } else { 45 };
+    let seconds = 45;
     tokio::time::timeout(Duration::from_secs(seconds), async {
         let response = anthropic_handler(
             State(state),

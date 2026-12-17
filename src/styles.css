@@ -187,6 +187,198 @@ code {
   gap: 8px;
 }
 
+.cloud-error {
+  margin: 0;
+  padding: 9px 12px;
+  border: 1px solid var(--error-line);
+  border-radius: 6px;
+  background: var(--error-bg);
+  color: var(--error-text);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.cloud-account-list {
+  display: grid;
+  gap: 10px;
+}
+
+.cloud-account-row {
+  display: grid;
+  grid-template-columns: 38px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--background);
+}
+
+.cloud-renew[aria-pressed="true"] {
+  border-color: var(--online);
+  color: var(--online);
+}
+
+.cloud-account-row[data-active="true"] {
+  border-color: var(--action);
+  background: var(--selected);
+}
+
+.cloud-account-avatar {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  background: var(--selected);
+  color: var(--selected-ink);
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.cloud-account-avatar[data-wide="true"] {
+  font-size: 12px;
+  letter-spacing: .02em;
+}
+
+.cloud-account-row[data-active="true"] .cloud-account-avatar {
+  background: var(--background);
+}
+
+.cloud-account-body {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cloud-account-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.cloud-account-title strong {
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.cloud-rename {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.cloud-rename input {
+  width: 150px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--control-line);
+  border-radius: 6px;
+  background: var(--background);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+}
+
+.cloud-rename .button,
+.cloud-rename-button {
+  min-width: auto;
+  min-height: 24px;
+  padding: 2px 6px;
+  font-size: 12px;
+}
+
+.cloud-badge {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--action);
+  color: var(--action-text);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.cloud-account-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  color: var(--secondary);
+  font-size: 12px;
+}
+
+.cloud-checkin {
+  color: var(--online);
+}
+
+.cloud-checkin.is-bad {
+  color: var(--error-text);
+}
+
+.cloud-account-error {
+  margin: 2px 0 0;
+  color: var(--error-text);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.cloud-account-quota {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.cloud-quota-label {
+  color: var(--secondary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.cloud-account-quota .credit-balance {
+  flex: 1 1 220px;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.cloud-account-quota .credit-meter {
+  flex: 1 1 120px;
+  gap: 8px;
+}
+
+.cloud-account-quota .credit-track {
+  height: 10px;
+}
+
+.cloud-quota-empty {
+  color: var(--secondary);
+  font-size: 12px;
+}
+
+.cloud-account-actions {
+  display: flex;
+  align-items: center;
+  align-self: center;
+  justify-content: flex-end;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 560px) {
+  .cloud-account-row {
+    grid-template-columns: 38px minmax(0, 1fr);
+  }
+
+  .cloud-account-actions {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+  }
+}
+
 .nav-group {
   display: grid;
   gap: 3px;
@@ -826,41 +1018,6 @@ code {
 
 .model-table th:last-child, .model-table td:last-child { width: 112px; }
 .model-table th:last-child { padding-right: 16px; }
-
-.model-table tr th.work-efforts, .model-table tr td.work-efforts {
-  width: 170px;
-  text-align: center;
-  white-space: normal;
-}
-.work-levels {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr) repeat(2, 1.4fr);
-  gap: 3px;
-  color: var(--pixel);
-  font-weight: 550;
-}
-.work-levels [data-supported="false"] { color: var(--offline); }
-.model-table [data-provider="doubao"] .model-id {
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-.work-page { gap: 16px; }
-.work-connection, .work-endpoint { display: flex; align-items: center; gap: 8px; }
-.work-connection { flex-wrap: wrap; }
-.work-endpoint { margin-left: auto; color: var(--secondary); font-size: 12px; gap: 2px; }
-.work-endpoint code { overflow-wrap: anywhere; }
-.work-catalog p { margin: 3px 0 0; font-size: 12px; }
-.work-error { color: var(--error-text); }
-@media (prefers-reduced-motion: no-preference) {
-  .work-page button[aria-busy="true"] svg { animation: work-refresh 1.2s linear infinite; }
-  @keyframes work-refresh { to { transform: rotate(1turn); } }
-}
-@media (max-width: 490px) {
-  .work-endpoint { margin-left: 0; }
-  .model-table tr th.work-efforts, .model-table tr td.work-efforts { width: 82px; }
-  .work-levels { display: flex; flex-wrap: wrap; justify-content: center; gap: 2px 6px; }
-  .work-levels [data-supported="false"] { display: none; }
-}
 
 .model-table tbody td {
   border-top: 1px solid var(--line);
