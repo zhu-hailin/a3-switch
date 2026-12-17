@@ -4,6 +4,16 @@ Windows 本地转接工具，支持浅色与深色主题、访问密钥管理，
 
 转发到 Trae 时，`POST /v1/chat/completions` 原样转发 `max_tokens`、`temperature`、`top_p` 和 `stop`。`POST /v1/messages` 同样转发前三项，并将 `stop_sequences` 映射为 `stop`。只有实际提供的非 `null` 参数才会写入上游请求。
 
+## 界面截图
+
+| 总览 | 云端账号 |
+| --- | --- |
+| ![总览](docs/screenshots/overview.png) | ![云端账号](docs/screenshots/cloud-accounts.png) |
+
+| WorkBuddy | 管理模型 |
+| --- | --- |
+| ![WorkBuddy](docs/screenshots/workbuddy.png) | ![管理模型](docs/screenshots/models.png) |
+
 ## 安装
 
 在 [GitHub Releases](https://github.com/zhu-hailin/a3-switch/releases) 下载 Windows x64 安装包。
