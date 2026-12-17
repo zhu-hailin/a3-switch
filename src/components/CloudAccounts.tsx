@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   inTauri,
+  traeCloudAccounts,
+  traeCloudCancelAdd,
+  traeCloudImport,
+  traeCloudPollAdd,
+  traeCloudPrepareAdd,
+  traeCloudRemove,
+  traeCloudRename,
+  traeCloudSwitch,
+  traeCloudUsages,
   workbuddyCloudAccounts,
   workbuddyCloudCheckin,
   workbuddyCloudLogin,
@@ -9,6 +18,9 @@ import {
   workbuddyCloudSetAutoRenew,
   workbuddyCloudSwitch,
   workbuddyCloudUsages,
+  type TraeCloudAccount,
+  type TraeCloudAccounts,
+  type TraeCloudUsage,
   type WorkBuddyCheckin,
   type WorkBuddyCloudAccount,
   type WorkBuddyCloudAccounts,
@@ -19,6 +31,7 @@ import { ProviderMark } from "./icons";
 
 type Props = {
   onWorkbuddyChanged: () => Promise<void> | void;
+  onTraeChanged: () => Promise<void> | void;
 };
 
 function reason(error: unknown) {
@@ -42,10 +55,10 @@ function maskUid(uid: string) {
   return uid.slice(0, 8) + "…" + uid.slice(-4);
 }
 
-function avatarLabel(account: WorkBuddyCloudAccount) {
+function avatarLabel(account: { nickname: string; uid: string }) {
   const text = account.nickname.trim();
   if (!text) return "W";
-  if (text.startsWith("账号 ")) {
+  if (text.startsWith("账号 ") || text.startsWith("Trae 账号")) {
     const key = account.uid.replace(/[^a-zA-Z0-9]/g, "").slice(0, 2).toUpperCase();
     return key || "W";
   }
@@ -73,7 +86,12 @@ function checkinText(outcome: WorkBuddyCheckin | null) {
   return `今日签到${reward}${streak}`;
 }
 
-function QuotaBar({ usage, loading }: { usage?: WorkBuddyCloudUsage; loading: boolean }) {
+type CloudQuotaUsage = {
+  balance: number | null;
+  quota: number | null;
+};
+
+function QuotaBar({ usage, loading }: { usage?: CloudQuotaUsage; loading: boolean }) {
   const balance = usage?.balance;
   const quota = usage?.quota;
   if (balance == null || !Number.isFinite(balance)) {
@@ -107,7 +125,7 @@ function QuotaBar({ usage, loading }: { usage?: WorkBuddyCloudUsage; loading: bo
   );
 }
 
-export function CloudAccounts({ onWorkbuddyChanged }: Props) {
+export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
   const [data, setData] = useState<WorkBuddyCloudAccounts | null>(null);
   const [usages, setUsages] = useState<Record<string, WorkBuddyCloudUsage>>({});
   const [checkins, setCheckins] = useState<Record<string, WorkBuddyCloudCheckinResult>>({});
@@ -117,16 +135,26 @@ export function CloudAccounts({ onWorkbuddyChanged }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [editingUid, setEditingUid] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
+  const [traeData, setTraeData] = useState<TraeCloudAccounts | null>(null);
+  const [traeUsages, setTraeUsages] = useState<Record<string, TraeCloudUsage>>({});
+  const [traeLoading, setTraeLoading] = useState(true);
+  const [traeUsageLoading, setTraeUsageLoading] = useState(true);
+  const [traeBusy, setTraeBusy] = useState<string | null>(null);
+  const [traeError, setTraeError] = useState<string | null>(null);
+  const [traeEditingUid, setTraeEditingUid] = useState<string | null>(null);
+  const [traeDraftName, setTraeDraftName] = useState("");
+  const [traeAddBackup, setTraeAddBackup] = useState<string | null>(null);
+  const traeAddRun = useRef(0);
   const alive = useRef(true);
 
-  const loadUsages = useCallback(async () => {
+  const loadUsages = useCallback(async (force = false) => {
     if (!inTauri()) {
       setUsageLoading(false);
       return;
     }
     setUsageLoading(true);
     try {
-      const rows = await workbuddyCloudUsages();
+      const rows = await workbuddyCloudUsages(force);
       if (alive.current) {
         setUsages(Object.fromEntries(rows.map((row) => [row.uid, row])));
       }
@@ -137,7 +165,7 @@ export function CloudAccounts({ onWorkbuddyChanged }: Props) {
     }
   }, []);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (forceUsage = false) => {
     if (!inTauri()) {
       setLoading(false);
       setUsageLoading(false);
@@ -151,7 +179,7 @@ export function CloudAccounts({ onWorkbuddyChanged }: Props) {
         setError(null);
         setEditingUid((uid) => (uid && next.accounts.some((account) => account.uid === uid) ? uid : null));
       }
-      void loadUsages();
+      void loadUsages(forceUsage);
     } catch (cause) {
       if (alive.current) setError(reason(cause));
     } finally {
@@ -159,17 +187,59 @@ export function CloudAccounts({ onWorkbuddyChanged }: Props) {
     }
   }, [loadUsages]);
 
+  const loadTraeUsages = useCallback(async (force = false) => {
+    if (!inTauri()) {
+      setTraeUsageLoading(false);
+      return;
+    }
+    setTraeUsageLoading(true);
+    try {
+      const rows = await traeCloudUsages(force);
+      if (alive.current) {
+        setTraeUsages(Object.fromEntries(rows.map((row) => [row.uid, row])));
+      }
+    } catch {
+      // Keep the previous quota values when the refresh fails.
+    } finally {
+      if (alive.current) setTraeUsageLoading(false);
+    }
+  }, []);
+
+  const loadTrae = useCallback(async (forceUsage = false) => {
+    if (!inTauri()) {
+      setTraeLoading(false);
+      setTraeUsageLoading(false);
+      return;
+    }
+    setTraeLoading(true);
+    try {
+      const next = await traeCloudAccounts();
+      if (alive.current) {
+        setTraeData(next);
+        setTraeError(null);
+        setTraeEditingUid((uid) => (uid && next.accounts.some((account) => account.uid === uid) ? uid : null));
+      }
+      void loadTraeUsages(forceUsage);
+    } catch (cause) {
+      if (alive.current) setTraeError(reason(cause));
+    } finally {
+      if (alive.current) setTraeLoading(false);
+    }
+  }, [loadTraeUsages]);
+
   useEffect(() => {
     alive.current = true;
     void load();
+    void loadTrae();
     return () => {
       alive.current = false;
+      if (inTauri()) void traeCloudCancelAdd().catch(() => undefined);
     };
-  }, [load]);
+  }, [load, loadTrae]);
 
   const refreshAll = async () => {
-    if (!inTauri() || busy !== null) return;
-    await load();
+    if (!inTauri() || busy !== null || traeBusy !== null) return;
+    await Promise.all([load(true), loadTrae(true)]);
   };
 
   const addAccount = async () => {
@@ -274,6 +344,163 @@ export function CloudAccounts({ onWorkbuddyChanged }: Props) {
     }
   };
 
+  const importTrae = async () => {
+    if (!inTauri() || traeBusy !== null) return;
+    setTraeBusy("import");
+    setTraeError(null);
+    try {
+      const next = await traeCloudImport();
+      if (alive.current) setTraeData(next);
+      void loadTraeUsages(true);
+      await onTraeChanged();
+    } catch (cause) {
+      if (alive.current) setTraeError(reason(cause));
+    } finally {
+      if (alive.current) setTraeBusy(null);
+    }
+  };
+
+  const cancelTraeAdd = async () => {
+    traeAddRun.current += 1;
+    setTraeBusy(null);
+    setTraeAddBackup(null);
+    try {
+      await traeCloudCancelAdd();
+    } catch {
+      // Clearing the local waiting state is enough if the backend flow is gone.
+    }
+  };
+
+  const addTraeAccount = async () => {
+    if (!inTauri() || traeBusy !== null || busy !== null) return;
+    if (
+      !window.confirm(
+        "添加账号前需要先完全退出 Trae CN 客户端（包括托盘和后台进程）。\n\n" +
+          "A3Switch 会备份 Trae 登录文件，清除本机 Trae 的登录状态并打开 Trae CN。" +
+          "请在打开的 Trae CN 中登录要添加的账号，登录成功后会自动加入账号池。\n\n" +
+          "已保存的账号不会失效，当前使用的 Trae 账号也不会改变。是否继续？"
+      )
+    ) {
+      return;
+    }
+    const run = ++traeAddRun.current;
+    setTraeBusy("add-prepare");
+    setTraeError(null);
+    setTraeAddBackup(null);
+    try {
+      const prepared = await traeCloudPrepareAdd();
+      if (!alive.current || traeAddRun.current !== run) return;
+      setTraeAddBackup(prepared.backupPath);
+      setTraeBusy("add-wait");
+      const started = Date.now();
+      while (alive.current && traeAddRun.current === run) {
+        if (Date.now() - started > 300000) {
+          throw new Error(
+            "等待 Trae 登录超时。如果已经在 Trae 中登录完成，可点击“导入当前登录”；登录文件备份：" +
+              prepared.backupPath
+          );
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 1200));
+        if (!alive.current || traeAddRun.current !== run) return;
+        const poll = await traeCloudPollAdd();
+        if (!alive.current || traeAddRun.current !== run) return;
+        if (poll.status === "added" && poll.accounts) {
+          setTraeData(poll.accounts);
+          setTraeAddBackup(null);
+          void loadTraeUsages(true);
+          if (poll.activeChanged) await onTraeChanged();
+          return;
+        }
+      }
+    } catch (cause) {
+      if (alive.current && traeAddRun.current === run) {
+        setTraeError(reason(cause));
+        void traeCloudCancelAdd().catch(() => undefined);
+        try {
+          const next = await traeCloudAccounts();
+          if (alive.current && traeAddRun.current === run) setTraeData(next);
+        } catch {
+          // Keep the previous list when the refresh also fails.
+        }
+      }
+    } finally {
+      if (alive.current && traeAddRun.current === run) {
+        setTraeBusy(null);
+        setTraeAddBackup(null);
+      }
+    }
+  };
+
+  const switchTrae = async (account: TraeCloudAccount) => {
+    if (!inTauri() || traeBusy !== null) return;
+    setTraeBusy(`switch:${account.uid}`);
+    setTraeError(null);
+    try {
+      const next = await traeCloudSwitch(account.uid);
+      if (alive.current) setTraeData(next);
+      void loadTraeUsages();
+      await onTraeChanged();
+    } catch (cause) {
+      if (alive.current) setTraeError(reason(cause));
+      try {
+        const next = await traeCloudAccounts();
+        if (alive.current) setTraeData(next);
+      } catch {
+        // Keep the previous list when the refresh also fails.
+      }
+    } finally {
+      if (alive.current) setTraeBusy(null);
+    }
+  };
+
+  const removeTrae = async (account: TraeCloudAccount) => {
+    if (!inTauri() || traeBusy !== null || account.active) return;
+    if (!window.confirm(`确定删除账号「${account.nickname}」吗？将移除本机保存的该账号凭据。`)) {
+      return;
+    }
+    setTraeBusy(`remove:${account.uid}`);
+    setTraeError(null);
+    try {
+      const next = await traeCloudRemove(account.uid);
+      if (alive.current) setTraeData(next);
+      void loadTraeUsages();
+    } catch (cause) {
+      if (alive.current) setTraeError(reason(cause));
+    } finally {
+      if (alive.current) setTraeBusy(null);
+    }
+  };
+
+  const startTraeRename = (account: TraeCloudAccount) => {
+    setTraeEditingUid(account.uid);
+    setTraeDraftName(account.nickname);
+    setTraeError(null);
+  };
+
+  const cancelTraeRename = () => {
+    if (traeBusy !== null) return;
+    setTraeEditingUid(null);
+    setTraeDraftName("");
+  };
+
+  const saveTraeRename = async (account: TraeCloudAccount) => {
+    if (!inTauri() || traeBusy !== null) return;
+    setTraeBusy(`rename:${account.uid}`);
+    setTraeError(null);
+    try {
+      const next = await traeCloudRename(account.uid, traeDraftName);
+      if (alive.current) {
+        setTraeData(next);
+        setTraeEditingUid(null);
+        setTraeDraftName("");
+      }
+    } catch (cause) {
+      if (alive.current) setTraeError(reason(cause));
+    } finally {
+      if (alive.current) setTraeBusy(null);
+    }
+  };
+
   const toggleAutoRenew = async () => {
     if (!inTauri() || busy !== null || !data) return;
     setBusy("renew");
@@ -295,10 +522,10 @@ export function CloudAccounts({ onWorkbuddyChanged }: Props) {
         <button
           type="button"
           className="button"
-          disabled={loading || busy !== null || !inTauri()}
+          disabled={loading || traeLoading || busy !== null || traeBusy !== null || !inTauri()}
           onClick={() => void refreshAll()}
         >
-          {loading ? "刷新中…" : "刷新"}
+          {loading || traeLoading ? "刷新中…" : "刷新"}
         </button>
       </header>
 
@@ -459,6 +686,164 @@ export function CloudAccounts({ onWorkbuddyChanged }: Props) {
                   </button>
                 </div>
               </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      <section className="section" aria-labelledby="cloud-trae-title">
+        <div className="section-heading">
+          <h2 id="cloud-trae-title" className="cloud-name">
+            <ProviderMark id="trae" size={20} />
+            Trae
+          </h2>
+          <div className="section-actions">
+            <button
+              type="button"
+              className="button button-primary"
+              title="备份并清空 Trae 登录状态后在 Trae 中登录新账号；已保存的账号不会失效，当前使用账号不变"
+              disabled={!inTauri() || traeLoading || traeBusy !== null || busy !== null}
+              onClick={() => void addTraeAccount()}
+            >
+              {traeBusy === "add-prepare"
+                ? "准备中…"
+                : traeBusy === "add-wait"
+                  ? "等待登录…"
+                  : "添加账号"}
+            </button>
+            <button
+              type="button"
+              className="button"
+              title="读取本机 Trae CN 客户端的当前登录，加入账号池并切换为当前"
+              disabled={!inTauri() || traeLoading || traeBusy !== null || busy !== null}
+              onClick={() => void importTrae()}
+            >
+              {traeBusy === "import" ? "读取中…" : "导入当前登录"}
+            </button>
+          </div>
+        </div>
+
+        {traeError && <p className="cloud-error" role="alert">{traeError}</p>}
+        {traeBusy === "add-wait" && traeAddBackup && (
+          <p className="cloud-add-hint" role="status">
+            <span>请在已打开的 Trae CN 中登录要添加的账号，登录成功后会自动加入账号池，当前使用账号不会改变。</span>
+            <button type="button" className="button button-quiet" onClick={() => void cancelTraeAdd()}>
+              停止等待
+            </button>
+            <span className="cloud-account-meta">登录文件备份：{traeAddBackup}</span>
+          </p>
+        )}
+
+        {traeLoading ? (
+          <p className="empty">正在读取…</p>
+        ) : !inTauri() ? (
+          <p className="empty">请在桌面应用中使用。</p>
+        ) : !traeData?.accounts.length ? (
+          <p className="empty">暂无账号</p>
+        ) : (
+          <div className="cloud-account-list">
+            {traeData.accounts.map((account) => {
+              const avatar = avatarLabel(account);
+              return (
+                <div
+                  key={account.uid}
+                  className="cloud-account-row"
+                  data-active={account.active}
+                  data-provider="trae"
+                >
+                  <div className="cloud-account-avatar" data-wide={avatar.length > 1} aria-hidden="true">
+                    {avatar}
+                  </div>
+                  <div className="cloud-account-body">
+                    <div className="cloud-account-title">
+                      {traeEditingUid === account.uid ? (
+                        <form
+                          className="cloud-rename"
+                          onSubmit={(event) => {
+                            event.preventDefault();
+                            void saveTraeRename(account);
+                          }}
+                        >
+                          <input
+                            autoFocus
+                            value={traeDraftName}
+                            maxLength={32}
+                            placeholder="仅本机显示"
+                            aria-label="本机显示名称"
+                            disabled={traeBusy !== null}
+                            onChange={(event) => setTraeDraftName(event.target.value)}
+                            onKeyDown={(event) => {
+                              if (event.key === "Escape") cancelTraeRename();
+                            }}
+                          />
+                          <button
+                            type="submit"
+                            className="button button-primary"
+                            disabled={traeBusy !== null}
+                          >
+                            {traeBusy === `rename:${account.uid}` ? "保存中…" : "保存"}
+                          </button>
+                          <button
+                            type="button"
+                            className="button button-quiet"
+                            disabled={traeBusy !== null}
+                            onClick={cancelTraeRename}
+                          >
+                            取消
+                          </button>
+                        </form>
+                      ) : (
+                        <>
+                          <strong>{account.nickname || "Trae"}</strong>
+                          {account.active && <span className="cloud-badge">当前使用</span>}
+                          <button
+                            type="button"
+                            className="button button-quiet cloud-rename-button"
+                            disabled={traeBusy !== null}
+                            title="设置仅 A3 本地显示的名称"
+                            onClick={() => startTraeRename(account)}
+                          >
+                            改名
+                          </button>
+                        </>
+                      )}
+                    </div>
+                    <div className="cloud-account-meta">
+                      <span title={account.uid}>UID {maskUid(account.uid)}</span>
+                      <span>{formatExpiry(account.expiresAt)}</span>
+                      <span>{account.refreshable ? "临近过期自动续期" : "自动续期不可用"}</span>
+                    </div>
+                    <div className="cloud-account-quota">
+                      <span className="cloud-quota-label">剩余额度</span>
+                      <QuotaBar usage={traeUsages[account.uid]} loading={traeUsageLoading} />
+                    </div>
+                    {account.lastError && (
+                      <p className="cloud-account-error" role="alert">{account.lastError}</p>
+                    )}
+                  </div>
+                  <div className="cloud-account-actions">
+                    {!account.active && (
+                      <button
+                        type="button"
+                        className="button button-primary"
+                        disabled={traeBusy !== null || busy !== null}
+                        onClick={() => void switchTrae(account)}
+                      >
+                        {traeBusy === `switch:${account.uid}` ? "切换中…" : "切换为当前"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="button button-quiet"
+                      disabled={traeBusy !== null || busy !== null || account.active}
+                      title={account.active ? "当前使用的账号不能删除，请先切换到其他账号" : undefined}
+                      onClick={() => void removeTrae(account)}
+                    >
+                      {traeBusy === `remove:${account.uid}` ? "删除中…" : "删除"}
+                    </button>
+                  </div>
+                </div>
               );
             })}
           </div>

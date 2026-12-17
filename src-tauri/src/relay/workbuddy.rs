@@ -15,8 +15,9 @@
 //! `normalize` and `sanitize_text` exist for exactly those reasons — they are
 //! load-bearing, not defensive decoration.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -39,6 +40,7 @@ const LOGIN_PENDING_CODE: i64 = 11217;
 const ACCOUNT_PENDING_CODE: i64 = 12151;
 const RENEW_WINDOW_SECONDS: i64 = 10 * 24 * 60 * 60;
 const RENEW_RETRY_SECONDS: i64 = 3600;
+const CLOUD_USAGE_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkBuddyError {
@@ -219,6 +221,13 @@ pub struct CloudAccountUsage {
     pub uid: String,
     pub balance: Option<f64>,
     pub quota: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedCloudUsage {
+    balance: Option<f64>,
+    quota: Option<f64>,
+    fetched_at: Instant,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -493,6 +502,7 @@ pub struct WorkBuddy {
     previous: Option<PathBuf>,
     cloud_path: PathBuf,
     cloud: Mutex<CloudAccountsFile>,
+    cloud_usage_cache: Mutex<HashMap<String, CachedCloudUsage>>,
     http: reqwest::Client,
     version: String,
     models: Mutex<Option<Vec<ModelInfo>>>,
@@ -509,6 +519,7 @@ impl WorkBuddy {
             encrypted: false, warning: Mutex::new(None), previous: None,
             cloud_path: PathBuf::new(),
             cloud: Mutex::new(CloudAccountsFile::default()),
+            cloud_usage_cache: Mutex::new(HashMap::new()),
             http: reqwest::Client::new(),
             version: DEFAULT_VERSION.into(),
             models: Mutex::new(None),
@@ -566,6 +577,7 @@ impl WorkBuddy {
             auth: Mutex::new(auth),
             path, encrypted, previous, warning: Mutex::new(warning),
             cloud_path, cloud: Mutex::new(cloud),
+            cloud_usage_cache: Mutex::new(HashMap::new()),
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(30))
                 .build()
@@ -865,7 +877,10 @@ impl WorkBuddy {
         let key = account_key(&login.auth);
         let mut cloud = self.cloud.lock().await;
         cloud.upsert(&key, &login.auth, Some(&login.nickname), Some(&login.avatar_url));
-        self.write_cloud(&cloud).map_err(WorkBuddyError::Other)
+        self.write_cloud(&cloud).map_err(WorkBuddyError::Other)?;
+        drop(cloud);
+        self.invalidate_cloud_usage(&key).await;
+        Ok(())
     }
 
     pub async fn cloud_accounts(&self) -> Result<CloudAccountsView, WorkBuddyError> {
@@ -976,10 +991,33 @@ impl WorkBuddy {
         (live_uid, targets)
     }
 
-    pub async fn cloud_usages(&self) -> Vec<CloudAccountUsage> {
+    pub async fn cloud_usages(&self, force: bool) -> Vec<CloudAccountUsage> {
         let (_, targets) = self.cloud_targets().await;
+        let now = Instant::now();
         let mut results = Vec::with_capacity(targets.len());
+        let mut cached_hits: HashMap<String, CachedCloudUsage> = if force {
+            HashMap::new()
+        } else {
+            let cache = self.cloud_usage_cache.lock().await;
+            targets
+                .iter()
+                .filter_map(|(uid, _, _)| {
+                    cache
+                        .get(uid)
+                        .filter(|entry| now.duration_since(entry.fetched_at) < CLOUD_USAGE_TTL)
+                        .map(|entry| (uid.clone(), entry.clone()))
+                })
+                .collect()
+        };
         for (uid, auth, active) in targets {
+            if let Some(hit) = cached_hits.remove(&uid) {
+                results.push(CloudAccountUsage {
+                    uid,
+                    balance: hit.balance,
+                    quota: hit.quota,
+                });
+                continue;
+            }
             let summary = tokio::time::timeout(
                 Duration::from_secs(15),
                 self.cloud_usage_for(&uid, &auth, active),
@@ -987,13 +1025,29 @@ impl WorkBuddy {
             .await
             .ok()
             .and_then(|result| result.ok());
-            results.push(CloudAccountUsage {
-                uid,
+            let entry = CachedCloudUsage {
                 balance: summary.as_ref().map(|item| item.balance),
                 quota: summary.as_ref().and_then(|item| item.quota),
+                fetched_at: Instant::now(),
+            };
+            self.cloud_usage_cache.lock().await.insert(uid.clone(), entry.clone());
+            results.push(CloudAccountUsage {
+                uid,
+                balance: entry.balance,
+                quota: entry.quota,
             });
         }
+        let live_uids: std::collections::HashSet<String> =
+            results.iter().map(|item| item.uid.clone()).collect();
+        self.cloud_usage_cache
+            .lock()
+            .await
+            .retain(|uid, _| live_uids.contains(uid));
         results
+    }
+
+    async fn invalidate_cloud_usage(&self, uid: &str) {
+        self.cloud_usage_cache.lock().await.remove(uid);
     }
 
     pub async fn cloud_checkin_all(&self) -> CloudCheckinReport {
@@ -1021,6 +1075,14 @@ impl WorkBuddy {
             }
         });
         let results = futures_util::future::join_all(work).await;
+        {
+            let mut cache = self.cloud_usage_cache.lock().await;
+            for result in &results {
+                if result.outcome.is_some() {
+                    cache.remove(&result.uid);
+                }
+            }
+        }
         CloudCheckinReport { active_uid, results }
     }
 
@@ -1195,6 +1257,7 @@ impl WorkBuddy {
             }
             self.write_cloud(&cloud).map_err(WorkBuddyError::Other)?;
         }
+        self.invalidate_cloud_usage(uid).await;
         self.cloud_accounts().await
     }
 
@@ -1314,6 +1377,7 @@ impl WorkBuddy {
             auth: Mutex::new(auth), path: PathBuf::new(), encrypted: false,
             warning: Mutex::new(None), previous: None,
             cloud_path: PathBuf::new(), cloud: Mutex::new(CloudAccountsFile::default()),
+            cloud_usage_cache: Mutex::new(HashMap::new()),
             http: self.http.clone(), version: self.version.clone(), models: Mutex::new(None),
         };
         let verified = candidate.models(true).await?;
@@ -1699,7 +1763,20 @@ impl WorkBuddy {
 
     pub async fn usage(&self) -> Result<CreditSummary, WorkBuddyError> {
         let payload = self.billing("/billing/meter/get-user-resource-summary").await?;
-        credit_summary(&payload).ok_or_else(|| WorkBuddyError::Other("暂时无法读取 WorkBuddy 积分。".into()))
+        let summary = credit_summary(&payload)
+            .ok_or_else(|| WorkBuddyError::Other("暂时无法读取 WorkBuddy 积分。".into()))?;
+        let live = self.auth.lock().await.clone();
+        if live.is_usable() {
+            self.cloud_usage_cache.lock().await.insert(
+                account_key(&live),
+                CachedCloudUsage {
+                    balance: Some(summary.balance),
+                    quota: summary.quota,
+                    fetched_at: Instant::now(),
+                },
+            );
+        }
+        Ok(summary)
     }
 
     /// Read-only recovery for a claim made in another client or a duplicate
@@ -2064,22 +2141,30 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn cloud_usages_report_each_account_and_auto_renew_persists() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
         use axum::{routing::post, Router, Json};
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let domain = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new().route(
             "/billing/meter/get-user-resource-summary",
-            post(|headers: axum::http::HeaderMap| async move {
-                let (balance, quota) = if headers["authorization"].to_str().unwrap_or("")
-                    == "Bearer token-a"
-                {
-                    ("10.00", "100.00")
-                } else {
-                    ("50.00", "200.00")
-                };
-                Json(json!({"data":{"TotalCredits":balance,"Packages":[
-                    {"CycleTotalCapacity":quota,"CycleRemainCapacity":balance}
-                ]}}))
+            post(move |headers: axum::http::HeaderMap| {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let (balance, quota) = if headers["authorization"].to_str().unwrap_or("")
+                        == "Bearer token-a"
+                    {
+                        ("10.00", "100.00")
+                    } else {
+                        ("50.00", "200.00")
+                    };
+                    Json(json!({"data":{"TotalCredits":balance,"Packages":[
+                        {"CycleTotalCapacity":quota,"CycleRemainCapacity":balance}
+                    ]}}))
+                }
             }),
         );
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -2101,11 +2186,18 @@ mod tests {
             avatar_url: String::new(),
         };
         client.add_cloud_account(&login_b).await.unwrap();
-        let usages = client.cloud_usages().await;
+        let usages = client.cloud_usages(false).await;
         let a = usages.iter().find(|row| row.uid == "acct-a").unwrap();
         assert_eq!((a.balance, a.quota), (Some(10.0), Some(100.0)));
         let b = usages.iter().find(|row| row.uid == "acct-b").unwrap();
         assert_eq!((b.balance, b.quota), (Some(50.0), Some(200.0)));
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        let cached = client.cloud_usages(false).await;
+        assert_eq!(cached.len(), 2);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        let forced = client.cloud_usages(true).await;
+        assert_eq!(forced.len(), 2);
+        assert_eq!(requests.load(Ordering::SeqCst), 4);
         let view = client.set_cloud_auto_renew(false).await.unwrap();
         assert!(!view.auto_renew);
         let reopened = WorkBuddy::from_path(&dir, path.clone());

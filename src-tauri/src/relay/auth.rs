@@ -1,18 +1,31 @@
 //! Trae credential handling: reads the signed-in Trae CN account out of the
 //! IDE's own local storage and keeps its `Cloud-IDE-JWT` fresh through the
-//! same ExchangeToken call the IDE uses. Nothing here writes to Trae's files.
+//! same ExchangeToken call the IDE uses. The IDE's login state is only modified
+//! by the explicit add-account flow (clear the login key after backup) and by
+//! refreshing a token back after the IDE has fully exited.
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
 use aes::Aes128;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+use chrono::SecondsFormat;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha512};
 use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use super::wb_session;
 
 const SALT_A: [u8; 64] = [
     82, 9, 106, 213, 48, 54, 165, 56, 191, 64, 163, 158, 129, 243, 215, 251, 124, 227, 57, 130,
@@ -43,6 +56,10 @@ const STORAGE_KEY: &str = "iCubeAuthInfo://icube.cloudide";
 const DEFAULT_CLIENT_ID: &str = "ono9krqynydwx5";
 const DEFAULT_EXCHANGE_HOST: &str = "https://api.trae.cn";
 const REFRESH_MARGIN_SECS: u64 = 20 * 60;
+const CLOUD_ACCOUNTS_FILE: &str = "trae-cloud-accounts.json";
+const CLOUD_RETRY_SECS: i64 = 3600;
+const CLOUD_INVALID_RETRY_SECS: i64 = 30 * 24 * 3600;
+const TRAE_LOGIN_BACKUPS_DIR: &str = "trae-login-backups";
 
 type Aes128CbcDec = cbc::Decryptor<Aes128>;
 
@@ -60,6 +77,10 @@ pub enum AuthError {
     Io(String),
     #[error("凭据刷新失败: {0}")]
     Refresh(String),
+    #[error("账号授权已失效，请在 Trae CN 重新登录后导入：{0}")]
+    RefreshInvalid(String),
+    #[error("{0}")]
+    Other(String),
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -90,6 +111,190 @@ pub struct CredentialSummary {
     pub expires_at: Option<String>,
     pub expires_in_seconds: Option<i64>,
     pub refreshable: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TraeLoginSnapshot {
+    /// Complete decrypted Trae CN login record, kept for quota metadata and
+    /// safe write-back to the IDE storage file.
+    pub record: serde_json::Value,
+    /// Original encrypted `iCubeAuthInfo://icube.cloudide` envelope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct TraeCloudAccount {
+    uid: String,
+    nickname: String,
+    alias: String,
+    added_at: String,
+    credential: Credential,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    login: Option<TraeLoginSnapshot>,
+    last_error: Option<String>,
+    retry_after: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct TraeCloudAccountsFile {
+    version: u32,
+    active_uid: Option<String>,
+    accounts: Vec<TraeCloudAccount>,
+}
+
+impl Default for TraeCloudAccountsFile {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            active_uid: None,
+            accounts: Vec::new(),
+        }
+    }
+}
+
+impl TraeCloudAccountsFile {
+    fn upsert(
+        &mut self,
+        uid: &str,
+        credential: &Credential,
+        nickname: Option<&str>,
+        login: Option<&TraeLoginSnapshot>,
+    ) {
+        let nickname = nickname.map(str::trim).filter(|text| !text.is_empty());
+        if let Some(entry) = self.accounts.iter_mut().find(|entry| entry.uid == uid) {
+            entry.credential = credential.clone();
+            if let Some(login) = login {
+                entry.login = Some(login.clone());
+            }
+            if let Some(nickname) = nickname {
+                entry.nickname = nickname.to_string();
+            }
+            if entry.nickname.trim().is_empty() {
+                entry.nickname = default_trae_nickname(uid);
+            }
+            entry.last_error = None;
+            entry.retry_after = None;
+        } else {
+            self.accounts.push(TraeCloudAccount {
+                uid: uid.to_string(),
+                nickname: nickname.map(str::to_string).unwrap_or_else(|| default_trae_nickname(uid)),
+                alias: String::new(),
+                added_at: chrono::Utc::now().to_rfc3339(),
+                credential: credential.clone(),
+                login: login.cloned(),
+                last_error: None,
+                retry_after: None,
+            });
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraeCloudAccountView {
+    pub uid: String,
+    pub nickname: String,
+    pub added_at: String,
+    pub expires_at: Option<String>,
+    pub refreshable: bool,
+    pub active: bool,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraeCloudAccountsView {
+    pub active_uid: Option<String>,
+    pub accounts: Vec<TraeCloudAccountView>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraeAddPrepared {
+    pub storage_path: String,
+    pub backup_path: String,
+    pub cleared_keys: Vec<String>,
+    pub opened: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraeAddPoll {
+    pub status: String,
+    pub accounts: Option<TraeCloudAccountsView>,
+    pub active_changed: bool,
+}
+
+#[derive(Clone, Debug)]
+struct TraeAddFlow {
+    id: u64,
+    storage_path: PathBuf,
+    before_envelope: Option<String>,
+    started_at: i64,
+}
+
+impl TraeAddPoll {
+    fn pending() -> Self {
+        Self {
+            status: "pending".into(),
+            accounts: None,
+            active_changed: false,
+        }
+    }
+}
+
+fn credential_uid(credential: &Credential) -> String {
+    credential.user_id.trim().to_string()
+}
+
+fn default_trae_nickname(uid: &str) -> String {
+    let short: String = uid.chars().take(8).collect();
+    if short.is_empty() {
+        "Trae 账号".to_string()
+    } else {
+        format!("Trae 账号 {short}")
+    }
+}
+
+fn expires_at(credential: &Credential) -> Option<String> {
+    jwt_expiry(&credential.token)
+        .and_then(|exp| chrono::DateTime::from_timestamp(exp as i64, 0))
+        .map(|date| date.to_rfc3339())
+}
+
+fn cloud_view(cloud: &TraeCloudAccountsFile) -> TraeCloudAccountsView {
+    let active_uid = cloud.active_uid.clone();
+    let mut accounts: Vec<TraeCloudAccountView> = cloud
+        .accounts
+        .iter()
+        .map(|entry| {
+            let active = active_uid.as_deref() == Some(entry.uid.as_str());
+            let alias = entry.alias.trim();
+            let official = entry.nickname.trim();
+            let nickname = if !alias.is_empty() {
+                alias.to_string()
+            } else if official.is_empty() {
+                default_trae_nickname(&entry.uid)
+            } else {
+                official.to_string()
+            };
+            TraeCloudAccountView {
+                uid: entry.uid.clone(),
+                nickname,
+                added_at: entry.added_at.clone(),
+                expires_at: expires_at(&entry.credential),
+                refreshable: !entry.credential.refresh_token.trim().is_empty(),
+                active,
+                last_error: entry.last_error.clone(),
+            }
+        })
+        .collect();
+    accounts.sort_by_key(|account| !account.active);
+    TraeCloudAccountsView { active_uid, accounts }
 }
 
 fn xor64(a: &[u8; 64], b: &[u8; 64]) -> [u8; 64] {
@@ -159,6 +364,41 @@ pub fn decrypt_storage_value(b64_value: &str) -> Result<String, AuthError> {
         return Err(AuthError::Decrypt("storage integrity check failed".into()));
     }
     String::from_utf8(body.to_vec()).map_err(|e| AuthError::Decrypt(format!("utf8: {e}")))
+}
+
+/// Encrypt a value with the same `"tc"` AES-CBC envelope Trae CN writes to
+/// `storage.json`. Used when writing a refreshed token snapshot back to the
+/// IDE while Trae is closed.
+pub fn encrypt_storage_value(plaintext: &str) -> Result<String, AuthError> {
+    let mut random_bytes = [0u8; 32];
+    random_bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    random_bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    let salt = xor64(&SALT_A, &SALT_B);
+
+    let mut hasher = Sha512::new();
+    hasher.update(random_bytes);
+    let inner = hasher.finalize();
+    let mut hasher = Sha512::new();
+    hasher.update(inner);
+    hasher.update(salt);
+    let final_hash = hasher.finalize();
+    let key = &final_hash[..16];
+    let iv = &final_hash[16..32];
+
+    let body = plaintext.as_bytes();
+    let digest = Sha512::digest(body);
+    let mut payload = Vec::with_capacity(64 + body.len());
+    payload.extend_from_slice(&digest);
+    payload.extend_from_slice(body);
+
+    let ciphertext = cbc::Encryptor::<Aes128>::new(key.into(), iv.into())
+        .encrypt_padded_vec_mut::<Pkcs7>(&payload);
+
+    let mut out = Vec::with_capacity(6 + 32 + ciphertext.len());
+    out.extend_from_slice(&[0x74, 0x63, 0x05, 0x10, 0x00, 0x00]);
+    out.extend_from_slice(&random_bytes);
+    out.extend_from_slice(&ciphertext);
+    Ok(B64.encode(out))
 }
 
 /// Locate the Trae CN (or international) global storage file.
@@ -297,27 +537,99 @@ pub fn read_machine_id() -> String {
 
 /// Return Trae's decrypted account record.
 pub fn read_local_auth() -> Result<serde_json::Value, AuthError> {
-    let path = find_storage_file()?;
-    let text = std::fs::read_to_string(&path).map_err(|e| AuthError::Io(e.to_string()))?;
+    read_local_login().map(|login| login.record)
+}
+
+/// Read the signed-in Trae CN account out of the IDE's local storage.
+pub fn read_local_credential() -> Result<Credential, AuthError> {
+    read_local_login().map(|login| login.credential)
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalTraeLogin {
+    pub credential: Credential,
+    pub record: serde_json::Value,
+    pub envelope: String,
+    pub storage_path: PathBuf,
+}
+
+impl LocalTraeLogin {
+    pub fn snapshot(&self) -> TraeLoginSnapshot {
+        TraeLoginSnapshot {
+            record: self.record.clone(),
+            envelope: Some(self.envelope.clone()),
+        }
+    }
+}
+
+fn credential_from_record(record: &serde_json::Value) -> Result<Credential, AuthError> {
+    let token = record
+        .get("token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(AuthError::NoToken)?
+        .to_string();
+    let host = record
+        .get("host")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim_end_matches('/')
+        .to_string();
+    let host = if host.is_empty() || host.contains("mchost.guru") || host.contains("trae-api-") {
+        DEFAULT_EXCHANGE_HOST.to_string()
+    } else {
+        host
+    };
+    let user_id = record
+        .get("userId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| jwt_user_id(&token));
+    Ok(Credential {
+        token,
+        user_id,
+        refresh_token: record
+            .get("refreshToken")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        client_id: std::env::var("TRAE_CLIENT_ID").unwrap_or_else(|_| DEFAULT_CLIENT_ID.into()),
+        exchange_host: host,
+    })
+}
+
+fn decode_login_text(text: &str) -> Result<LocalTraeLogin, AuthError> {
+    let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
     let data: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| AuthError::Io(e.to_string()))?;
+        serde_json::from_str(clean).map_err(|e| AuthError::Io(e.to_string()))?;
     let raw = data
         .get(STORAGE_KEY)
         .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .ok_or(AuthError::NoLoginRecord)?;
     let decrypted = decrypt_storage_value(raw)?;
     let record: serde_json::Value =
         serde_json::from_str(&decrypted).map_err(|e| AuthError::Decrypt(e.to_string()))?;
-    let has_token = record
-        .get("token")
-        .and_then(|v| v.as_str())
-        .map(|s| !s.is_empty())
-        .unwrap_or(false);
-    if !has_token {
-        return Err(AuthError::NoToken);
-    }
-    Ok(record)
+    let credential = credential_from_record(&record)?;
+    Ok(LocalTraeLogin {
+        credential,
+        record,
+        envelope: raw.to_string(),
+        storage_path: PathBuf::new(),
+    })
+}
+
+pub fn read_local_login_from(path: &Path) -> Result<LocalTraeLogin, AuthError> {
+    let text = std::fs::read_to_string(path).map_err(|e| AuthError::Io(e.to_string()))?;
+    let mut login = decode_login_text(&text)?;
+    login.storage_path = path.to_path_buf();
+    Ok(login)
+}
+
+pub fn read_local_login() -> Result<LocalTraeLogin, AuthError> {
+    let path = find_storage_file()?;
+    read_local_login_from(&path)
 }
 
 fn jwt_payload(token: &str) -> Option<serde_json::Value> {
@@ -353,11 +665,409 @@ fn now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
+pub fn jwt_issued_at(token: &str) -> Option<f64> {
+    jwt_payload(token)?.get("iat")?.as_f64()
+}
+
+fn token_rank(token: &str) -> Option<(i64, i64)> {
+    let payload = jwt_payload(token)?;
+    let iat = payload.get("iat")?.as_f64()? as i64;
+    let exp = payload.get("exp")?.as_f64()? as i64;
+    Some((iat, exp))
+}
+
+/// Whether `candidate` is a newer credential than `existing`.
+/// Non-JWT opaque tokens are only allowed to fill a missing/older JWT, never
+/// overwrite a JWT credential we cannot compare.
+pub(crate) fn credential_is_newer(candidate: &Credential, existing: &Credential) -> bool {
+    if candidate.token.trim().is_empty() {
+        return false;
+    }
+    if candidate.token == existing.token {
+        return false;
+    }
+    match (token_rank(&candidate.token), token_rank(&existing.token)) {
+        (Some((ci, ce)), Some((si, se))) => ci > si || (ci == si && ce >= se),
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RefreshOutcome {
+    credential: Credential,
+    token_expire_at: Option<i64>,
+    refresh_expire_at: Option<i64>,
+}
+
+fn epoch_millis_to_rfc3339(value: i64) -> Option<String> {
+    let millis = if value.abs() >= 100_000_000_000 {
+        value
+    } else {
+        value.checked_mul(1000)?
+    };
+    chrono::DateTime::from_timestamp_millis(millis)
+        .map(|date| date.to_rfc3339_opts(SecondsFormat::Millis, true))
+}
+
+fn jwt_expiry_to_rfc3339(token: &str) -> Option<String> {
+    let exp = jwt_expiry(token)? as i64;
+    chrono::DateTime::from_timestamp(exp, 0)
+        .map(|date| date.to_rfc3339_opts(SecondsFormat::Millis, true))
+}
+
+fn apply_outcome_to_record(record: &mut serde_json::Value, outcome: &RefreshOutcome) {
+    let Some(obj) = record.as_object_mut() else {
+        return;
+    };
+    obj.insert("token".into(), json!(outcome.credential.token));
+    obj.insert("refreshToken".into(), json!(outcome.credential.refresh_token));
+    if let Some(expired) = outcome
+        .token_expire_at
+        .and_then(epoch_millis_to_rfc3339)
+        .or_else(|| jwt_expiry_to_rfc3339(&outcome.credential.token))
+    {
+        obj.insert("expiredAt".into(), json!(expired));
+    }
+    if let Some(expired) = outcome.refresh_expire_at.and_then(epoch_millis_to_rfc3339) {
+        obj.insert("refreshExpiredAt".into(), json!(expired));
+    }
+    obj.insert(
+        "tokenReleaseAt".into(),
+        json!(chrono::Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)),
+    );
+}
+
+impl TraeLoginSnapshot {
+    fn mark_refreshed(&mut self, outcome: &RefreshOutcome) {
+        apply_outcome_to_record(&mut self.record, outcome);
+        self.envelope = None;
+    }
+}
+
+#[derive(Debug)]
+struct TopLevelMember {
+    key: String,
+    key_start: usize,
+    value_start: usize,
+    value_end: usize,
+}
+
+fn json_scan_string(bytes: &[u8], start: usize) -> Result<usize, String> {
+    if bytes.get(start) != Some(&b'"') {
+        return Err("expected JSON string".into());
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Ok(i + 1),
+            _ => i += 1,
+        }
+    }
+    Err("unterminated JSON string".into())
+}
+
+fn json_scan_value(bytes: &[u8], start: usize) -> Result<usize, String> {
+    match bytes.get(start) {
+        Some(b'"') => json_scan_string(bytes, start),
+        Some(b'{') | Some(b'[') => {
+            let mut depth = 0usize;
+            let mut i = start;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'"' => {
+                        i = json_scan_string(bytes, i)?;
+                        continue;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return Ok(i + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            Err("unterminated JSON value".into())
+        }
+        Some(_) => {
+            let mut i = start;
+            while i < bytes.len()
+                && !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                i += 1;
+            }
+            if i == start {
+                Err("missing JSON value".into())
+            } else {
+                Ok(i)
+            }
+        }
+        None => Err("unexpected end of JSON".into()),
+    }
+}
+
+fn skip_json_ws(bytes: &[u8], mut index: usize) -> usize {
+    while index < bytes.len() && matches!(bytes[index], b' ' | b'\t' | b'\r' | b'\n') {
+        index += 1;
+    }
+    index
+}
+
+fn top_level_json_members(text: &str) -> Result<Vec<TopLevelMember>, String> {
+    let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let offset = text.len() - clean.len();
+    let bytes = clean.as_bytes();
+    let mut i = skip_json_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return Err("storage root is not a JSON object".into());
+    }
+    i += 1;
+    let mut members = Vec::new();
+    loop {
+        i = skip_json_ws(bytes, i);
+        if bytes.get(i) == Some(&b'}') {
+            break;
+        }
+        if !members.is_empty() {
+            if bytes.get(i) != Some(&b',') {
+                return Err("expected comma in JSON object".into());
+            }
+            i += 1;
+            i = skip_json_ws(bytes, i);
+        }
+        let key_start = i + offset;
+        let key_end = json_scan_string(bytes, i)?;
+        let key: String =
+            serde_json::from_str(&clean[i..key_end]).map_err(|e| e.to_string())?;
+        i = skip_json_ws(bytes, key_end);
+        if bytes.get(i) != Some(&b':') {
+            return Err("expected colon in JSON object".into());
+        }
+        i += 1;
+        i = skip_json_ws(bytes, i);
+        let value_start = i + offset;
+        let value_end_rel = json_scan_value(bytes, i)?;
+        let value_end = value_end_rel + offset;
+        members.push(TopLevelMember {
+            key,
+            key_start,
+            value_start,
+            value_end,
+        });
+        i = value_end_rel;
+    }
+    Ok(members)
+}
+
+fn validate_json_text(text: &str) -> Result<serde_json::Value, String> {
+    let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
+    serde_json::from_str(clean).map_err(|e| e.to_string())
+}
+
+/// Remove top-level members without re-serializing the rest of the file.
+pub(crate) fn remove_top_level_json_keys(text: &str, keys: &[&str]) -> Result<String, String> {
+    let mut current = text.to_string();
+    for key in keys {
+        let members = top_level_json_members(&current)?;
+        let Some(index) = members.iter().position(|member| member.key == *key) else {
+            continue;
+        };
+        let member = &members[index];
+        let (start, end) = if index + 1 < members.len() {
+            (member.key_start, members[index + 1].key_start)
+        } else if index > 0 {
+            let previous = &members[index - 1];
+            let comma = current[previous.value_end..member.key_start]
+                .find(',')
+                .map(|offset| previous.value_end + offset)
+                .ok_or_else(|| "missing comma before last member".to_string())?;
+            (comma, member.value_end)
+        } else {
+            (member.key_start, member.value_end)
+        };
+        current.replace_range(start..end, "");
+        validate_json_text(&current)?;
+    }
+    Ok(current)
+}
+
+/// Replace one top-level JSON string value, preserving every other byte.
+pub(crate) fn replace_top_level_json_string_member(
+    text: &str,
+    key: &str,
+    value: &str,
+) -> Result<String, String> {
+    let members = top_level_json_members(text)?;
+    let member = members
+        .iter()
+        .find(|member| member.key == key)
+        .ok_or_else(|| "JSON member not found".to_string())?;
+    let encoded = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    let mut out = String::with_capacity(text.len() + encoded.len());
+    out.push_str(&text[..member.value_start]);
+    out.push_str(&encoded);
+    out.push_str(&text[member.value_end..]);
+    validate_json_text(&out)?;
+    Ok(out)
+}
+
+fn split_storage_bytes(bytes: &[u8]) -> Result<(bool, String), String> {
+    let has_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+    let body = if has_bom { &bytes[3..] } else { bytes };
+    let text = std::str::from_utf8(body).map_err(|e| e.to_string())?.to_string();
+    Ok((has_bom, text))
+}
+
+fn encode_storage_text(has_bom: bool, text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() + 3);
+    if has_bom {
+        out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    }
+    out.extend_from_slice(text.as_bytes());
+    out
+}
+
+fn read_storage_raw(path: &Path) -> Result<(bool, String, Vec<u8>), String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let (has_bom, text) = split_storage_bytes(&bytes)?;
+    Ok((has_bom, text, bytes))
+}
+
+fn write_storage_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    tmp.write_all(bytes).map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    tmp.persist(path).map_err(|e| e.error.to_string())?;
+    Ok(())
+}
+
+fn hidden_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    command
+}
+
+fn trae_running_status() -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        let output = hidden_command("tasklist")
+            .args(["/FO", "CSV", "/NH"])
+            .output()
+            .map_err(|e| format!("无法执行 tasklist：{e}"))?;
+        if !output.status.success() {
+            return Err("无法确认 Trae CN 进程状态（tasklist 执行失败）。".into());
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            let line = line.trim();
+            if !line.starts_with('"') {
+                continue;
+            }
+            let Some(end) = line[1..].find('"') else {
+                continue;
+            };
+            let name = line[1..1 + end].to_ascii_lowercase();
+            if matches!(name.as_str(), "trae cn.exe" | "trae.exe" | "trae solo cn.exe") {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    #[cfg(not(windows))]
+    {
+        Err("当前系统不支持检测 Trae CN 进程。".into())
+    }
+}
+
+fn default_storage_path() -> Option<PathBuf> {
+    let appdata = std::env::var_os("APPDATA")?;
+    Some(
+        PathBuf::from(appdata)
+            .join("Trae CN")
+            .join("User")
+            .join("globalStorage")
+            .join("storage.json"),
+    )
+}
+
+fn find_trae_executable() -> Option<PathBuf> {
+    if let Ok(value) = std::env::var("TRAE_EXE") {
+        let path = PathBuf::from(value.trim());
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(output) = hidden_command("reg")
+            .args([
+                "query",
+                "HKCU\\Software\\Classes\\trae-cn\\shell\\open\\command",
+                "/ve",
+            ])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines() {
+                if let Some(first) = line.find('"') {
+                    if let Some(second) = line[first + 1..].find('"') {
+                        let candidate = PathBuf::from(&line[first + 1..first + 1 + second]);
+                        if candidate.is_file() {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+        }
+        for root in [
+            std::env::var_os("LOCALAPPDATA"),
+            std::env::var_os("ProgramFiles"),
+            std::env::var_os("ProgramFiles(x86)"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for rel in ["Programs\\Trae CN\\Trae CN.exe", "Trae CN\\Trae CN.exe"] {
+                let candidate = PathBuf::from(&root).join(rel);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn launch_trae(exe: &Path) -> Result<(), String> {
+    let mut command = Command::new(exe);
+    if let Some(parent) = exe.parent() {
+        command.current_dir(parent);
+    }
+    command.spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
 /// Keeps one account's Cloud-IDE-JWT usable for the lifetime of the process.
 pub struct CredentialStore {
     inner: Mutex<Option<Credential>>,
     source: Mutex<String>,
     http: reqwest::Client,
+    cloud_path: PathBuf,
+    config_dir: PathBuf,
+    cloud: Mutex<TraeCloudAccountsFile>,
+    renew_lock: Mutex<()>,
+    add_flow: Mutex<Option<TraeAddFlow>>,
+    add_flow_seq: AtomicU64,
+    add_cancel_epoch: AtomicU64,
+    #[cfg(test)]
+    local_storage_override: Option<PathBuf>,
+    #[cfg(test)]
+    trae_running_override: Option<bool>,
 }
 
 impl Default for CredentialStore {
@@ -386,7 +1096,969 @@ impl CredentialStore {
                 .timeout(Duration::from_secs(30))
                 .build()
                 .unwrap_or_default(),
+            cloud_path: PathBuf::new(),
+            config_dir: PathBuf::new(),
+            cloud: Mutex::new(TraeCloudAccountsFile::default()),
+            renew_lock: Mutex::new(()),
+            add_flow: Mutex::new(None),
+            add_flow_seq: AtomicU64::new(1),
+            add_cancel_epoch: AtomicU64::new(0),
+            #[cfg(test)]
+            local_storage_override: None,
+            #[cfg(test)]
+            trae_running_override: None,
         }
+    }
+
+    /// Desktop store backed by the DPAPI-encrypted Trae cloud account vault.
+    pub fn with_config_dir(config_dir: &Path) -> Self {
+        let cloud_path = config_dir.join(CLOUD_ACCOUNTS_FILE);
+        let mut cloud = if cloud_path.exists() {
+            match wb_session::load_json::<TraeCloudAccountsFile>(&cloud_path) {
+                Ok((file, _)) => file,
+                Err(_) => {
+                    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+                    let backup = config_dir.join(format!(
+                        "{CLOUD_ACCOUNTS_FILE}.corrupt-{stamp}.bak"
+                    ));
+                    let _ = std::fs::copy(&cloud_path, &backup);
+                    TraeCloudAccountsFile::default()
+                }
+            }
+        } else {
+            TraeCloudAccountsFile::default()
+        };
+        let mut dirty = false;
+        if cloud.accounts.is_empty() {
+            if let Ok(local) = read_local_login() {
+                let uid = credential_uid(&local.credential);
+                if !uid.is_empty() && !local.credential.token.trim().is_empty() {
+                    cloud.upsert(&uid, &local.credential, None, Some(&local.snapshot()));
+                    cloud.active_uid = Some(uid);
+                    dirty = true;
+                }
+            }
+        }
+        if let Some(active) = cloud.active_uid.clone() {
+            if !cloud.accounts.iter().any(|account| account.uid == active) {
+                cloud.active_uid = cloud.accounts.first().map(|account| account.uid.clone());
+                dirty = true;
+            }
+        } else if let Some(first) = cloud.accounts.first() {
+            cloud.active_uid = Some(first.uid.clone());
+            dirty = true;
+        }
+        if dirty {
+            let _ = wb_session::save_json(&cloud_path, &cloud, cfg!(windows));
+        }
+        let inner = cloud
+            .active_uid
+            .as_ref()
+            .and_then(|uid| cloud.accounts.iter().find(|account| &account.uid == uid))
+            .map(|account| account.credential.clone());
+        let source = if inner.is_some() { "cloud-account".to_string() } else { "none".to_string() };
+        Self {
+            inner: Mutex::new(inner),
+            source: Mutex::new(source),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .unwrap_or_default(),
+            cloud_path,
+            config_dir: config_dir.to_path_buf(),
+            cloud: Mutex::new(cloud),
+            renew_lock: Mutex::new(()),
+            add_flow: Mutex::new(None),
+            add_flow_seq: AtomicU64::new(1),
+            add_cancel_epoch: AtomicU64::new(0),
+            #[cfg(test)]
+            local_storage_override: None,
+            #[cfg(test)]
+            trae_running_override: None,
+        }
+    }
+
+    fn write_cloud(&self, cloud: &TraeCloudAccountsFile) -> Result<(), String> {
+        if self.cloud_path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        wb_session::save_json(&self.cloud_path, cloud, cfg!(windows))
+    }
+
+    pub async fn cloud_accounts(&self) -> TraeCloudAccountsView {
+        let cloud = self.cloud.lock().await;
+        cloud_view(&cloud)
+    }
+
+    /// Credentials for every saved Trae account, preferring the live active
+    /// credential when it belongs to the pool. Callers must never log or expose
+    /// these values; they are only used to query quotas.
+    pub async fn cloud_usage_credentials(&self) -> Vec<(String, Credential)> {
+        let inner = self.inner.lock().await.clone();
+        let inner_uid = inner.as_ref().map(credential_uid);
+        let cloud = self.cloud.lock().await;
+        let mut targets = Vec::with_capacity(cloud.accounts.len());
+        for account in &cloud.accounts {
+            let credential = if inner_uid.as_deref() == Some(account.uid.as_str()) {
+                inner
+                    .as_ref()
+                    .cloned()
+                    .unwrap_or_else(|| account.credential.clone())
+            } else {
+                account.credential.clone()
+            };
+            if credential.token.trim().is_empty() {
+                continue;
+            }
+            targets.push((account.uid.clone(), credential));
+        }
+        targets
+    }
+
+    pub async fn import_cloud_credential(
+        &self,
+        credential: Credential,
+        login: Option<TraeLoginSnapshot>,
+    ) -> Result<TraeCloudAccountsView, AuthError> {
+        let uid = credential_uid(&credential);
+        if uid.is_empty() {
+            return Err(AuthError::Other("Trae 登录态缺少账号 ID，无法导入。".into()));
+        }
+        if credential.token.trim().is_empty() {
+            return Err(AuthError::NoToken);
+        }
+        let _renew = self.renew_lock.lock().await;
+        let mut inner = self.inner.lock().await;
+        let mut cloud = self.cloud.lock().await;
+        if let Some(current) = inner.as_ref() {
+            let current_uid = credential_uid(current);
+            if let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == current_uid) {
+                if credential_is_newer(current, &entry.credential)
+                    || entry.credential.token == current.token
+                {
+                    entry.credential = current.clone();
+                }
+            }
+        }
+        if let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == uid) {
+            if credential_is_newer(&credential, &entry.credential) {
+                entry.credential = credential.clone();
+                if let Some(login) = &login {
+                    entry.login = Some(login.clone());
+                }
+                entry.last_error = None;
+                entry.retry_after = None;
+            } else if credential.token == entry.credential.token {
+                if entry.credential.refresh_token.trim().is_empty()
+                    && !credential.refresh_token.trim().is_empty()
+                {
+                    entry.credential.refresh_token = credential.refresh_token.clone();
+                }
+                if let Some(login) = &login {
+                    entry.login = Some(login.clone());
+                }
+                entry.last_error = None;
+                entry.retry_after = None;
+            }
+        } else {
+            cloud.upsert(&uid, &credential, None, login.as_ref());
+        }
+        // Importing the Trae CN login is an explicit request to use that account.
+        cloud.active_uid = Some(uid.clone());
+        if let Some(entry) = cloud.accounts.iter().find(|entry| entry.uid == uid) {
+            *inner = Some(entry.credential.clone());
+        }
+        let view = cloud_view(&cloud);
+        self.write_cloud(&cloud).map_err(AuthError::Other)?;
+        drop(cloud);
+        drop(inner);
+        *self.source.lock().await = "cloud-account".into();
+        Ok(view)
+    }
+
+    /// Add or update an account without changing the active account (unless the
+    /// vault had no active account yet). Returns the view and whether the active
+    /// credential was touched.
+    pub async fn add_cloud_credential(
+        &self,
+        credential: Credential,
+        login: Option<TraeLoginSnapshot>,
+    ) -> Result<(TraeCloudAccountsView, bool), AuthError> {
+        let _renew = self.renew_lock.lock().await;
+        self.add_cloud_credential_locked(credential, login).await
+    }
+
+    /// Same as `add_cloud_credential`, but callers must already hold `renew_lock`.
+    async fn add_cloud_credential_locked(
+        &self,
+        credential: Credential,
+        login: Option<TraeLoginSnapshot>,
+    ) -> Result<(TraeCloudAccountsView, bool), AuthError> {
+        let uid = credential_uid(&credential);
+        if uid.is_empty() {
+            return Err(AuthError::Other("Trae 登录态缺少账号 ID，无法导入。".into()));
+        }
+        if credential.token.trim().is_empty() {
+            return Err(AuthError::NoToken);
+        }
+        let mut inner = self.inner.lock().await;
+        let mut cloud = self.cloud.lock().await;
+        if let Some(current) = inner.as_ref() {
+            let current_uid = credential_uid(current);
+            if let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == current_uid) {
+                if credential_is_newer(current, &entry.credential)
+                    || entry.credential.token == current.token
+                {
+                    entry.credential = current.clone();
+                }
+            }
+        }
+        if let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == uid) {
+            if credential_is_newer(&credential, &entry.credential) {
+                entry.credential = credential.clone();
+                if let Some(login) = &login {
+                    entry.login = Some(login.clone());
+                }
+                entry.last_error = None;
+                entry.retry_after = None;
+            } else if credential.token == entry.credential.token {
+                if entry.credential.refresh_token.trim().is_empty()
+                    && !credential.refresh_token.trim().is_empty()
+                {
+                    entry.credential.refresh_token = credential.refresh_token.clone();
+                }
+                if let Some(login) = &login {
+                    entry.login = Some(login.clone());
+                }
+                entry.last_error = None;
+                entry.retry_after = None;
+            }
+        } else {
+            cloud.upsert(&uid, &credential, None, login.as_ref());
+        }
+        let became_active = if cloud.active_uid.is_none() {
+            cloud.active_uid = Some(uid.clone());
+            true
+        } else {
+            false
+        };
+        let active_touched = became_active || cloud.active_uid.as_deref() == Some(uid.as_str());
+        if active_touched {
+            if let Some(entry) = cloud.accounts.iter().find(|entry| entry.uid == uid) {
+                *inner = Some(entry.credential.clone());
+            }
+        }
+        let view = cloud_view(&cloud);
+        self.write_cloud(&cloud).map_err(AuthError::Other)?;
+        drop(cloud);
+        drop(inner);
+        if active_touched {
+            *self.source.lock().await = "cloud-account".into();
+        }
+        Ok((view, active_touched))
+    }
+
+    pub async fn switch_cloud_account(&self, uid: &str) -> Result<TraeCloudAccountsView, AuthError> {
+        let uid = uid.trim();
+        if uid.is_empty() {
+            return Err(AuthError::Other("账号标识不能为空。".into()));
+        }
+        let _renew = self.renew_lock.lock().await;
+        {
+            let inner = self.inner.lock().await;
+            let mut cloud = self.cloud.lock().await;
+            if let Some(current) = inner.as_ref() {
+                let current_uid = credential_uid(current);
+                if let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == current_uid) {
+                    if credential_is_newer(current, &entry.credential)
+                        || entry.credential.token == current.token
+                    {
+                        entry.credential = current.clone();
+                    }
+                }
+            }
+        }
+        if self.add_flow.lock().await.is_none() {
+            if let Some(local) = self.read_local_login_opt() {
+                if credential_uid(&local.credential) == uid {
+                    self.apply_local_sync(&local).await;
+                }
+            }
+        }
+        let Some(mut target_initial) = ({
+            let cloud = self.cloud.lock().await;
+            cloud.accounts.iter().find(|entry| entry.uid == uid).cloned()
+        }) else {
+            return Err(AuthError::Other("找不到该账号，请先在 Trae 客户端登录后导入。".into()));
+        };
+        if target_initial.credential.token.trim().is_empty() {
+            return Err(AuthError::NoToken);
+        }
+        if needs_refresh(&target_initial.credential) {
+            let local = if self.add_flow.lock().await.is_none() {
+                self.read_local_login_opt()
+            } else {
+                None
+            };
+            let owns = local
+                .as_ref()
+                .is_some_and(|snap| credential_uid(&snap.credential) == uid);
+            if let Some(snap) = &local {
+                if owns && credential_is_newer(&snap.credential, &target_initial.credential) {
+                    self.apply_local_sync(snap).await;
+                    if let Some(updated) = self
+                        .cloud
+                        .lock()
+                        .await
+                        .accounts
+                        .iter()
+                        .find(|entry| entry.uid == uid)
+                        .cloned()
+                    {
+                        target_initial = updated;
+                    }
+                }
+            }
+            if needs_refresh(&target_initial.credential) {
+                let running = self.is_trae_running_for();
+                let token_valid = jwt_expiry(&target_initial.credential.token)
+                    .map_or(false, |exp| exp > now_secs());
+                let retry_due = self.refresh_retry_due(uid).await;
+                if !retry_due {
+                    if !token_valid {
+                        return Err(AuthError::Other(
+                            "账号授权已失效，请在 Trae CN 重新登录后导入。".into(),
+                        ));
+                    }
+                } else if !(owns && running && token_valid) {
+                    match self.exchange_refresh_meta(&target_initial.credential).await {
+                        Ok(outcome) => {
+                            self.commit_refreshed_locked(
+                                uid,
+                                &target_initial.credential,
+                                &outcome,
+                                local.as_ref(),
+                                owns,
+                                running,
+                            )
+                            .await;
+                        }
+                        Err(error) => {
+                            self.mark_cloud_refresh_error(uid, &target_initial.credential, &error)
+                                .await;
+                            if !token_valid {
+                                let message = if matches!(error, AuthError::RefreshInvalid(_)) {
+                                    error.to_string()
+                                } else {
+                                    format!("账号刷新失败：{error}")
+                                };
+                                return Err(AuthError::Other(message));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut inner = self.inner.lock().await;
+        let mut cloud = self.cloud.lock().await;
+        let Some(target) = cloud.accounts.iter().find(|entry| entry.uid == uid).cloned() else {
+            return Err(AuthError::Other("找不到该账号，请先在 Trae 客户端登录后导入。".into()));
+        };
+        let previous_active = cloud.active_uid.clone();
+        cloud.active_uid = Some(uid.to_string());
+        if let Err(error) = self.write_cloud(&cloud) {
+            cloud.active_uid = previous_active;
+            return Err(AuthError::Other(error));
+        }
+        let view = cloud_view(&cloud);
+        *inner = Some(target.credential);
+        drop(cloud);
+        drop(inner);
+        *self.source.lock().await = "cloud-account".into();
+        Ok(view)
+    }
+
+    pub async fn rename_cloud_account(
+        &self,
+        uid: &str,
+        name: &str,
+    ) -> Result<TraeCloudAccountsView, AuthError> {
+        let uid = uid.trim();
+        let alias: String = name.trim().chars().take(32).collect();
+        let _renew = self.renew_lock.lock().await;
+        let mut cloud = self.cloud.lock().await;
+        let mut next = cloud.clone();
+        let Some(entry) = next.accounts.iter_mut().find(|entry| entry.uid == uid) else {
+            return Err(AuthError::Other("找不到该账号。".into()));
+        };
+        entry.alias = alias;
+        self.write_cloud(&next).map_err(AuthError::Other)?;
+        *cloud = next;
+        Ok(cloud_view(&cloud))
+    }
+
+    pub async fn remove_cloud_account(&self, uid: &str) -> Result<TraeCloudAccountsView, AuthError> {
+        let uid = uid.trim();
+        let _renew = self.renew_lock.lock().await;
+        let inner = self.inner.lock().await;
+        let current_uid = inner.as_ref().map(credential_uid);
+        let mut cloud = self.cloud.lock().await;
+        if cloud.active_uid.as_deref() == Some(uid) || current_uid.as_deref() == Some(uid) {
+            return Err(AuthError::Other(
+                "当前使用的账号不能删除，请先切换到其他账号。".into(),
+            ));
+        }
+        let mut next = cloud.clone();
+        let before = next.accounts.len();
+        next.accounts.retain(|entry| entry.uid != uid);
+        if next.accounts.len() == before {
+            return Err(AuthError::Other("找不到该账号。".into()));
+        }
+        self.write_cloud(&next).map_err(AuthError::Other)?;
+        *cloud = next;
+        Ok(cloud_view(&cloud))
+    }
+
+    /// Refresh saved Trae accounts whose access token is near expiry, persisting
+    /// rotated refresh tokens back into the encrypted vault. Before refreshing,
+    /// pull the latest credential for the account logged into the Trae IDE and
+    /// defer to a running IDE for its own account.
+    pub async fn renew_cloud_if_due(&self) {
+        if self.cloud_path.as_os_str().is_empty() {
+            return;
+        }
+        if self.add_flow.lock().await.is_none() {
+            let _renew = self.renew_lock.lock().await;
+            self.sync_local_cloud_credential_locked().await;
+        }
+        let now = chrono::Utc::now().timestamp();
+        let candidates: Vec<TraeCloudAccount> = {
+            let cloud = self.cloud.lock().await;
+            cloud
+                .accounts
+                .iter()
+                .filter(|account| account.retry_after.map_or(true, |retry_at| now >= retry_at))
+                .filter(|account| {
+                    !account.credential.refresh_token.trim().is_empty()
+                        && needs_refresh(&account.credential)
+                })
+                .cloned()
+                .collect()
+        };
+        for account in candidates {
+            let _renew = self.renew_lock.lock().await;
+            let Some(current) = ({
+                let cloud = self.cloud.lock().await;
+                cloud
+                    .accounts
+                    .iter()
+                    .find(|entry| entry.uid == account.uid)
+                    .cloned()
+            }) else {
+                continue;
+            };
+            if !current
+                .retry_after
+                .map_or(true, |retry_at| chrono::Utc::now().timestamp() >= retry_at)
+                || current.credential.refresh_token.trim().is_empty()
+                || !needs_refresh(&current.credential)
+            {
+                continue;
+            }
+            let local = if self.add_flow.lock().await.is_none() {
+                self.read_local_login_opt()
+            } else {
+                None
+            };
+            if let Some(snap) = &local {
+                if credential_uid(&snap.credential) == current.uid
+                    && credential_is_newer(&snap.credential, &current.credential)
+                {
+                    self.apply_local_sync(snap).await;
+                    continue;
+                }
+            }
+            let owns_current = local
+                .as_ref()
+                .is_some_and(|snap| credential_uid(&snap.credential) == current.uid);
+            let running = self.is_trae_running_for();
+            let token_valid =
+                jwt_expiry(&current.credential.token).map_or(false, |exp| exp > now_secs());
+            if owns_current && running && token_valid {
+                continue;
+            }
+            match self.exchange_refresh_meta(&current.credential).await {
+                Ok(outcome) => {
+                    self.commit_refreshed_locked(
+                        &current.uid,
+                        &current.credential,
+                        &outcome,
+                        local.as_ref(),
+                        owns_current,
+                        running,
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    self.mark_cloud_refresh_error(&current.uid, &current.credential, &error)
+                        .await;
+                }
+            }
+        }
+    }
+
+    /// Pull the live Trae CN login into the vault when it belongs to an existing
+    /// pool account. Never adds an account and never changes `active_uid`.
+    pub async fn sync_local_cloud_credential(&self) -> bool {
+        if self.cloud_path.as_os_str().is_empty() || self.add_flow.lock().await.is_some() {
+            return false;
+        }
+        let _renew = self.renew_lock.lock().await;
+        self.sync_local_cloud_credential_locked().await
+    }
+
+    async fn sync_local_cloud_credential_locked(&self) -> bool {
+        let Some(local) = self.read_local_login_opt() else {
+            return false;
+        };
+        self.apply_local_sync(&local).await
+    }
+
+    fn read_local_login_opt(&self) -> Option<LocalTraeLogin> {
+        #[cfg(test)]
+        if let Some(path) = &self.local_storage_override {
+            if path.as_os_str().is_empty() {
+                return None;
+            }
+            return read_local_login_from(path).ok();
+        }
+        read_local_login().ok()
+    }
+
+    fn read_local_credential_fallback(&self) -> Result<Credential, AuthError> {
+        #[cfg(test)]
+        if let Some(path) = &self.local_storage_override {
+            if path.as_os_str().is_empty() {
+                return Err(AuthError::StorageNotFound);
+            }
+            return read_local_login_from(path).map(|local| local.credential);
+        }
+        read_local_credential()
+    }
+
+    fn trae_running_strict(&self) -> Result<bool, String> {
+        #[cfg(test)]
+        if let Some(value) = self.trae_running_override {
+            return Ok(value);
+        }
+        trae_running_status()
+    }
+
+    fn is_trae_running_for(&self) -> bool {
+        self.trae_running_strict().unwrap_or(false)
+    }
+
+    async fn refresh_retry_due(&self, uid: &str) -> bool {
+        let cloud = self.cloud.lock().await;
+        cloud
+            .accounts
+            .iter()
+            .find(|entry| entry.uid == uid)
+            .and_then(|entry| entry.retry_after)
+            .map_or(true, |retry_at| chrono::Utc::now().timestamp() >= retry_at)
+    }
+
+    /// Apply a freshly read local Trae login snapshot to the vault entry with
+    /// the same uid. Must be called while holding `renew_lock`.
+    async fn apply_local_sync(&self, local: &LocalTraeLogin) -> bool {
+        let uid = credential_uid(&local.credential);
+        if uid.is_empty() || local.credential.token.trim().is_empty() {
+            return false;
+        }
+        let mut inner = self.inner.lock().await;
+        let mut cloud = self.cloud.lock().await;
+        let mut next = cloud.clone();
+        let Some(entry) = next.accounts.iter_mut().find(|entry| entry.uid == uid) else {
+            return false;
+        };
+        let existing = entry.credential.clone();
+        let newer = credential_is_newer(&local.credential, &existing);
+        let same_token = local.credential.token == existing.token;
+        if !newer && !same_token {
+            return false;
+        }
+        let mut changed = false;
+        if newer {
+            entry.credential = local.credential.clone();
+            changed = true;
+        } else if entry.credential.refresh_token.trim().is_empty()
+            && !local.credential.refresh_token.trim().is_empty()
+        {
+            entry.credential.refresh_token = local.credential.refresh_token.clone();
+            changed = true;
+        }
+        if newer || same_token {
+            if entry.login.as_ref().map(|login| login.envelope.as_deref())
+                != Some(Some(local.envelope.as_str()))
+            {
+                entry.login = Some(local.snapshot());
+                changed = true;
+            }
+        }
+        if !changed {
+            return false;
+        }
+        entry.last_error = None;
+        entry.retry_after = None;
+        let updated = entry.credential.clone();
+        let active = next.active_uid.as_deref() == Some(uid.as_str());
+        if self.write_cloud(&next).is_err() {
+            return false;
+        }
+        *cloud = next;
+        drop(cloud);
+        if active {
+            if let Some(current) = inner.as_ref() {
+                if credential_uid(current) == uid
+                    && (current.token == updated.token || credential_is_newer(&updated, current))
+                {
+                    *inner = Some(updated);
+                }
+            }
+        }
+        true
+    }
+
+    async fn commit_refreshed_locked(
+        &self,
+        uid: &str,
+        stale: &Credential,
+        outcome: &RefreshOutcome,
+        local: Option<&LocalTraeLogin>,
+        owns_current: bool,
+        running: bool,
+    ) {
+        let next = outcome.credential.clone();
+        let mut inner = self.inner.lock().await;
+        let mut cloud = self.cloud.lock().await;
+        let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == uid) else {
+            drop(cloud);
+            let mut updated_inner = false;
+            if let Some(current) = inner.as_mut() {
+                if credential_uid(current) == uid
+                    && (current.token == stale.token || credential_is_newer(&next, current))
+                {
+                    *current = next.clone();
+                    updated_inner = true;
+                }
+            }
+            drop(inner);
+            if updated_inner && !running && owns_current {
+                if let Some(snap) = local {
+                    if credential_uid(&snap.credential) == uid {
+                        self.write_back_local_login(snap, outcome).await;
+                    }
+                }
+            }
+            return;
+        };
+        let stale_matches = entry.credential.token == stale.token
+            && entry.credential.refresh_token == stale.refresh_token;
+        if !stale_matches && !credential_is_newer(&next, &entry.credential) {
+            return;
+        }
+        if entry.login.is_none() {
+            if let Some(snap) = local {
+                if credential_uid(&snap.credential) == uid {
+                    entry.login = Some(snap.snapshot());
+                }
+            }
+        }
+        entry.credential = next.clone();
+        if let Some(snapshot) = entry.login.as_mut() {
+            snapshot.mark_refreshed(outcome);
+        }
+        entry.last_error = None;
+        entry.retry_after = None;
+        let active = cloud.active_uid.as_deref() == Some(uid);
+        let _ = self.write_cloud(&cloud);
+        if active {
+            if let Some(current) = inner.as_ref() {
+                if credential_uid(current) == uid
+                    && (current.token == stale.token || credential_is_newer(&next, current))
+                {
+                    *inner = Some(next.clone());
+                }
+            }
+        }
+        drop(cloud);
+        drop(inner);
+        if !running && owns_current {
+            if let Some(snap) = local {
+                if credential_uid(&snap.credential) == uid {
+                    self.write_back_local_login(snap, outcome).await;
+                }
+            }
+        }
+    }
+
+    async fn mark_cloud_refresh_error(&self, uid: &str, stale: &Credential, error: &AuthError) {
+        let mut cloud = self.cloud.lock().await;
+        let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == uid) else {
+            return;
+        };
+        if entry.credential.refresh_token != stale.refresh_token
+            || entry.credential.token != stale.token
+        {
+            return;
+        }
+        let now = chrono::Utc::now().timestamp();
+        if matches!(error, AuthError::RefreshInvalid(_)) {
+            entry.last_error = Some("账号授权已失效，请在 Trae CN 重新登录后导入。".into());
+            entry.retry_after = Some(now + CLOUD_INVALID_RETRY_SECS);
+        } else {
+            entry.last_error = Some(format!("自动续期未完成：{error}"));
+            entry.retry_after = Some(now + CLOUD_RETRY_SECS);
+        }
+        let _ = self.write_cloud(&cloud);
+    }
+
+    async fn write_back_local_login(&self, local: &LocalTraeLogin, outcome: &RefreshOutcome) {
+        if self.is_trae_running_for() {
+            return;
+        }
+        let Ok((bom, text, _)) = read_storage_raw(&local.storage_path) else {
+            return;
+        };
+        let Ok(current) = decode_login_text(&text) else {
+            return;
+        };
+        if credential_uid(&current.credential) != credential_uid(&local.credential)
+            || current.credential.token != local.credential.token
+            || current.credential.refresh_token != local.credential.refresh_token
+        {
+            return;
+        }
+        let mut record = local.record.clone();
+        apply_outcome_to_record(&mut record, outcome);
+        let Ok(plaintext) = serde_json::to_string(&record) else {
+            return;
+        };
+        let Ok(envelope) = encrypt_storage_value(&plaintext) else {
+            return;
+        };
+        let Ok(updated_text) =
+            replace_top_level_json_string_member(&text, STORAGE_KEY, &envelope)
+        else {
+            return;
+        };
+        if self.is_trae_running_for() {
+            return;
+        }
+        let _ = write_storage_atomic(
+            &local.storage_path,
+            &encode_storage_text(bom, &updated_text),
+        );
+    }
+
+    /// Back up and clear only the Trae CN login key without calling the IDE's
+    /// logout API, then launch Trae so the user can sign in to another account.
+    pub async fn prepare_add_account(&self) -> Result<TraeAddPrepared, AuthError> {
+        if self.config_dir.as_os_str().is_empty() {
+            return Err(AuthError::Other("当前环境无法添加 Trae 账号。".into()));
+        }
+        if self.trae_running_strict().map_err(AuthError::Other)? {
+            return Err(AuthError::Other(
+                "请先完全退出 Trae CN 客户端（包括托盘和后台进程）再添加账号。".into(),
+            ));
+        }
+        let cancel_epoch = self.add_cancel_epoch.load(Ordering::SeqCst);
+        let exe = find_trae_executable().ok_or_else(|| {
+            AuthError::Other("未找到 Trae CN 客户端程序，请确认已安装 Trae CN。".into())
+        })?;
+        let storage_path = match find_storage_file() {
+            Ok(path) => path,
+            Err(AuthError::StorageNotFound) => default_storage_path().ok_or(AuthError::StorageNotFound)?,
+            Err(error) => return Err(error),
+        };
+        let _renew = self.renew_lock.lock().await;
+        if self.add_cancel_epoch.load(Ordering::SeqCst) != cancel_epoch {
+            return Err(AuthError::Other("已取消添加账号。".into()));
+        }
+        if self.trae_running_strict().map_err(AuthError::Other)? {
+            return Err(AuthError::Other(
+                "检测到 Trae CN 已启动，请先完全退出后再添加账号。".into(),
+            ));
+        }
+        let existed = storage_path.exists();
+        let (bom, text, raw_bytes, raw_login) = if existed {
+            let (bom, text, raw_bytes) = read_storage_raw(&storage_path).map_err(AuthError::Io)?;
+            let parsed = validate_json_text(&text).map_err(AuthError::Other)?;
+            if !parsed.is_object() {
+                return Err(AuthError::Other("Trae 登录文件格式异常。".into()));
+            }
+            let raw_login = parsed
+                .get(STORAGE_KEY)
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_string);
+            (bom, text, raw_bytes, raw_login)
+        } else {
+            (false, String::new(), Vec::new(), None)
+        };
+        let backup_dir = self.config_dir.join(TRAE_LOGIN_BACKUPS_DIR);
+        std::fs::create_dir_all(&backup_dir)
+            .map_err(|e| AuthError::Other(format!("无法创建登录备份目录：{e}")))?;
+        let backup_string = if existed {
+            let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+            let path = backup_dir.join(format!("storage-{stamp}.json"));
+            write_storage_atomic(&path, &raw_bytes)
+                .map_err(|e| AuthError::Other(format!("备份 Trae 登录文件失败：{e}")))?;
+            path.to_string_lossy().to_string()
+        } else {
+            "（原登录文件不存在）".to_string()
+        };
+        if raw_login.is_some() {
+            let local = decode_login_text(&text).map_err(|error| {
+                AuthError::Other(format!(
+                    "无法解析当前 Trae 登录态，未清理登录文件（已备份：{backup_string}）：{error}"
+                ))
+            })?;
+            if credential_uid(&local.credential).is_empty()
+                || local.credential.token.trim().is_empty()
+            {
+                return Err(AuthError::Other(format!(
+                    "当前 Trae 登录态缺少账号信息，未清理登录文件（已备份：{backup_string}）。"
+                )));
+            }
+            self.add_cloud_credential_locked(local.credential.clone(), Some(local.snapshot()))
+                .await
+                .map_err(|error| {
+                    AuthError::Other(format!(
+                        "保存当前 Trae 账号失败，未清理登录文件（已备份：{backup_string}）：{error}"
+                    ))
+                })?;
+        }
+        if self.add_cancel_epoch.load(Ordering::SeqCst) != cancel_epoch {
+            return Err(AuthError::Other("已取消添加账号。".into()));
+        }
+        if self.trae_running_strict().map_err(AuthError::Other)? {
+            return Err(AuthError::Other(
+                "检测到 Trae CN 已启动，请先完全退出后再添加账号。".into(),
+            ));
+        }
+        let restore_original = || -> Result<(), String> {
+            if existed {
+                write_storage_atomic(&storage_path, &raw_bytes)
+            } else if storage_path.exists() {
+                std::fs::remove_file(&storage_path).map_err(|e| e.to_string())
+            } else {
+                Ok(())
+            }
+        };
+        if existed {
+            let updated_text =
+                remove_top_level_json_keys(&text, &[STORAGE_KEY]).map_err(AuthError::Other)?;
+            let updated_bytes = encode_storage_text(bom, &updated_text);
+            write_storage_atomic(&storage_path, &updated_bytes)
+                .map_err(|e| AuthError::Other(format!("清理 Trae 登录状态失败：{e}")))?;
+        }
+        if self.add_cancel_epoch.load(Ordering::SeqCst) != cancel_epoch {
+            let _ = restore_original();
+            return Err(AuthError::Other("已取消添加账号。".into()));
+        }
+        let flow_id = self.add_flow_seq.fetch_add(1, Ordering::Relaxed);
+        *self.add_flow.lock().await = Some(TraeAddFlow {
+            id: flow_id,
+            storage_path: storage_path.clone(),
+            before_envelope: raw_login,
+            started_at: chrono::Utc::now().timestamp(),
+        });
+        if let Err(error) = launch_trae(&exe) {
+            let restored = restore_original();
+            {
+                let mut flow = self.add_flow.lock().await;
+                if flow.as_ref().is_some_and(|item| item.id == flow_id) {
+                    *flow = None;
+                }
+            }
+            return match restored {
+                Ok(()) => Err(AuthError::Other(format!(
+                    "启动 Trae CN 失败，已恢复原登录文件：{error}"
+                ))),
+                Err(restore_error) => Err(AuthError::Other(format!(
+                    "启动 Trae CN 失败，且恢复登录文件失败（备份：{backup_string}）：{error}；恢复错误：{restore_error}"
+                ))),
+            };
+        }
+        Ok(TraeAddPrepared {
+            storage_path: storage_path.to_string_lossy().to_string(),
+            backup_path: backup_string,
+            cleared_keys: vec![STORAGE_KEY.to_string()],
+            opened: true,
+        })
+    }
+
+    /// Watch the Trae storage file for a new login after `prepare_add_account`.
+    pub async fn poll_add_account(&self) -> Result<TraeAddPoll, AuthError> {
+        let flow = self
+            .add_flow
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| AuthError::Other("没有正在进行的添加账号流程。".into()))?;
+        if chrono::Utc::now().timestamp() - flow.started_at > 600 {
+            let mut guard = self.add_flow.lock().await;
+            if guard.as_ref().is_some_and(|item| item.id == flow.id) {
+                *guard = None;
+            }
+            return Err(AuthError::Other(
+                "等待 Trae 登录已超时，请重新点击“添加账号”。".into(),
+            ));
+        }
+        let Ok((_bom, text, _)) = read_storage_raw(&flow.storage_path) else {
+            return Ok(TraeAddPoll::pending());
+        };
+        let Ok(parsed) = validate_json_text(&text) else {
+            return Ok(TraeAddPoll::pending());
+        };
+        let Some(raw) = parsed.get(STORAGE_KEY).and_then(|value| value.as_str()) else {
+            return Ok(TraeAddPoll::pending());
+        };
+        if raw.trim().is_empty() || flow.before_envelope.as_deref() == Some(raw) {
+            return Ok(TraeAddPoll::pending());
+        }
+        let Ok(local) = decode_login_text(&text) else {
+            return Ok(TraeAddPoll::pending());
+        };
+        if credential_uid(&local.credential).is_empty()
+            || local.credential.token.trim().is_empty()
+        {
+            return Ok(TraeAddPoll::pending());
+        }
+        if self.add_flow.lock().await.as_ref().map(|item| item.id) != Some(flow.id) {
+            return Ok(TraeAddPoll::pending());
+        }
+        let snapshot = local.snapshot();
+        let (view, active_changed) = self
+            .add_cloud_credential(local.credential, Some(snapshot))
+            .await?;
+        {
+            let mut guard = self.add_flow.lock().await;
+            if guard.as_ref().is_some_and(|item| item.id == flow.id) {
+                *guard = None;
+            }
+        }
+        Ok(TraeAddPoll {
+            status: "added".into(),
+            accounts: Some(view),
+            active_changed,
+        })
+    }
+
+    pub async fn cancel_add_account(&self) {
+        self.add_cancel_epoch.fetch_add(1, Ordering::SeqCst);
+        *self.add_flow.lock().await = None;
     }
 
     pub async fn source(&self) -> String {
@@ -409,25 +2081,102 @@ impl CredentialStore {
     }
 
     pub async fn get(&self) -> Result<Credential, AuthError> {
-        let mut guard = self.inner.lock().await;
-        if guard.is_none() {
-            *guard = Some(self.load().await?);
+        {
+            let mut guard = self.inner.lock().await;
+            if guard.is_none() {
+                *guard = Some(self.load().await?);
+            }
+            let cred = guard.as_ref().unwrap();
+            if !needs_refresh(cred) {
+                return Ok(cred.clone());
+            }
         }
-        let cred = guard.as_mut().unwrap();
-        if needs_refresh(cred) {
-            let _ = self.refresh_locked(cred).await;
+        let _renew = self.renew_lock.lock().await;
+        let current = self.inner.lock().await.clone();
+        let Some(current) = current else {
+            let loaded = self.load().await?;
+            *self.inner.lock().await = Some(loaded.clone());
+            return Ok(loaded);
+        };
+        if !needs_refresh(&current) {
+            return Ok(current);
         }
-        Ok(cred.clone())
+        let add_active = self.add_flow.lock().await.is_some();
+        let local = if add_active {
+            None
+        } else {
+            self.read_local_login_opt()
+        };
+        if let Some(snap) = &local {
+            if credential_uid(&snap.credential) == credential_uid(&current)
+                && credential_is_newer(&snap.credential, &current)
+            {
+                self.apply_local_sync(snap).await;
+            }
+        }
+        let current = self.inner.lock().await.clone().unwrap_or(current);
+        if !needs_refresh(&current) {
+            return Ok(current);
+        }
+        let owns_current = local
+            .as_ref()
+            .is_some_and(|snap| credential_uid(&snap.credential) == credential_uid(&current));
+        let running = self.is_trae_running_for();
+        if owns_current
+            && running
+            && jwt_expiry(&current.token).map_or(false, |exp| exp > now_secs())
+        {
+            return Ok(current);
+        }
+        if !self.refresh_retry_due(&credential_uid(&current)).await {
+            return Ok(current);
+        }
+        match self.exchange_refresh_meta(&current).await {
+            Ok(outcome) => {
+                let uid = credential_uid(&current);
+                self.commit_refreshed_locked(
+                    &uid,
+                    &current,
+                    &outcome,
+                    local.as_ref(),
+                    owns_current && !add_active,
+                    running,
+                )
+                .await;
+                let updated = self.inner.lock().await.clone();
+                Ok(match updated {
+                    Some(cred) if credential_uid(&cred) == uid => cred,
+                    _ => outcome.credential,
+                })
+            }
+            Err(error) => {
+                self.mark_cloud_refresh_error(&credential_uid(&current), &current, &error)
+                    .await;
+                Ok(current)
+            }
+        }
     }
 
     pub async fn invalidate(&self) {
-        let mut guard = self.inner.lock().await;
-        if let Some(cred) = guard.as_mut() {
-            if self.refresh_locked(cred).await {
-                return;
+        let _renew = self.renew_lock.lock().await;
+        let current = self.inner.lock().await.clone();
+        if let Some(current) = current {
+            match self.exchange_refresh_meta(&current).await {
+                Ok(outcome) => {
+                    let uid = credential_uid(&current);
+                    self.commit_refreshed_locked(&uid, &current, &outcome, None, false, true)
+                        .await;
+                    if self.inner.lock().await.is_some() {
+                        return;
+                    }
+                }
+                Err(error) => {
+                    self.mark_cloud_refresh_error(&credential_uid(&current), &current, &error)
+                        .await;
+                }
             }
         }
-        *guard = None;
+        *self.inner.lock().await = None;
     }
 
     async fn load(&self) -> Result<Credential, AuthError> {
@@ -453,63 +2202,105 @@ impl CredentialStore {
                 });
             }
         }
-        let record = read_local_auth()?;
-        *self.source.lock().await = "local-storage".into();
-        let token = record.get("token").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let host = record.get("host").and_then(|v| v.as_str()).unwrap_or("").trim_end_matches('/').to_string();
-        let host = if host.is_empty() || host.contains("mchost.guru") || host.contains("trae-api-") {
-            DEFAULT_EXCHANGE_HOST.to_string()
-        } else {
-            host
+        let cloud_credential = {
+            let cloud = self.cloud.lock().await;
+            cloud
+                .active_uid
+                .as_ref()
+                .and_then(|uid| cloud.accounts.iter().find(|account| &account.uid == uid))
+                .map(|account| account.credential.clone())
         };
-        let user_id = record
-            .get("userId")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| jwt_user_id(&token));
-        Ok(Credential {
-            token,
-            user_id,
-            refresh_token: record
-                .get("refreshToken")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            client_id: std::env::var("TRAE_CLIENT_ID").unwrap_or_else(|_| DEFAULT_CLIENT_ID.into()),
-            exchange_host: host,
-        })
+        if let Some(credential) = cloud_credential {
+            *self.source.lock().await = "cloud-account".into();
+            return Ok(credential);
+        }
+        let credential = self.read_local_credential_fallback()?;
+        *self.source.lock().await = "local-storage".into();
+        Ok(credential)
     }
 
-    async fn refresh_locked(&self, cred: &mut Credential) -> bool {
-        if cred.refresh_token.is_empty() {
-            return false;
+    async fn exchange_refresh_meta(&self, credential: &Credential) -> Result<RefreshOutcome, AuthError> {
+        if credential.refresh_token.trim().is_empty() {
+            return Err(AuthError::Refresh("缺少 refreshToken，无法续期。".into()));
         }
-        let Ok(fresh) = self.exchange(cred).await else {
-            return false;
-        };
-        let Some(result) = fresh.get("Result").filter(|v| v.is_object()) else {
-            return false;
-        };
-        if let Some(token) = result
-            .get("Token")
-            .or_else(|| result.get("token"))
-            .and_then(|v| v.as_str())
-        {
-            if !token.is_empty() {
-                cred.token = token.to_string();
+        let fresh = self.exchange(credential).await?;
+        if let Some(result) = fresh.get("Result").filter(|value| value.is_object()) {
+            let mut next = credential.clone();
+            let Some(token) = result
+                .get("Token")
+                .or_else(|| result.get("token"))
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.is_empty())
+            else {
+                return Err(AuthError::Refresh("ExchangeToken 返回缺少 Token。".into()));
+            };
+            next.token = token.to_string();
+            if let Some(rt) = result
+                .get("RefreshToken")
+                .or_else(|| result.get("refreshToken"))
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.is_empty())
+            {
+                next.refresh_token = rt.to_string();
             }
+            let number = |names: &[&str]| -> Option<i64> {
+                names.iter().find_map(|name| {
+                    let value = result.get(*name)?;
+                    value
+                        .as_i64()
+                        .or_else(|| value.as_f64().map(|number| number as i64))
+                        .or_else(|| value.as_str().and_then(|text| text.parse::<i64>().ok()))
+                })
+            };
+            return Ok(RefreshOutcome {
+                credential: next,
+                token_expire_at: number(&["TokenExpireAt", "tokenExpireAt"]),
+                refresh_expire_at: number(&["RefreshExpireAt", "refreshExpireAt"]),
+            });
         }
-        if let Some(rt) = result
-            .get("RefreshToken")
-            .or_else(|| result.get("refreshToken"))
-            .and_then(|v| v.as_str())
-        {
-            if !rt.is_empty() {
-                cred.refresh_token = rt.to_string();
-            }
+        let (code, message) = fresh
+            .pointer("/ResponseMetadata/Error")
+            .map(|error| {
+                let code = error
+                    .get("Code")
+                    .map(|value| match value {
+                        serde_json::Value::String(text) => text.clone(),
+                        serde_json::Value::Number(number) => number.to_string(),
+                        _ => String::new(),
+                    })
+                    .unwrap_or_default();
+                let message = error
+                    .get("Message")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                (code, message)
+            })
+            .unwrap_or_else(|| {
+                (
+                    fresh
+                        .get("code")
+                        .map(|value| value.to_string())
+                        .unwrap_or_default(),
+                    fresh
+                        .get("message")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("ExchangeToken 返回缺少 Result。")
+                        .to_string(),
+                )
+            });
+        let normalized = code.trim_matches('"');
+        if matches!(
+            normalized,
+            "20101" | "20324" | "20315" | "20125" | "20126" | "20401" | "20403" | "30021" | "30022"
+        ) {
+            return Err(AuthError::RefreshInvalid(format!(
+                "刷新令牌已失效（错误码 {normalized}）"
+            )));
         }
-        true
+        Err(AuthError::Refresh(format!(
+            "ExchangeToken 失败：{code} {message}"
+        )))
     }
 
     async fn exchange(&self, cred: &Credential) -> Result<serde_json::Value, AuthError> {
@@ -545,3 +2336,571 @@ fn needs_refresh(cred: &Credential) -> bool {
 }
 
 pub type SharedStore = Arc<CredentialStore>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_credential(uid: &str, token: &str) -> Credential {
+        Credential {
+            token: token.into(),
+            user_id: uid.into(),
+            refresh_token: format!("refresh-{uid}"),
+            client_id: DEFAULT_CLIENT_ID.into(),
+            exchange_host: DEFAULT_EXCHANGE_HOST.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn cloud_accounts_import_switch_rename_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLOUD_ACCOUNTS_FILE);
+        let a = sample_credential("uid-a", "token-a");
+        let b = sample_credential("uid-b", "token-b");
+        let mut cloud = TraeCloudAccountsFile::default();
+        cloud.upsert("uid-a", &a, None, None);
+        cloud.active_uid = Some("uid-a".into());
+        wb_session::save_json(&path, &cloud, false).unwrap();
+
+        let mut store = CredentialStore::with_config_dir(dir.path());
+        store.local_storage_override = Some(dir.path().join("missing-storage.json"));
+        store.trae_running_override = Some(false);
+        assert_eq!(store.source().await, "cloud-account");
+        assert_eq!(store.get().await.unwrap().token, "token-a");
+
+        let view = store.import_cloud_credential(b.clone(), None).await.unwrap();
+        assert_eq!(view.active_uid.as_deref(), Some("uid-b"));
+        assert!(view.accounts.iter().any(|item| item.uid == "uid-b" && item.active));
+        assert!(view.accounts.iter().any(|item| item.uid == "uid-a" && !item.active));
+        assert_eq!(store.get().await.unwrap().token, "token-b");
+
+        let view = store.switch_cloud_account("uid-a").await.unwrap();
+        assert_eq!(view.active_uid.as_deref(), Some("uid-a"));
+        assert_eq!(store.get().await.unwrap().token, "token-a");
+
+        let view = store.rename_cloud_account("uid-b", "本地 B").await.unwrap();
+        assert!(view.accounts.iter().any(|item| item.uid == "uid-b" && item.nickname == "本地 B"));
+
+        // Re-importing the locally logged-in account switches back to it.
+        let view = store.import_cloud_credential(b.clone(), None).await.unwrap();
+        assert_eq!(view.active_uid.as_deref(), Some("uid-b"));
+        assert!(view.accounts.iter().any(|item| item.uid == "uid-b" && item.nickname == "本地 B"));
+        assert!(store.remove_cloud_account("uid-b").await.is_err());
+
+        let view = store.switch_cloud_account("uid-a").await.unwrap();
+        assert_eq!(view.active_uid.as_deref(), Some("uid-a"));
+        assert_eq!(store.get().await.unwrap().token, "token-a");
+        let view = store.remove_cloud_account("uid-b").await.unwrap();
+        assert_eq!(view.accounts.len(), 1);
+
+        let reopened = CredentialStore::with_config_dir(dir.path());
+        assert_eq!(reopened.get().await.unwrap().token, "token-a");
+        let view = reopened.cloud_accounts().await;
+        assert_eq!(view.accounts.len(), 1);
+        assert!(view.accounts.iter().all(|item| item.uid != "uid-b"));
+    }
+
+    #[tokio::test]
+    async fn cloud_accounts_renew_in_background_and_persist_rotated_token() {
+        use axum::{routing::post, Json, Router};
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/cloudide/api/v3/trae/oauth/ExchangeToken",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let refresh = body["RefreshToken"].as_str().unwrap_or("").to_string();
+                Json(serde_json::json!({"Result": {
+                    "Token": format!("renewed-{refresh}"),
+                    "RefreshToken": format!("next-{refresh}")
+                }}))
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let soon = now_secs() as i64 + 10;
+        let jwt = format!(
+            "h.{}.s",
+            URL_SAFE_NO_PAD.encode(serde_json::json!({"exp": soon}).to_string())
+        );
+        let due = Credential {
+            token: jwt,
+            user_id: "uid-due".into(),
+            refresh_token: "rt-due".into(),
+            client_id: DEFAULT_CLIENT_ID.into(),
+            exchange_host: host,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLOUD_ACCOUNTS_FILE);
+        let mut cloud = TraeCloudAccountsFile::default();
+        cloud.upsert("uid-due", &due, None, None);
+        cloud.active_uid = Some("uid-due".into());
+        wb_session::save_json(&path, &cloud, false).unwrap();
+
+        let mut store = CredentialStore::with_config_dir(dir.path());
+        store.local_storage_override = Some(dir.path().join("missing-storage.json"));
+        store.trae_running_override = Some(false);
+        store.renew_cloud_if_due().await;
+        {
+            let cloud = store.cloud.lock().await;
+            let entry = cloud.accounts.iter().find(|item| item.uid == "uid-due").unwrap();
+            assert_eq!(entry.credential.token, "renewed-rt-due");
+            assert_eq!(entry.credential.refresh_token, "next-rt-due");
+        }
+        assert_eq!(store.get().await.unwrap().token, "renewed-rt-due");
+        let reopened = CredentialStore::with_config_dir(dir.path());
+        assert_eq!(reopened.get().await.unwrap().token, "renewed-rt-due");
+        task.abort();
+    }
+
+    fn jwt_fixture(uid: &str, iat: i64, exp: i64) -> String {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        format!(
+            "e30.{}.sig",
+            URL_SAFE_NO_PAD.encode(
+                serde_json::json!({"data":{"id":uid},"iat":iat,"exp":exp}).to_string()
+            )
+        )
+    }
+
+    fn write_storage_fixture(path: &Path, uid: &str, token: &str, refresh: &str) -> String {
+        write_storage_fixture_host(path, uid, token, refresh, "https://api.trae.cn")
+    }
+
+    fn write_storage_fixture_host(
+        path: &Path,
+        uid: &str,
+        token: &str,
+        refresh: &str,
+        host: &str,
+    ) -> String {
+        let record = json!({
+            "token": token,
+            "refreshToken": refresh,
+            "userId": uid,
+            "host": host,
+            "expiredAt": "2099-01-01T00:00:00.000Z",
+            "refreshExpiredAt": "2099-06-01T00:00:00.000Z",
+            "tokenReleaseAt": "2026-12-17T00:00:00.000Z",
+            "uidFusionInfo": {"businessUid": uid, "oldUid": uid, "newUid": uid, "businessStatus": 3},
+            "userRegion": {"region": "CN", "_aiRegion": "CN"},
+            "account": {"username": "tester", "scope": "marscode", "userTag": "cn"}
+        });
+        let envelope = encrypt_storage_value(&record.to_string()).unwrap();
+        let text = format!(
+            "{{\n  \"iCubeAuthInfo://icube.cloudide\": {},\n  \"iCubeAuthInfo://icube-dc:device\": \"keep-device-key\",\n  \"telemetry.machineId\": \"keep-machine\"\n}}\n",
+            serde_json::to_string(&envelope).unwrap()
+        );
+        std::fs::write(path, text).unwrap();
+        envelope
+    }
+
+    fn test_store(dir: &Path, storage: Option<&Path>, running: bool) -> CredentialStore {
+        let mut store = CredentialStore::with_config_dir(dir);
+        store.local_storage_override = Some(
+            storage
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| dir.join("missing-storage.json")),
+        );
+        store.trae_running_override = Some(running);
+        store
+    }
+
+    #[test]
+    fn storage_envelope_encrypts_and_decrypts() {
+        let plaintext = json!({
+            "token": "token-值",
+            "refreshToken": "refresh-token",
+            "account": {"username": "tester"}
+        })
+        .to_string();
+        let envelope = encrypt_storage_value(&plaintext).unwrap();
+        let bytes = B64.decode(&envelope).unwrap();
+        assert_eq!(&bytes[..6], &[0x74, 0x63, 0x05, 0x10, 0x00, 0x00]);
+        assert_eq!(decrypt_storage_value(&envelope).unwrap(), plaintext);
+    }
+
+    #[test]
+    fn top_level_json_helpers_preserve_other_members() {
+        let payload = json!({
+            "keep": {"nested": "value, } \" quoted"},
+            STORAGE_KEY: "encrypted-looking, } string",
+            "list": [1, {"x": 2}],
+            "tail": "最后"
+        });
+        let original = serde_json::to_string_pretty(&payload).unwrap();
+        let removed = remove_top_level_json_keys(&original, &[STORAGE_KEY]).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&removed).unwrap();
+        assert!(parsed.get(STORAGE_KEY).is_none());
+        assert_eq!(parsed["keep"]["nested"], payload["keep"]["nested"]);
+        assert_eq!(parsed["list"][1]["x"], 2);
+
+        let first_removed = remove_top_level_json_keys(&original, &["keep"]).unwrap();
+        let first_parsed: serde_json::Value = serde_json::from_str(&first_removed).unwrap();
+        assert!(first_parsed.get("keep").is_none());
+        assert_eq!(first_parsed[STORAGE_KEY], "encrypted-looking, } string");
+
+        let last_removed = remove_top_level_json_keys(&original, &["tail"]).unwrap();
+        let last_parsed: serde_json::Value = serde_json::from_str(&last_removed).unwrap();
+        assert!(last_parsed.get("tail").is_none());
+        assert_eq!(last_parsed["list"][0], 1);
+
+        let replaced = replace_top_level_json_string_member(&removed, "tail", "新值").unwrap();
+        let reparsed: serde_json::Value = serde_json::from_str(&replaced).unwrap();
+        assert_eq!(reparsed["tail"], "新值");
+        assert_eq!(reparsed["keep"]["nested"], payload["keep"]["nested"]);
+    }
+
+    #[test]
+    fn credential_newer_comparison() {
+        let old = sample_credential("uid", &jwt_fixture("uid", 100, 200));
+        let new = sample_credential("uid", &jwt_fixture("uid", 200, 300));
+        assert!(credential_is_newer(&new, &old));
+        assert!(!credential_is_newer(&old, &new));
+        assert!(!credential_is_newer(&old, &old));
+        let opaque = sample_credential("uid", "opaque");
+        assert!(credential_is_newer(&new, &opaque));
+        assert!(!credential_is_newer(&opaque, &new));
+        assert!(!credential_is_newer(&opaque, &sample_credential("uid", "opaque-2")));
+    }
+
+    #[tokio::test]
+    async fn cloud_add_account_does_not_switch_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLOUD_ACCOUNTS_FILE);
+        let a = sample_credential("uid-a", "token-a");
+        let b = sample_credential("uid-b", "token-b");
+        let mut cloud = TraeCloudAccountsFile::default();
+        cloud.upsert("uid-a", &a, None, None);
+        cloud.active_uid = Some("uid-a".into());
+        wb_session::save_json(&path, &cloud, false).unwrap();
+
+        let store = test_store(dir.path(), None, false);
+        let (view, active_touched) = store.add_cloud_credential(b.clone(), None).await.unwrap();
+        assert!(!active_touched);
+        assert_eq!(view.active_uid.as_deref(), Some("uid-a"));
+        assert!(view.accounts.iter().any(|item| item.uid == "uid-b" && !item.active));
+        assert_eq!(store.get().await.unwrap().token, "token-a");
+
+        let reopened = CredentialStore::with_config_dir(dir.path());
+        let view = reopened.cloud_accounts().await;
+        assert_eq!(view.active_uid.as_deref(), Some("uid-a"));
+        assert_eq!(view.accounts.len(), 2);
+
+        let fresh = CredentialStore::new();
+        let (view, active_touched) = fresh.add_cloud_credential(b, None).await.unwrap();
+        assert!(active_touched);
+        assert_eq!(view.active_uid.as_deref(), Some("uid-b"));
+    }
+
+    #[tokio::test]
+    async fn sync_local_credential_adopts_newer_and_preserves_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLOUD_ACCOUNTS_FILE);
+        let now = now_secs() as i64;
+        let old_token = jwt_fixture("uid-sync", 1_000, now + 10 * 86400);
+        let new_token = jwt_fixture("uid-sync", 2_000, now + 14 * 86400);
+        let old = Credential {
+            token: old_token.clone(),
+            user_id: "uid-sync".into(),
+            refresh_token: "rt-old".into(),
+            client_id: DEFAULT_CLIENT_ID.into(),
+            exchange_host: DEFAULT_EXCHANGE_HOST.into(),
+        };
+        let mut cloud = TraeCloudAccountsFile::default();
+        cloud.upsert("uid-sync", &old, None, None);
+        cloud.accounts[0].alias = "我的账号".into();
+        cloud.active_uid = Some("uid-sync".into());
+        wb_session::save_json(&path, &cloud, false).unwrap();
+
+        let storage = dir.path().join("storage.json");
+        let envelope = write_storage_fixture(&storage, "uid-sync", &new_token, "rt-new");
+        let store = test_store(dir.path(), Some(&storage), false);
+        assert!(store.sync_local_cloud_credential().await);
+        {
+            let cloud = store.cloud.lock().await;
+            let entry = &cloud.accounts[0];
+            assert_eq!(entry.credential.token, new_token);
+            assert_eq!(entry.credential.refresh_token, "rt-new");
+            assert_eq!(entry.alias, "我的账号");
+            assert_eq!(
+                entry.login.as_ref().and_then(|login| login.envelope.as_deref()),
+                Some(envelope.as_str())
+            );
+        }
+        assert_eq!(store.get().await.unwrap().token, new_token);
+        assert!(matches!(store.get().await.unwrap().token.as_str(), s if s == new_token));
+
+        let reopened = CredentialStore::with_config_dir(dir.path());
+        assert_eq!(reopened.get().await.unwrap().token, new_token);
+
+        // An older storage snapshot must never downgrade the vault.
+        let older_token = jwt_fixture("uid-sync", 1_500, now + 12 * 86400);
+        write_storage_fixture(&storage, "uid-sync", &older_token, "rt-older");
+        assert!(!store.sync_local_cloud_credential().await);
+        assert_eq!(store.get().await.unwrap().token, new_token);
+
+        // Missing login key is a no-op.
+        std::fs::write(&storage, "{\"other\": 1}\n").unwrap();
+        assert!(!store.sync_local_cloud_credential().await);
+        assert_eq!(store.get().await.unwrap().token, new_token);
+    }
+
+    #[tokio::test]
+    async fn poll_add_account_adds_without_switching_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLOUD_ACCOUNTS_FILE);
+        let a = sample_credential("uid-a", "token-a");
+        let mut cloud = TraeCloudAccountsFile::default();
+        cloud.upsert("uid-a", &a, None, None);
+        cloud.active_uid = Some("uid-a".into());
+        wb_session::save_json(&path, &cloud, false).unwrap();
+        let store = test_store(dir.path(), None, false);
+
+        let storage = dir.path().join("storage.json");
+        std::fs::write(&storage, "{\"other\": 1}\n").unwrap();
+        *store.add_flow.lock().await = Some(TraeAddFlow {
+            id: 1,
+            storage_path: storage.clone(),
+            before_envelope: None,
+            started_at: chrono::Utc::now().timestamp(),
+        });
+        assert_eq!(store.poll_add_account().await.unwrap().status, "pending");
+
+        let old_envelope = write_storage_fixture(&storage, "uid-old", "token-old", "rt-old");
+        *store.add_flow.lock().await = Some(TraeAddFlow {
+            id: 2,
+            storage_path: storage.clone(),
+            before_envelope: Some(old_envelope.clone()),
+            started_at: chrono::Utc::now().timestamp(),
+        });
+        assert_eq!(store.poll_add_account().await.unwrap().status, "pending");
+
+        let now = now_secs() as i64;
+        let new_token = jwt_fixture("uid-new", 2_000, now + 14 * 86400);
+        write_storage_fixture(&storage, "uid-new", &new_token, "rt-new");
+        let poll = store.poll_add_account().await.unwrap();
+        assert_eq!(poll.status, "added");
+        assert!(!poll.active_changed);
+        let view = poll.accounts.unwrap();
+        assert_eq!(view.active_uid.as_deref(), Some("uid-a"));
+        assert!(view.accounts.iter().any(|item| item.uid == "uid-new" && !item.active));
+        assert!(store.add_flow.lock().await.is_none());
+        assert_eq!(store.get().await.unwrap().token, "token-a");
+    }
+
+    #[tokio::test]
+    async fn renew_invalid_refresh_token_is_terminal() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/cloudide/api/v3/trae/oauth/ExchangeToken",
+            post(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"ResponseMetadata":{"Error":{"Code":"20101","Message":"invalid"}}})),
+                    )
+                }
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let now = now_secs() as i64;
+        let due = Credential {
+            token: jwt_fixture("uid-bad", now - 100, now + 10),
+            user_id: "uid-bad".into(),
+            refresh_token: "rt-bad".into(),
+            client_id: DEFAULT_CLIENT_ID.into(),
+            exchange_host: host,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLOUD_ACCOUNTS_FILE);
+        let mut cloud = TraeCloudAccountsFile::default();
+        cloud.upsert("uid-bad", &due, None, None);
+        cloud.active_uid = Some("uid-bad".into());
+        wb_session::save_json(&path, &cloud, false).unwrap();
+        let store = test_store(dir.path(), None, false);
+        store.renew_cloud_if_due().await;
+        {
+            let cloud = store.cloud.lock().await;
+            let entry = &cloud.accounts[0];
+            assert!(entry.last_error.as_deref().unwrap_or("").contains("授权已失效"));
+            assert!(entry.retry_after.unwrap_or(0) > now + 20 * 86400);
+        }
+        store.renew_cloud_if_due().await;
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        let _ = store.get().await.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn renew_syncs_newer_local_login_without_exchange() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/cloudide/api/v3/trae/oauth/ExchangeToken",
+            post(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"Result":{"Token":"unexpected","RefreshToken":"unexpected"}}))
+                }
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let now = now_secs() as i64;
+        let old_token = jwt_fixture("uid-live", 1_000, now + 30);
+        let new_token = jwt_fixture("uid-live", 2_000, now + 14 * 86400);
+        let old = Credential {
+            token: old_token,
+            user_id: "uid-live".into(),
+            refresh_token: "rt-old".into(),
+            client_id: DEFAULT_CLIENT_ID.into(),
+            exchange_host: host,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLOUD_ACCOUNTS_FILE);
+        let mut cloud = TraeCloudAccountsFile::default();
+        cloud.upsert("uid-live", &old, None, None);
+        cloud.active_uid = Some("uid-live".into());
+        wb_session::save_json(&path, &cloud, false).unwrap();
+        let storage = dir.path().join("storage.json");
+        write_storage_fixture(&storage, "uid-live", &new_token, "rt-local");
+        let store = test_store(dir.path(), Some(&storage), false);
+        store.renew_cloud_if_due().await;
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        assert_eq!(store.get().await.unwrap().token, new_token);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn get_refreshes_local_storage_fallback_without_vault_entry() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        let now = now_secs() as i64;
+        let renewed_token = jwt_fixture("uid-fallback", now + 100, now + 14 * 86400);
+        let renewed_for_server = renewed_token.clone();
+        let app = Router::new().route(
+            "/cloudide/api/v3/trae/oauth/ExchangeToken",
+            post(move || {
+                let counter = counter.clone();
+                let renewed = renewed_for_server.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"Result":{
+                        "Token": renewed,
+                        "RefreshToken": "next-fallback",
+                        "TokenExpireAt": (now + 14 * 86400) * 1000,
+                        "RefreshExpireAt": (now + 180 * 86400) * 1000
+                    }}))
+                }
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let soon = jwt_fixture("uid-fallback", 1_000, now + 10);
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage.json");
+        write_storage_fixture_host(&storage, "uid-fallback", &soon, "rt-fallback", &host);
+        let mut store = CredentialStore::with_config_dir(dir.path());
+        store.local_storage_override = Some(storage.clone());
+        store.trae_running_override = Some(false);
+        *store.inner.lock().await = None;
+        *store.cloud.lock().await = TraeCloudAccountsFile::default();
+
+        let cred = store.get().await.unwrap();
+        assert_eq!(cred.token, renewed_token);
+        assert_eq!(cred.refresh_token, "next-fallback");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(store.inner.lock().await.as_ref().unwrap().token, renewed_token);
+        let local = read_local_login_from(&storage).unwrap();
+        assert_eq!(local.credential.token, renewed_token);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn renew_defers_to_running_trae_and_writes_back_when_closed() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        let now = now_secs() as i64;
+        let renewed_token = jwt_fixture("uid-own", now + 100, now + 14 * 86400);
+        let renewed_for_server = renewed_token.clone();
+        let app = Router::new().route(
+            "/cloudide/api/v3/trae/oauth/ExchangeToken",
+            post(move || {
+                let counter = counter.clone();
+                let renewed = renewed_for_server.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"Result":{
+                        "Token": renewed,
+                        "RefreshToken": "next-rt",
+                        "TokenExpireAt": (now + 14 * 86400) * 1000,
+                        "RefreshExpireAt": (now + 180 * 86400) * 1000
+                    }}))
+                }
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let own_token = jwt_fixture("uid-own", 1_000, now + 600);
+        let own = Credential {
+            token: own_token.clone(),
+            user_id: "uid-own".into(),
+            refresh_token: "rt-own".into(),
+            client_id: DEFAULT_CLIENT_ID.into(),
+            exchange_host: host,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLOUD_ACCOUNTS_FILE);
+        let mut cloud = TraeCloudAccountsFile::default();
+        cloud.upsert("uid-own", &own, None, None);
+        cloud.active_uid = Some("uid-own".into());
+        wb_session::save_json(&path, &cloud, false).unwrap();
+        let storage = dir.path().join("storage.json");
+        write_storage_fixture(&storage, "uid-own", &own_token, "rt-own");
+        let mut store = test_store(dir.path(), Some(&storage), true);
+        store.renew_cloud_if_due().await;
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        assert_eq!(store.get().await.unwrap().token, own_token);
+
+        store.trae_running_override = Some(false);
+        store.renew_cloud_if_due().await;
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        {
+            let cloud = store.cloud.lock().await;
+            let entry = &cloud.accounts[0];
+            assert_eq!(entry.credential.token, renewed_token);
+            assert_eq!(entry.credential.refresh_token, "next-rt");
+            assert!(entry.last_error.is_none());
+        }
+        let local = read_local_login_from(&storage).unwrap();
+        assert_eq!(local.credential.token, renewed_token);
+        assert_eq!(local.credential.refresh_token, "next-rt");
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&storage).unwrap()).unwrap();
+        assert_eq!(raw["iCubeAuthInfo://icube-dc:device"], "keep-device-key");
+        assert_eq!(raw["telemetry.machineId"], "keep-machine");
+        task.abort();
+    }
+}

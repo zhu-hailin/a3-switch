@@ -29,6 +29,7 @@
   --motion-fast: 135ms;
   --motion-surface: 230ms;
   --motion-view: 200ms;
+  --motion-page: 230ms;
   --motion-ease: cubic-bezier(.2, .72, .24, 1);
 }
 
@@ -309,6 +310,25 @@ code {
   font-size: 12px;
 }
 
+.cloud-add-hint {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin: 0;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--subtle);
+  color: var(--secondary);
+  font-size: 12px;
+}
+
+.cloud-add-hint > span:first-child {
+  flex: 1 1 260px;
+  color: var(--ink);
+}
+
 .cloud-checkin {
   color: var(--online);
 }
@@ -471,6 +491,7 @@ code {
   padding: 26px 30px 28px;
   scrollbar-width: thin;
   scrollbar-color: var(--control-line) transparent;
+  animation: page-in var(--motion-page) var(--motion-ease) both;
 }
 
 .page-content {
@@ -483,6 +504,20 @@ code {
 @keyframes view-in {
   from { opacity: .72; transform: translateY(4px); }
   to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes page-in {
+  from { opacity: .15; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes sidebar-in {
+  from { opacity: .35; transform: translateX(-5px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+.sidebar {
+  animation: sidebar-in var(--motion-view) var(--motion-ease) both;
 }
 
 .page-heading {
@@ -1224,6 +1259,7 @@ code {
     --motion-fast: 0ms;
     --motion-surface: 0ms;
     --motion-view: 0ms;
+    --motion-page: 0ms;
   }
 
   .button:active:not(:disabled), .nav-item:active {

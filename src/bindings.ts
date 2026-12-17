@@ -194,6 +194,60 @@ export const workbuddyAuthorize = () => call<{ models: number }>("workbuddy_auth
 export const workbuddyLogin = () => call<{ models: number }>("workbuddy_login");
 export const workbuddyModels = (force = false) => call<ModelInfo[]>("workbuddy_models", { force });
 
+export type TraeCloudAccount = {
+  uid: string;
+  nickname: string;
+  addedAt: string;
+  expiresAt: string | null;
+  refreshable: boolean;
+  active: boolean;
+  lastError: string | null;
+};
+
+export type TraeCloudAccounts = {
+  activeUid: string | null;
+  accounts: TraeCloudAccount[];
+};
+
+export type TraeAddPrepared = {
+  storagePath: string;
+  backupPath: string;
+  clearedKeys: string[];
+  opened: boolean;
+};
+
+export type TraeAddPoll = {
+  status: "pending" | "added";
+  accounts: TraeCloudAccounts | null;
+  activeChanged: boolean;
+};
+
+export const traeCloudAccounts = () =>
+  call<TraeCloudAccounts>("trae_cloud_accounts");
+export const traeCloudImport = () =>
+  call<TraeCloudAccounts>("trae_cloud_import");
+export const traeCloudPrepareAdd = () =>
+  call<TraeAddPrepared>("trae_cloud_prepare_add");
+export const traeCloudPollAdd = () =>
+  call<TraeAddPoll>("trae_cloud_poll_add");
+export const traeCloudCancelAdd = () =>
+  call<void>("trae_cloud_cancel_add");
+export const traeCloudSwitch = (uid: string) =>
+  call<TraeCloudAccounts>("trae_cloud_switch", { uid });
+export const traeCloudRemove = (uid: string) =>
+  call<TraeCloudAccounts>("trae_cloud_remove", { uid });
+export const traeCloudRename = (uid: string, name: string) =>
+  call<TraeCloudAccounts>("trae_cloud_rename", { uid, name });
+
+export type TraeCloudUsage = {
+  uid: string;
+  balance: number | null;
+  quota: number | null;
+};
+
+export const traeCloudUsages = (force = false) =>
+  call<TraeCloudUsage[]>("trae_cloud_usages", { force });
+
 export type WorkBuddyCloudAccount = {
   uid: string;
   nickname: string;
@@ -229,8 +283,8 @@ export const workbuddyCloudRename = (uid: string, name: string) =>
   call<WorkBuddyCloudAccounts>("workbuddy_cloud_rename", { uid, name });
 export const workbuddyCloudSetAutoRenew = (enabled: boolean) =>
   call<WorkBuddyCloudAccounts>("workbuddy_cloud_set_auto_renew", { enabled });
-export const workbuddyCloudUsages = () =>
-  call<WorkBuddyCloudUsage[]>("workbuddy_cloud_usages");
+export const workbuddyCloudUsages = (force = false) =>
+  call<WorkBuddyCloudUsage[]>("workbuddy_cloud_usages", { force });
 
 export type WorkBuddyCheckin = {
   credit: number;

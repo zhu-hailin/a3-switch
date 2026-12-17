@@ -3,6 +3,7 @@ import { ArrowLeft, ChevronLeft, Copy, List, Trash2 } from "lucide-react";
 import { interactionClear, interactionDetail, interactionList, type Interaction, type InteractionPart, type InteractionRow } from "../bindings";
 import { effortLabel } from "./effort";
 import { providerLabel } from "./icons";
+import { RunningStatus } from "./RunningStatus";
 import "./interactions.css";
 
 const ms = (n: number) => n < 1000 ? n + " ms" : (n / 1000).toFixed(2) + " s";
@@ -78,15 +79,20 @@ function Timeline({ data: d, select }: { data: Interaction; select: (id: number)
               : <p>尚未匹配到结果</p>}
           </Step>;
         })}
-        <Step title={r.error ? r.phase + " · " + (r.error.includes("取消") ? "连接中断或取消" : "失败") : r.done ? "回合结束" : r.phase + "…"} at={elapsed}>
+        {(r.done || r.error) && <Step title={r.error ? r.phase + " · " + (r.error.includes("取消") ? "连接中断或取消" : "失败") : "回合结束"} at={elapsed}>
           {r.error && <p className="ix-error">{r.error}</p>}
           {d.dropped && <p className="ix-error">检测到缺少工具名的片段</p>}
           {d.clipped && <p>记录已截断</p>}
           {r.done && <><p>输入 {d.input ?? "—"} · 输出 {r.exact ? r.tokens : "—"} Token</p>
             <p>上游 {d.raw == null ? "未上报" : JSON.stringify(d.raw)} → 客户端 {d.finish ?? "—"}</p>
             {d.raw && <p>{Object.prototype.hasOwnProperty.call(reasons, d.raw) ? reasons[d.raw] : "未知结束原因"}</p>}</>}
-        </Step>
+        </Step>}
       </ol>
+      {!r.done && !r.error && <>
+        <RunningStatus started={r.started} phase={r.phase} />
+        {d.dropped && <p className="ix-error ix-running-note">检测到缺少工具名的片段</p>}
+        {d.clipped && <p className="ix-running-note">记录已截断</p>}
+      </>}
     </div>
   </>;
 }

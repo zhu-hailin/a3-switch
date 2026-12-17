@@ -5,7 +5,9 @@ mod update;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -34,12 +36,31 @@ pub struct AppState {
     store: Arc<CredentialStore>,
     /// Trae IDE gateway client (catalog + raw chat SSE).
     gateway: Arc<Gateway>,
+    /// Short-lived cache of Trae cloud account quota summaries.
+    trae_usage_cache: Mutex<HashMap<String, CachedTraeUsage>>,
     catalog: Arc<server::Catalog>,
     /// The relay checks the current provider setting for each request.
     workbuddy: Arc<WorkBuddy>,
     /// Serializes claims and remembers the day of this process's auto attempt.
     workbuddy_auto_attempt: Mutex<Option<NaiveDate>>,
     workbuddy_resume_error: Mutex<Option<String>>,
+}
+
+const TRAE_CLOUD_USAGE_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Debug)]
+struct CachedTraeUsage {
+    balance: Option<f64>,
+    quota: Option<f64>,
+    fetched_at: Instant,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraeCloudUsage {
+    uid: String,
+    balance: Option<f64>,
+    quota: Option<f64>,
 }
 
 struct RelayHandle {
@@ -361,6 +382,221 @@ async fn list_models(state: State<'_, AppState>, force: Option<bool>) -> Result<
 }
 
 #[tauri::command]
+async fn trae_cloud_accounts(
+    state: State<'_, AppState>,
+) -> Result<relay::auth::TraeCloudAccountsView, String> {
+    Ok(state.store.cloud_accounts().await)
+}
+
+#[tauri::command]
+async fn trae_cloud_import(
+    state: State<'_, AppState>,
+) -> Result<relay::auth::TraeCloudAccountsView, String> {
+    let local = relay::auth::read_local_login().map_err(|e| e.to_string())?;
+    let view = state
+        .store
+        .import_cloud_credential(local.credential.clone(), Some(local.snapshot()))
+        .await
+        .map_err(|e| e.to_string())?;
+    state
+        .config
+        .update(|cfg| {
+            if let Some(provider) = cfg.providers.iter_mut().find(|p| p.id == "trae") {
+                provider.enabled = true;
+                provider.last_checkin_at = None;
+            }
+        })
+        .await?;
+    Ok(view)
+}
+
+#[tauri::command]
+async fn trae_cloud_prepare_add(
+    state: State<'_, AppState>,
+) -> Result<relay::auth::TraeAddPrepared, String> {
+    state
+        .store
+        .prepare_add_account()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn trae_cloud_poll_add(
+    state: State<'_, AppState>,
+) -> Result<relay::auth::TraeAddPoll, String> {
+    let poll = state
+        .store
+        .poll_add_account()
+        .await
+        .map_err(|e| e.to_string())?;
+    if poll.active_changed {
+        state
+            .config
+            .update(|cfg| {
+                if let Some(provider) = cfg.providers.iter_mut().find(|p| p.id == "trae") {
+                    provider.enabled = true;
+                    provider.last_checkin_at = None;
+                }
+            })
+            .await?;
+    }
+    Ok(poll)
+}
+
+#[tauri::command]
+async fn trae_cloud_cancel_add(state: State<'_, AppState>) -> Result<(), String> {
+    state.store.cancel_add_account().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn trae_cloud_switch(
+    state: State<'_, AppState>,
+    uid: String,
+) -> Result<relay::auth::TraeCloudAccountsView, String> {
+    let view = state
+        .store
+        .switch_cloud_account(&uid)
+        .await
+        .map_err(|e| e.to_string())?;
+    state
+        .config
+        .update(|cfg| {
+            if let Some(provider) = cfg.providers.iter_mut().find(|p| p.id == "trae") {
+                provider.enabled = true;
+                provider.last_checkin_at = None;
+            }
+        })
+        .await?;
+    Ok(view)
+}
+
+#[tauri::command]
+async fn trae_cloud_remove(
+    state: State<'_, AppState>,
+    uid: String,
+) -> Result<relay::auth::TraeCloudAccountsView, String> {
+    state
+        .store
+        .remove_cloud_account(&uid)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn trae_cloud_rename(
+    state: State<'_, AppState>,
+    uid: String,
+    name: String,
+) -> Result<relay::auth::TraeCloudAccountsView, String> {
+    state
+        .store
+        .rename_cloud_account(&uid, &name)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn trae_usage_summary(payload: &serde_json::Value) -> (Option<f64>, Option<f64>) {
+    let first = payload
+        .get("balance_summary")
+        .and_then(|value| value.as_array())
+        .and_then(|items| items.first());
+    let balance = first
+        .and_then(|item| item.get("total_balance"))
+        .and_then(|value| value.as_f64());
+    let quota = first
+        .and_then(|item| item.get("total_quota"))
+        .and_then(|value| value.as_f64());
+    (balance, quota)
+}
+
+/// Quota summaries for every saved Trae account. Successful reads are cached
+/// for five minutes; failures are retried on the next call.
+#[tauri::command]
+async fn trae_cloud_usages(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<Vec<TraeCloudUsage>, String> {
+    let force = force.unwrap_or(false);
+    let targets = state.store.cloud_usage_credentials().await;
+    let now = Instant::now();
+    let mut cached: HashMap<String, CachedTraeUsage> = HashMap::new();
+    if !force {
+        let cache = state.trae_usage_cache.lock().await;
+        for (uid, _) in &targets {
+            if let Some(entry) = cache.get(uid) {
+                if now.duration_since(entry.fetched_at) < TRAE_CLOUD_USAGE_TTL {
+                    cached.insert(uid.clone(), entry.clone());
+                }
+            }
+        }
+    }
+    let total = targets.len();
+    let mut results: Vec<Option<TraeCloudUsage>> = vec![None; total];
+    let mut pending = Vec::new();
+    for (index, (uid, credential)) in targets.into_iter().enumerate() {
+        if let Some(hit) = cached.remove(&uid) {
+            results[index] = Some(TraeCloudUsage {
+                uid,
+                balance: hit.balance,
+                quota: hit.quota,
+            });
+        } else {
+            pending.push((index, uid, credential));
+        }
+    }
+    let gateway = state.gateway.clone();
+    let fetched = futures_util::future::join_all(pending.into_iter().map(
+        |(index, uid, credential)| {
+            let gateway = gateway.clone();
+            async move {
+                let payload = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    gateway.usage(&credential.token, &credential.user_id),
+                )
+                .await
+                .ok()
+                .and_then(|result| result.ok());
+                let (balance, quota) = payload
+                    .as_ref()
+                    .map(trae_usage_summary)
+                    .unwrap_or((None, None));
+                (index, uid, balance, quota)
+            }
+        },
+    ))
+    .await;
+    let mut fetched_cache = Vec::new();
+    for (index, uid, balance, quota) in fetched {
+        if balance.is_some() {
+            fetched_cache.push((
+                uid.clone(),
+                CachedTraeUsage {
+                    balance,
+                    quota,
+                    fetched_at: Instant::now(),
+                },
+            ));
+        }
+        results[index] = Some(TraeCloudUsage { uid, balance, quota });
+    }
+    let results: Vec<TraeCloudUsage> = results.into_iter().flatten().collect();
+    {
+        let live_uids: HashSet<&str> = results.iter().map(|item| item.uid.as_str()).collect();
+        let mut cache = state.trae_usage_cache.lock().await;
+        cache.retain(|uid, entry| {
+            live_uids.contains(uid.as_str())
+                && now.duration_since(entry.fetched_at) < TRAE_CLOUD_USAGE_TTL
+        });
+        for (uid, entry) in fetched_cache {
+            cache.insert(uid, entry);
+        }
+    }
+    Ok(results)
+}
+
+#[tauri::command]
 async fn credential_info(state: State<'_, AppState>) -> Result<CredentialInfo, String> {
     let summary = state.store.describe().await.map_err(|e| e.to_string())?;
     Ok(CredentialInfo {
@@ -389,6 +625,17 @@ async fn checkin_now(state: State<'_, AppState>) -> Result<serde_json::Value, St
         .checkin_claim(&cred.token, &cred.user_id)
         .await
         .map_err(|e| e.to_string())?;
+    if let Some(code) = result.get("code").and_then(|value| value.as_i64()) {
+        if code != 0 {
+            let message = result
+                .get("message")
+                .and_then(|value| value.as_str())
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or("签到未成功，请稍后再试。");
+            return Err(message.to_string());
+        }
+    }
+    state.trae_usage_cache.lock().await.remove(cred.user_id.trim());
     let stamp = chrono::Utc::now().to_rfc3339();
     let _ = state
         .config
@@ -695,8 +942,9 @@ async fn workbuddy_cloud_set_auto_renew(
 #[tauri::command]
 async fn workbuddy_cloud_usages(
     state: State<'_, AppState>,
+    force: Option<bool>,
 ) -> Result<Vec<relay::workbuddy::CloudAccountUsage>, String> {
-    Ok(state.workbuddy.cloud_usages().await)
+    Ok(state.workbuddy.cloud_usages(force.unwrap_or(false)).await)
 }
 
 #[tauri::command]
@@ -1026,7 +1274,7 @@ pub fn run() {
             let theme = snapshot.settings.theme.clone();
             let auto_start = snapshot.relay.start_on_launch;
             let silent_start = snapshot.settings.silent_start;
-            let store = Arc::new(CredentialStore::new());
+            let store = Arc::new(CredentialStore::with_config_dir(&config_dir));
             let gateway = Arc::new(Gateway::new(GatewayConfig::from_env()));
             let catalog = server::Catalog::new(gateway.clone(), store.clone());
             app.manage(AppState {
@@ -1036,6 +1284,7 @@ pub fn run() {
                 relay_key: Mutex::new(String::new()),
                 store,
                 gateway,
+                trae_usage_cache: Mutex::new(HashMap::new()),
                 catalog,
                 workbuddy: Arc::new(WorkBuddy::new(&config_dir)),
                 workbuddy_auto_attempt: Mutex::new(None),
@@ -1097,6 +1346,7 @@ pub fn run() {
                         state.workbuddy.renew_if_due().await;
                     }
                     state.workbuddy.renew_cloud_if_due().await;
+                    state.store.renew_cloud_if_due().await;
                     auto_checkin_workbuddy(&state).await;
                     tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 }
@@ -1125,17 +1375,33 @@ pub fn run() {
                             continue;
                         }
                         let granted = match state.store.get().await {
-                            Ok(cred) => {
-                                let ok = state
-                                    .gateway
-                                    .checkin_claim(&cred.token, &cred.user_id)
-                                    .await
-                                    .is_ok();
-                                if !ok {
-                                    relay::log::write("trae auto checkin failed");
+                            Ok(cred) => match state
+                                .gateway
+                                .checkin_claim(&cred.token, &cred.user_id)
+                                .await
+                            {
+                                Ok(result) => match result.get("code").and_then(|v| v.as_i64()) {
+                                    Some(0) | None => true,
+                                    Some(9095) => {
+                                        relay::log::write(
+                                            "trae auto checkin: device already checked in today",
+                                        );
+                                        true
+                                    }
+                                    Some(code) => {
+                                        relay::log::write(&format!(
+                                            "trae auto checkin failed: code {code}"
+                                        ));
+                                        false
+                                    }
+                                },
+                                Err(error) => {
+                                    relay::log::write(&format!(
+                                        "trae auto checkin failed: {error}"
+                                    ));
+                                    false
                                 }
-                                ok
-                            }
+                            },
                             Err(_) => false,
                         };
                         if granted {
@@ -1172,6 +1438,15 @@ pub fn run() {
             test_model,
             relay_stop,
             list_models,
+            trae_cloud_accounts,
+            trae_cloud_import,
+            trae_cloud_prepare_add,
+            trae_cloud_poll_add,
+            trae_cloud_cancel_add,
+            trae_cloud_switch,
+            trae_cloud_remove,
+            trae_cloud_rename,
+            trae_cloud_usages,
             credential_info,
             config_get,
             relay_prefs_update,
@@ -1210,6 +1485,26 @@ pub fn run() {
 
 fn main() {
     run();
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn trae_usage_reads_balance_summary() {
+        let payload = serde_json::json!({
+            "balance_summary": [{"total_balance": 1465.35, "total_quota": 2250}]
+        });
+        assert_eq!(
+            trae_usage_summary(&payload),
+            (Some(1465.35), Some(2250.0))
+        );
+        assert_eq!(
+            trae_usage_summary(&serde_json::json!({"code": 401})),
+            (None, None)
+        );
+    }
 }
 
 #[cfg(test)]

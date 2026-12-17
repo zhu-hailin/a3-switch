@@ -300,7 +300,7 @@ impl Gateway {
             "/trae/api/v2/ug/checkin_credits/status",
             token,
             user_id,
-            None,
+            Some(json!({"req_source": 1})),
         )
         .await
     }
@@ -315,7 +315,7 @@ impl Gateway {
             "/trae/api/v2/ug/checkin_credits/claim",
             token,
             user_id,
-            None,
+            Some(json!({"req_source": 1})),
         )
         .await
     }

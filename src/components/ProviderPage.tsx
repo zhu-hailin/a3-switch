@@ -86,11 +86,12 @@ export function ProviderPage({
         login={credential?.userIdPresent ? "已登录" : "未接入"}
         expiresAt={credential?.expiresAt}
         refreshable={credential?.refreshable}
-        source={credential?.source === "local-storage" ? "本机登录状态" : credential?.source || "—"}
+        source={credential?.source === "local-storage" ? "本机登录状态" : credential?.source === "cloud-account" ? "云端账号池" : credential?.source || "—"}
         gateway={String(provider.options?.baseUrl ?? "—")}
         status={status}
       />
       <CreditsPanel provider={provider.id} usage={usage} checked={checkin?.checkedIn}
+        deviceChecked={checkin?.didCheckedIn === true}
         credits={checkin?.credits} streak={checkin?.streakDays} busy={checkinBusy} disabled={!credential || checkin?.enable === false}
         unavailable={checkin?.enable === false} onClaim={onCheckinNow} />
 
