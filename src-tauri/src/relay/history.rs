@@ -1,78 +1,89 @@
 //! Bounded per-provider previews, separate from the always-on activity feed.
 use super::convert::ToolFragment;
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
-    sync::{Arc, LazyLock, Mutex},
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, LazyLock, Mutex,
+    },
     time::Instant,
 };
 
 const BLOCK: usize = 16 * 1024;
 const TOTAL: usize = 128 * 1024;
+const HISTORY_PREFIX: &str = "interactions-";
+const HISTORY_SUFFIX: &str = ".jsonl";
 
-#[derive(Clone, Default, Serialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Row {
     pub id: u64,
-    provider: &'static str,
-    source: &'static str,
-    model: String,
-    started: i64,
-    elapsed: u64,
-    done: bool,
-    error: Option<String>,
-    calls: usize,
+    pub provider: String,
+    pub source: String,
+    pub model: String,
+    pub started: i64,
+    pub elapsed: u64,
+    pub done: bool,
+    pub error: Option<String>,
+    pub calls: usize,
     pub tokens: u64,
-    exact: bool,
-    phase: &'static str,
-    revision: u64,
+    pub exact: bool,
+    pub phase: String,
+    pub revision: u64,
 }
-#[derive(Clone, Default, Serialize)]
-struct Part {
-    kind: &'static str,
-    at: u64,
-    name: String,
-    id: String,
-    text: String,
-    clipped: bool,
-    index: u32,
-    failed: bool,
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Part {
+    pub kind: String,
+    pub at: u64,
+    pub name: String,
+    pub id: String,
+    pub text: String,
+    pub clipped: bool,
+    pub index: u32,
+    pub failed: bool,
 }
-#[derive(Clone, Default, Serialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Detail {
-    row: Row,
-    protocol: &'static str,
-    requested: String,
-    effort: Option<&'static str>,
-    stream: bool,
-    bytes: usize,
-    messages: usize,
-    tools: usize,
-    converted: Option<u64>,
-    sent: Option<u64>,
-    upstream: Option<usize>,
-    headers: Option<u64>,
-    first: Option<u64>,
-    thinking: Option<u64>,
-    thought_ms: u64,
-    fragments: usize,
-    input: Option<u64>,
-    raw: Option<String>,
-    finish: Option<String>,
-    parts: Vec<Part>,
-    clipped: bool,
-    dropped: bool,
-    links: Vec<Link>,
+    pub row: Row,
+    pub protocol: String,
+    pub requested: String,
+    pub effort: Option<String>,
+    pub stream: bool,
+    pub bytes: usize,
+    pub messages: usize,
+    pub tools: usize,
+    pub converted: Option<u64>,
+    pub sent: Option<u64>,
+    pub upstream: Option<usize>,
+    pub headers: Option<u64>,
+    pub first: Option<u64>,
+    pub thinking: Option<u64>,
+    pub thought_ms: u64,
+    pub fragments: usize,
+    pub input: Option<u64>,
+    pub raw: Option<String>,
+    pub finish: Option<String>,
+    pub parts: Vec<Part>,
+    pub clipped: bool,
+    pub dropped: bool,
+    pub links: Vec<Link>,
 }
-#[derive(Clone, Serialize)]
-struct Link {
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Link {
     id: String,
     request: u64,
     result: Part,
 }
 
-fn redact(text: &str) -> String {
+pub(super) fn redact(text: &str) -> String {
     static SECRET: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)(?:[\w-]*(?:token|password|passwd|secret|api[_-]?key|authorization|cookie|private[_-]?key|access[_-]?key|credential|密钥|密码)["']?\s*[:=]\s*|(?:bearer|basic)\s+|\bsk-|gh[pousr]_|github_pat_|data:image/)[^\r\n]*"#).unwrap()
     });
@@ -99,11 +110,11 @@ impl Trace {
         Self {
             row: Row {
                 id,
-                provider,
+                provider: provider.to_string(),
                 model: small(model),
-                source,
+                source: source.to_string(),
                 started: chrono::Utc::now().timestamp_millis(),
-                phase: "接收请求",
+                phase: "接收请求".to_string(),
                 ..Default::default()
             },
             detail: Detail::default(),
@@ -137,7 +148,7 @@ impl Trace {
         }
         let idx = self.detail.parts.len();
         self.detail.parts.push(Part {
-            kind,
+            kind: kind.to_string(),
             id: small(id),
             index,
             at: self.ms(),
@@ -176,9 +187,9 @@ impl Trace {
         self.detail.bytes = bytes;
         self.detail.requested = small(requested);
         self.detail.protocol = if anthropic {
-            "Messages"
+            "Messages".to_string()
         } else {
-            "Chat Completions"
+            "Chat Completions".to_string()
         };
         self.detail.stream = body["stream"] == true;
         self.detail.tools = body["tools"].as_array().map_or(0, Vec::len);
@@ -240,21 +251,21 @@ impl Trace {
     }
     pub fn resolve(&mut self, model: &str, effort: Option<&'static str>) {
         self.row.model = small(model);
-        self.detail.effort = effort;
+        self.detail.effort = effort.map(str::to_owned);
     }
     pub fn converted(&mut self) {
         self.detail.converted = Some(self.ms());
-        self.row.phase = "准备上游请求"
+        self.row.phase = "准备上游请求".to_string()
     }
     pub fn sending(&mut self) {
         self.detail.sent = Some(self.ms());
-        self.row.phase = "等待上游"
+        self.row.phase = "等待上游".to_string()
     }
     pub fn headers(&mut self, bytes: usize, sent: Instant) {
         self.detail.sent = Some(sent.saturating_duration_since(self.start).as_millis() as u64);
         self.detail.upstream = Some(bytes);
         self.detail.headers = Some(self.ms());
-        self.row.phase = "等待输出";
+        self.row.phase = "等待输出".to_string();
     }
     fn stop_thinking(&mut self) {
         if self.row.phase == "思考中" {
@@ -265,12 +276,12 @@ impl Trace {
         let at = self.ms();
         self.detail.thinking.get_or_insert(at);
         self.detail.fragments += 1;
-        self.row.phase = "思考中";
+        self.row.phase = "思考中".to_string();
         self.detail.thought_ms = at - self.detail.thinking.unwrap();
     }
     pub fn text(&mut self, text: &str) {
         self.stop_thinking();
-        self.row.phase = "返回正文";
+        self.row.phase = "返回正文".to_string();
         let at = self.ms();
         self.detail.first.get_or_insert(at);
         let i = if self.detail.parts.last().is_some_and(|p| p.kind == "text") {
@@ -284,7 +295,7 @@ impl Trace {
     }
     pub fn tool(&mut self, f: &ToolFragment) {
         self.stop_thinking();
-        self.row.phase = "调用工具";
+        self.row.phase = "调用工具".to_string();
         let i = if let Some(i) = self
             .detail
             .parts
@@ -353,38 +364,114 @@ impl Trace {
     }
 }
 
-#[derive(Clone, Default)]
-pub struct History(Arc<Mutex<BTreeMap<u64, Detail>>>);
+#[derive(Clone)]
+pub struct History {
+    records: Arc<Mutex<BTreeMap<u64, Detail>>>,
+    dir: Option<PathBuf>,
+    next_id: Arc<AtomicU64>,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            records: Arc::new(Mutex::new(BTreeMap::new())),
+            dir: None,
+            next_id: Arc::new(AtomicU64::new(1)),
+        }
+    }
+}
 
 impl History {
+    /// Local history backed by append-only per-provider JSONL files. Every
+    /// completed request is kept without a count cap; clearing a provider
+    /// removes its file.
+    pub fn with_dir(dir: &Path) -> Self {
+        let mut records = BTreeMap::new();
+        let mut max_id = 0u64;
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if !name.starts_with(HISTORY_PREFIX) || !name.ends_with(HISTORY_SUFFIX) {
+                    continue;
+                }
+                let Ok(text) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                for line in text.lines() {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let Ok(detail) = serde_json::from_str::<Detail>(line) else {
+                        continue;
+                    };
+                    max_id = max_id.max(detail.row.id);
+                    records.insert(detail.row.id, detail);
+                }
+            }
+        }
+        Self {
+            records: Arc::new(Mutex::new(records)),
+            dir: Some(dir.to_path_buf()),
+            next_id: Arc::new(AtomicU64::new(max_id.saturating_add(1))),
+        }
+    }
+
+    pub(super) fn allocate_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn history_path(&self, provider: &str) -> Option<PathBuf> {
+        let dir = self.dir.as_ref()?;
+        let safe: String = provider
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+            .collect();
+        if safe.is_empty() {
+            return None;
+        }
+        Some(dir.join(format!("{HISTORY_PREFIX}{safe}{HISTORY_SUFFIX}")))
+    }
+
+    fn persist_detail(&self, detail: &Detail) {
+        let Some(path) = self.history_path(&detail.row.provider) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let Ok(line) = serde_json::to_string(detail) else {
+            return;
+        };
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+
     pub(super) fn publish(&self, t: &Trace) {
         // Mask after combining fragments so credentials split across SSE events stay hidden.
         let mut data = t.detail.clone();
         data.row = t.row.clone();
         data.row.elapsed = t.ms();
         for p in &mut data.parts {
-            if matches!(p.kind, "call" | "text") {
+            if matches!(p.kind.as_str(), "call" | "text") {
                 p.text = redact(&p.text)
             }
         }
-        let mut all = self.0.lock().unwrap();
+        let mut all = self.records.lock().unwrap();
         let id = data.row.id;
+        let was_done = all.get(&id).is_some_and(|d| d.row.done);
         data.row.revision = all.get(&id).map_or(1, |d| d.row.revision + 1);
-        all.insert(id, data);
-        if t.row.done {
-            let old = all
-                .values()
-                .rev()
-                .filter(|d| d.row.provider == t.row.provider && d.row.done)
-                .nth(50)
-                .map(|d| d.row.id);
-            if let Some(old) = old {
-                all.remove(&old);
-            }
+        if t.row.done && !was_done {
+            self.persist_detail(&data);
         }
+        all.insert(id, data);
     }
     pub fn list(&self, provider: &str) -> Vec<Row> {
-        self.0
+        self.records
             .lock()
             .unwrap()
             .values()
@@ -394,13 +481,25 @@ impl History {
             .collect()
     }
     pub fn clear(&self, provider: &str) {
-        self.0
+        self.records
             .lock()
             .unwrap()
-            .retain(|_, d| !d.row.done || d.row.provider != provider)
+            .retain(|_, d| !d.row.done || d.row.provider != provider);
+        if let Some(path) = self.history_path(provider) {
+            let _ = fs::remove_file(path);
+        }
+    }
+    pub(super) fn with_details<R>(&self, provider: &str, f: impl FnOnce(&[&Detail]) -> R) -> R {
+        let all = self.records.lock().unwrap();
+        let mut details: Vec<&Detail> = all
+            .values()
+            .filter(|d| d.row.provider == provider)
+            .collect();
+        details.sort_by_key(|d| (d.row.started, d.row.id));
+        f(&details)
     }
     pub fn detail(&self, provider: &str, id: u64) -> Option<Detail> {
-        let all = self.0.lock().unwrap();
+        let all = self.records.lock().unwrap();
         let mut d = all.get(&id).filter(|d| d.row.provider == provider)?.clone();
         let mut remaining = TOTAL;
         for call in d.parts.iter().filter(|p| {
@@ -410,7 +509,7 @@ impl History {
                 .values()
                 .filter(|r| r.row.provider == provider && r.row.source == d.row.source)
                 .flat_map(|r| r.parts.iter().map(move |p| (r.row.id, p)))
-                .filter(|(_, p)| p.id == call.id && matches!(p.kind, "result" | "call"));
+                .filter(|(_, p)| p.id == call.id && matches!(p.kind.as_str(), "result" | "call"));
             if let (Some((original, _)), Some((request, result)), None) =
                 (matches.next(), matches.next(), matches.next())
             {
@@ -473,8 +572,8 @@ mod tests {
             h.publish(&t)
         }
         h.publish(&Trace::new(54, "workbuddy", "m", "cc"));
-        assert_eq!(h.list("trae").len(), 51);
-        assert!(h.detail("trae", 0).is_none());
+        assert_eq!(h.list("trae").len(), 53);
+        assert!(h.detail("trae", 0).is_some());
         h.clear("trae");
         assert_eq!(h.list("trae").len(), 1);
         assert_eq!(h.list("workbuddy").len(), 1);
@@ -509,6 +608,29 @@ mod tests {
         assert_eq!(d.input, Some(0));
         assert!(!serde_json::to_string(&d).unwrap().contains("private"));
         assert!(!redact("<system-reminder>private\nabc</system-reminder>").contains("private"));
+    }
+
+    #[test]
+    fn history_persists_unlimited_records_locally_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = History::with_dir(dir.path());
+        for i in 1..=70u64 {
+            let mut t = Trace::new(i, "trae", "m", "cc");
+            t.text(&format!("line {i}"));
+            t.finish(None, Some(i));
+            h.publish(&t);
+        }
+        assert_eq!(h.list("trae").len(), 70);
+        let reopened = History::with_dir(dir.path());
+        assert_eq!(reopened.list("trae").len(), 70);
+        assert_eq!(reopened.allocate_id(), 71);
+        assert_eq!(reopened.detail("trae", 1).unwrap().row.id, 1);
+        assert!(reopened.detail("trae", 70).is_some());
+        reopened.clear("trae");
+        assert!(reopened.list("trae").is_empty());
+        assert!(!dir.path().join("interactions-trae.jsonl").exists());
+        let cleared = History::with_dir(dir.path());
+        assert!(cleared.list("trae").is_empty());
     }
 
     #[test]

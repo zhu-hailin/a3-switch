@@ -1679,6 +1679,34 @@ impl AnthropicStreamer {
 
 // --- WorkBuddy handlers ------------------------------------------------------
 
+fn log_workbuddy_failure(error: &workbuddy::WorkBuddyError) {
+    let text: String = error.to_string().chars().take(600).collect();
+    super::log::write(&format!(
+        "workbuddy chat failed: {}",
+        super::history::redact(&text)
+    ));
+}
+
+/// Preserve upstream client errors instead of flattening every WorkBuddy
+/// failure into 502, which makes clients retry malformed turns forever.
+fn workbuddy_api_error(error: workbuddy::WorkBuddyError) -> ApiError {
+    use workbuddy::WorkBuddyError;
+    match &error {
+        WorkBuddyError::Http { status, .. } if (400..500).contains(status) => {
+            let code = match *status {
+                401 | 403 => StatusCode::UNAUTHORIZED,
+                429 => StatusCode::TOO_MANY_REQUESTS,
+                _ => StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_REQUEST),
+            };
+            ApiError::new(code, error.to_string())
+        }
+        WorkBuddyError::Other(message) if message.starts_with("WorkBuddy access token") => {
+            ApiError::new(StatusCode::UNAUTHORIZED, error.to_string())
+        }
+        _ => ApiError::upstream(error.to_string()),
+    }
+}
+
 async fn wb_openai_response(
     wb: &WorkBuddy, mut body: Value, reply_id: Option<String>, mut activity: Pending, effort: Effort,
 ) -> Response {
@@ -1693,7 +1721,10 @@ async fn wb_openai_response(
     activity.publish();
     let (response, bytes, sent) = match wb.stream_chat(body).await {
         Ok(r) => r,
-        Err(e) => return failed(&mut activity, ApiError::upstream(e.to_string())),
+        Err(e) => {
+            log_workbuddy_failure(&e);
+            return failed(&mut activity, workbuddy_api_error(e));
+        }
     };
     activity.trace.headers(bytes, sent);
     activity.publish();
@@ -1795,7 +1826,10 @@ async fn wb_anthropic_response(
     let names = if convert::anthropic_family(model).is_some() {
         match wb.models(false).await {
             Ok(models) => models.into_iter().map(|m| m.config_name).collect::<Vec<_>>(),
-            Err(e) => return failed(&mut activity, ApiError::upstream(e.to_string())),
+            Err(e) => {
+                log_workbuddy_failure(&e);
+                return failed(&mut activity, workbuddy_api_error(e));
+            }
         }
     } else {
         Vec::new()
@@ -1822,7 +1856,10 @@ async fn wb_anthropic_response(
     activity.publish();
     let (response, bytes, sent) = match wb.stream_chat(upstream).await {
         Ok(r) => r,
-        Err(e) => return failed(&mut activity, ApiError::upstream(e.to_string())),
+        Err(e) => {
+            log_workbuddy_failure(&e);
+            return failed(&mut activity, workbuddy_api_error(e));
+        }
     };
     activity.trace.headers(bytes, sent);
     activity.publish();

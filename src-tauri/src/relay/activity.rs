@@ -42,6 +42,13 @@ pub struct Activity {
 }
 
 impl Activity {
+    pub fn with_dir(dir: &std::path::Path) -> Self {
+        Self {
+            feed: watch::Sender::default(),
+            history: History::with_dir(dir),
+        }
+    }
+
     pub fn is_busy(&self) -> bool {
         !self.feed.borrow().requests.is_empty()
     }
@@ -66,10 +73,9 @@ impl Activity {
         model: &str,
         source: &'static str,
     ) -> Pending {
-        let mut id = 0;
+        let id = self.history.allocate_id();
         self.feed.send_modify(|s| {
             s.revision += 1;
-            id = s.revision;
             s.requests.push(Request {
                 id,
                 provider,
@@ -172,8 +178,13 @@ impl Pending {
             _ if error.message.starts_with("WorkBuddy HTTP 429:") => {
                 "WorkBuddy 请求过于频繁或额度不足"
             }
+            _ if error.message.starts_with("WorkBuddy access token") => {
+                "WorkBuddy 登录已过期，请重新登录"
+            }
             400 => "请求参数、模型或上下文不符合要求",
             401 | 403 => "鉴权或权限检查失败",
+            404 => "上游模型或接口不存在",
+            413 => "请求内容过大",
             429 => "请求过于频繁或额度不足",
             503 => "供应商不可用",
             504 => "上游响应超时",

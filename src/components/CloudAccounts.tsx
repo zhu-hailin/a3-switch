@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   inTauri,
   traeCloudAccounts,
@@ -9,7 +9,6 @@ import {
   traeCloudRemove,
   traeCloudRename,
   traeCloudSwitch,
-  traeCloudUsages,
   workbuddyCloudAccounts,
   workbuddyCloudCheckin,
   workbuddyCloudLogin,
@@ -17,16 +16,19 @@ import {
   workbuddyCloudRename,
   workbuddyCloudSetAutoRenew,
   workbuddyCloudSwitch,
-  workbuddyCloudUsages,
   type TraeCloudAccount,
   type TraeCloudAccounts,
-  type TraeCloudUsage,
   type WorkBuddyCheckin,
   type WorkBuddyCloudAccount,
   type WorkBuddyCloudAccounts,
   type WorkBuddyCloudCheckinResult,
-  type WorkBuddyCloudUsage,
 } from "../bindings";
+import {
+  getCloudUsage,
+  refreshCloudUsage,
+  subscribeCloudUsage,
+  type CloudQuotaUsage,
+} from "../cloudUsageCache";
 import { ProviderMark } from "./icons";
 
 type Props = {
@@ -86,11 +88,6 @@ function checkinText(outcome: WorkBuddyCheckin | null) {
   return `今日签到${reward}${streak}`;
 }
 
-type CloudQuotaUsage = {
-  balance: number | null;
-  quota: number | null;
-};
-
 function QuotaBar({ usage, loading }: { usage?: CloudQuotaUsage; loading: boolean }) {
   const balance = usage?.balance;
   const quota = usage?.quota;
@@ -126,8 +123,15 @@ function QuotaBar({ usage, loading }: { usage?: CloudQuotaUsage; loading: boolea
 }
 
 export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
+  const usages = useSyncExternalStore(
+    subscribeCloudUsage,
+    () => getCloudUsage("workbuddy")
+  );
+  const traeUsages = useSyncExternalStore(
+    subscribeCloudUsage,
+    () => getCloudUsage("trae")
+  );
   const [data, setData] = useState<WorkBuddyCloudAccounts | null>(null);
-  const [usages, setUsages] = useState<Record<string, WorkBuddyCloudUsage>>({});
   const [checkins, setCheckins] = useState<Record<string, WorkBuddyCloudCheckinResult>>({});
   const [loading, setLoading] = useState(true);
   const [usageLoading, setUsageLoading] = useState(true);
@@ -136,7 +140,6 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
   const [editingUid, setEditingUid] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
   const [traeData, setTraeData] = useState<TraeCloudAccounts | null>(null);
-  const [traeUsages, setTraeUsages] = useState<Record<string, TraeCloudUsage>>({});
   const [traeLoading, setTraeLoading] = useState(true);
   const [traeUsageLoading, setTraeUsageLoading] = useState(true);
   const [traeBusy, setTraeBusy] = useState<string | null>(null);
@@ -145,6 +148,8 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
   const [traeDraftName, setTraeDraftName] = useState("");
   const [traeAddBackup, setTraeAddBackup] = useState<string | null>(null);
   const traeAddRun = useRef(0);
+  const usageRevision = useRef(0);
+  const traeUsageRevision = useRef(0);
   const alive = useRef(true);
 
   const loadUsages = useCallback(async (force = false) => {
@@ -152,23 +157,18 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
       setUsageLoading(false);
       return;
     }
+    const id = ++usageRevision.current;
     setUsageLoading(true);
     try {
-      const rows = await workbuddyCloudUsages(force);
-      if (alive.current) {
-        setUsages(Object.fromEntries(rows.map((row) => [row.uid, row])));
-      }
-    } catch {
-      // Keep the previous quota values when the refresh fails.
+      await refreshCloudUsage("workbuddy", force);
     } finally {
-      if (alive.current) setUsageLoading(false);
+      if (alive.current && id === usageRevision.current) setUsageLoading(false);
     }
   }, []);
 
-  const load = useCallback(async (forceUsage = false) => {
+  const load = useCallback(async () => {
     if (!inTauri()) {
       setLoading(false);
-      setUsageLoading(false);
       return;
     }
     setLoading(true);
@@ -179,36 +179,30 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
         setError(null);
         setEditingUid((uid) => (uid && next.accounts.some((account) => account.uid === uid) ? uid : null));
       }
-      void loadUsages(forceUsage);
     } catch (cause) {
       if (alive.current) setError(reason(cause));
     } finally {
       if (alive.current) setLoading(false);
     }
-  }, [loadUsages]);
+  }, []);
 
   const loadTraeUsages = useCallback(async (force = false) => {
     if (!inTauri()) {
       setTraeUsageLoading(false);
       return;
     }
+    const id = ++traeUsageRevision.current;
     setTraeUsageLoading(true);
     try {
-      const rows = await traeCloudUsages(force);
-      if (alive.current) {
-        setTraeUsages(Object.fromEntries(rows.map((row) => [row.uid, row])));
-      }
-    } catch {
-      // Keep the previous quota values when the refresh fails.
+      await refreshCloudUsage("trae", force);
     } finally {
-      if (alive.current) setTraeUsageLoading(false);
+      if (alive.current && id === traeUsageRevision.current) setTraeUsageLoading(false);
     }
   }, []);
 
-  const loadTrae = useCallback(async (forceUsage = false) => {
+  const loadTrae = useCallback(async () => {
     if (!inTauri()) {
       setTraeLoading(false);
-      setTraeUsageLoading(false);
       return;
     }
     setTraeLoading(true);
@@ -219,27 +213,28 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
         setTraeError(null);
         setTraeEditingUid((uid) => (uid && next.accounts.some((account) => account.uid === uid) ? uid : null));
       }
-      void loadTraeUsages(forceUsage);
     } catch (cause) {
       if (alive.current) setTraeError(reason(cause));
     } finally {
       if (alive.current) setTraeLoading(false);
     }
-  }, [loadTraeUsages]);
+  }, []);
 
   useEffect(() => {
     alive.current = true;
     void load();
     void loadTrae();
+    void loadUsages();
+    void loadTraeUsages();
     return () => {
       alive.current = false;
       if (inTauri()) void traeCloudCancelAdd().catch(() => undefined);
     };
-  }, [load, loadTrae]);
+  }, [load, loadTrae, loadUsages, loadTraeUsages]);
 
   const refreshAll = async () => {
     if (!inTauri() || busy !== null || traeBusy !== null) return;
-    await Promise.all([load(true), loadTrae(true)]);
+    await Promise.all([load(), loadTrae(), loadUsages(true), loadTraeUsages(true)]);
   };
 
   const addAccount = async () => {
@@ -249,7 +244,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
     try {
       const next = await workbuddyCloudLogin();
       if (alive.current) setData(next);
-      void loadUsages();
+      void loadUsages(true);
     } catch (cause) {
       if (alive.current) setError(reason(cause));
     } finally {
@@ -522,10 +517,10 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
         <button
           type="button"
           className="button"
-          disabled={loading || traeLoading || busy !== null || traeBusy !== null || !inTauri()}
+          disabled={loading || traeLoading || usageLoading || traeUsageLoading || busy !== null || traeBusy !== null || !inTauri()}
           onClick={() => void refreshAll()}
         >
-          {loading || traeLoading ? "刷新中…" : "刷新"}
+          {loading || traeLoading || usageLoading || traeUsageLoading ? "刷新中…" : "刷新"}
         </button>
       </header>
 

@@ -1,0 +1,822 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ChevronDown, ChevronRight, Clock, Copy, Search, X } from "lucide-react";
+import {
+  inTauri,
+  interactionDetail,
+  trajectoryGet,
+  type Interaction,
+  type TrajectoryCell,
+  type TrajectoryTurn,
+  type TrajectoryView,
+} from "../bindings";
+import "./trajectory.css";
+
+const KIND_LABEL: Record<TrajectoryCell["kind"], string> = {
+  user: "用户",
+  context: "上下文",
+  message: "助手",
+  tool: "工具",
+};
+
+const EMPTY_TURNS: TrajectoryTurn[] = [];
+
+function pad(value: number, width = 2) {
+  return String(value).padStart(width, "0");
+}
+
+function formatTime(timestamp: number) {
+  const date = new Date(timestamp);
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(
+    date.getMinutes(),
+  )}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`;
+}
+
+function formatDuration(ms: number) {
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  return `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)} s`;
+}
+
+function laneFor(kind: TrajectoryCell["kind"]) {
+  if (kind === "tool") return 2;
+  if (kind === "message") return 1;
+  return 0;
+}
+
+function cellTooltip(cell: TrajectoryCell) {
+  const parts = [
+    `${KIND_LABEL[cell.kind]}${cell.title ? " · " + cell.title : ""}`,
+    formatTime(cell.startedAt),
+  ];
+  if (cell.durationMs != null) parts.push(formatDuration(cell.durationMs));
+  if (cell.inputTokens != null) parts.push(`输入 ${cell.inputTokens.toLocaleString("zh-CN")} Token`);
+  if (cell.outputTokens != null) {
+    parts.push(`输出 ${cell.exact ? "" : "≈"}${cell.outputTokens.toLocaleString("zh-CN")} Token`);
+  }
+  if (cell.text) parts.push(cell.text.slice(0, 140));
+  return parts.join("\n");
+}
+
+function rowMeta(cell: TrajectoryCell) {
+  const pieces = [formatTime(cell.startedAt)];
+  if (cell.durationMs != null) pieces.push(formatDuration(cell.durationMs));
+  if (cell.inputTokens != null) pieces.push(`输入 ${cell.inputTokens.toLocaleString("zh-CN")} Token`);
+  if (cell.outputTokens != null) {
+    pieces.push(`输出 ${cell.exact ? "" : "≈"}${cell.outputTokens.toLocaleString("zh-CN")} Token`);
+  }
+  return pieces.join(" · ");
+}
+
+type TimelineSpan = {
+  cell: TrajectoryCell;
+  left: number;
+  width: number;
+  lane: number;
+};
+
+function deriveTimeline(turns: TrajectoryTurn[], durationMode: boolean) {
+  const cells = turns.flatMap((turn) => turn.cells);
+  if (!cells.length) return null;
+  if (!durationMode) {
+    const spans: TimelineSpan[] = [];
+    const boundaries: number[] = [];
+    let position = 0;
+    for (const turn of turns) {
+      if (!turn.cells.length) continue;
+      boundaries.push((position / cells.length) * 100);
+      for (const cell of turn.cells) {
+        spans.push({
+          cell,
+          left: (position / cells.length) * 100,
+          width: 100 / cells.length,
+          lane: laneFor(cell.kind),
+        });
+        position += 1;
+      }
+    }
+    return { spans, boundaries };
+  }
+  const raw = cells.map((cell) => {
+    const start = cell.startedAt;
+    const end = start + Math.max(0, cell.durationMs ?? 0);
+    return { cell, start, end, lane: laneFor(cell.kind) };
+  });
+  const sorted = [...raw].sort((left, right) => left.start - right.start || left.end - right.end);
+  let removed = 0;
+  let coveredUntil: number | null = null;
+  const offsets = new Map<number, number>();
+  for (const span of sorted) {
+    if (coveredUntil !== null && span.start > coveredUntil) {
+      removed += span.start - coveredUntil;
+    }
+    offsets.set(span.cell.index, removed);
+    coveredUntil = coveredUntil === null ? span.end : Math.max(coveredUntil, span.end);
+  }
+  const projected = raw.map((span) => {
+    const offset = offsets.get(span.cell.index) ?? 0;
+    return { ...span, start: span.start - offset, end: span.end - offset };
+  });
+  let domainStart = Math.min(...projected.map((span) => span.start));
+  let domainEnd = Math.max(...projected.map((span) => span.end));
+  if (!Number.isFinite(domainStart) || !Number.isFinite(domainEnd)) return null;
+  if (domainEnd <= domainStart) domainEnd = domainStart + 1;
+  const total = domainEnd - domainStart;
+  const byIndex = new Map(projected.map((span) => [span.cell.index, span]));
+  const spans: TimelineSpan[] = raw.map((span) => {
+    const projectedSpan = byIndex.get(span.cell.index)!;
+    return {
+      cell: span.cell,
+      left: ((projectedSpan.start - domainStart) / total) * 100,
+      width: ((projectedSpan.end - projectedSpan.start) / total) * 100,
+      lane: span.lane,
+    };
+  });
+  const boundaries: number[] = [];
+  for (const turn of turns) {
+    const first = turn.cells[0];
+    const projectedFirst = first ? byIndex.get(first.index) : undefined;
+    if (projectedFirst) {
+      boundaries.push(((projectedFirst.start - domainStart) / total) * 100);
+    }
+  }
+  return { spans, boundaries };
+}
+
+function TrajectoryTimeline({
+  turns,
+  durationMode,
+  selectedIndex,
+  searchMatches,
+  onSelect,
+}: {
+  turns: TrajectoryTurn[];
+  durationMode: boolean;
+  selectedIndex: number | null;
+  searchMatches: ReadonlySet<number> | null;
+  onSelect: (cell: TrajectoryCell) => void;
+}) {
+  const [hover, setHover] = useState<number | null>(null);
+  const geometry = useMemo(() => deriveTimeline(turns, durationMode), [turns, durationMode]);
+  return (
+    <div className="traj-timeline">
+      <div className="traj-lane-labels" aria-hidden="true">
+        <span>输入</span>
+        <span>模型</span>
+        <span>工具</span>
+      </div>
+      <div
+        className="traj-track"
+        onPointerMove={(event) => {
+          const rect = event.currentTarget.getBoundingClientRect();
+          const fraction = (event.clientX - rect.left) / Math.max(1, rect.width);
+          setHover(Math.min(1, Math.max(0, fraction)) * 100);
+        }}
+        onPointerLeave={() => setHover(null)}
+      >
+        {geometry ? (
+          <>
+            {geometry.boundaries.map((left, index) => (
+              <span key={index} className="traj-boundary" style={{ left: `${left}%` }} aria-hidden="true" />
+            ))}
+            {geometry.spans.map((span) => (
+              <button
+                key={span.cell.index}
+                type="button"
+                className="traj-span"
+                data-kind={span.cell.kind}
+                data-error={span.cell.isError || undefined}
+                data-selected={selectedIndex === span.cell.index ? "true" : undefined}
+                data-match={
+                  searchMatches
+                    ? searchMatches.has(span.cell.index)
+                      ? "true"
+                      : "false"
+                    : undefined
+                }
+                style={{
+                  left: `${span.left}%`,
+                  width: span.width > 0 ? `max(2px, calc(${span.width}% - 2px))` : "2px",
+                  top: `${7 + span.lane * 14}px`,
+                }}
+                title={cellTooltip(span.cell)}
+                aria-label={`${KIND_LABEL[span.cell.kind]}：${span.cell.text.slice(0, 80)}`}
+                onClick={() => onSelect(span.cell)}
+              />
+            ))}
+            {hover !== null && (
+              <span className="traj-hover-line" style={{ left: `${hover}%` }} aria-hidden="true" />
+            )}
+          </>
+        ) : (
+          <span className="traj-timeline-empty">暂无轨迹</span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function CopyButton({ value }: { value: string }) {
+  const [copied, setCopied] = useState("");
+  return (
+    <button
+      type="button"
+      className="traj-copy"
+      disabled={!value}
+      onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(value);
+          setCopied("已复制");
+        } catch {
+          setCopied("复制失败");
+        }
+      }}
+    >
+      <Copy size={12} aria-hidden="true" />
+      {copied || "复制"}
+    </button>
+  );
+}
+
+function ExtractSection({ title, value }: { title: string; value: string }) {
+  return (
+    <section className="traj-section">
+      <div className="traj-section-head">
+        <span>{title}</span>
+        <CopyButton value={value} />
+      </div>
+      <pre className="traj-pre">{value || "（空）"}</pre>
+    </section>
+  );
+}
+
+function RecordInspector({
+  provider,
+  cell,
+  onClose,
+}: {
+  provider: string;
+  cell: TrajectoryCell;
+  onClose: () => void;
+}) {
+  const [detail, setDetail] = useState<Interaction | null>(null);
+  const [resultDetail, setResultDetail] = useState<Interaction | null>(null);
+  const [loading, setLoading] = useState(false);
+  useEffect(() => {
+    let live = true;
+    if (!inTauri() || cell.kind === "context") {
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    const tasks: Promise<void>[] = [
+      interactionDetail(provider, cell.request)
+        .then((next) => {
+          if (live) setDetail(next);
+        })
+        .catch(() => undefined),
+    ];
+    if (
+      cell.kind === "tool" &&
+      cell.resultRequest != null &&
+      cell.resultRequest !== cell.request
+    ) {
+      tasks.push(
+        interactionDetail(provider, cell.resultRequest)
+          .then((next) => {
+            if (live) setResultDetail(next);
+          })
+          .catch(() => undefined),
+      );
+    }
+    void Promise.all(tasks).finally(() => {
+      if (live) setLoading(false);
+    });
+    return () => {
+      live = false;
+    };
+  }, [
+    provider,
+    cell.kind,
+    cell.request,
+    cell.part,
+    cell.resultRequest,
+    cell.resultPart,
+    cell.text,
+  ]);
+
+  let bodyTitle = "内容";
+  let body = "";
+  let secondTitle: string | null = null;
+  let secondBody = "";
+  let note = "";
+  if (cell.kind === "context") {
+    bodyTitle = "上下文";
+    body = cell.text;
+  } else if (cell.kind === "user") {
+    bodyTitle = "用户输入";
+    const part = detail && cell.part != null ? detail.parts[cell.part] : null;
+    body = part?.text ?? cell.text;
+    if (part?.clipped) note = "记录较长，已在本地截断。";
+  } else if (cell.kind === "message") {
+    bodyTitle = "助手输出";
+    const text = detail
+      ? detail.parts
+          .filter((part) => part.kind === "text")
+          .map((part) => part.text)
+          .join("\n")
+      : "";
+    body = text || cell.text;
+    if (detail?.row.error && text) note = detail.row.error;
+  } else if (cell.kind === "tool") {
+    const callPart =
+      detail && cell.part != null ? detail.parts[cell.part] : undefined;
+    const resultSource =
+      cell.resultRequest == null
+        ? null
+        : cell.resultRequest === cell.request
+          ? detail
+          : resultDetail;
+    const resultPart =
+      resultSource && cell.resultPart != null
+        ? resultSource.parts[cell.resultPart]
+        : undefined;
+    if (cell.part == null && cell.resultRequest != null) {
+      bodyTitle = "工具结果";
+      body = resultPart?.text ?? cell.text;
+      if (resultPart?.clipped) note = "记录较长，已在本地截断。";
+    } else {
+      bodyTitle = "调用参数";
+      body = callPart?.text ?? cell.text;
+      secondTitle = "返回结果";
+      secondBody = resultPart?.text ?? "";
+    }
+  }
+
+  return (
+    <aside className="traj-inspector" aria-label="记录详情">
+      <header className="traj-inspector-head">
+        <span className="traj-pill" data-kind={cell.kind}>
+          {KIND_LABEL[cell.kind]}
+        </span>
+        <strong title={cell.title ?? cell.text}>{(cell.title ?? cell.text) || "记录"}</strong>
+        <button type="button" className="traj-icon-btn" aria-label="关闭详情" onClick={onClose}>
+          <X size={14} aria-hidden="true" />
+        </button>
+      </header>
+      <div className="traj-inspector-body">
+        <dl className="traj-meta">
+          <div>
+            <dt>请求</dt>
+            <dd>#{cell.request}</dd>
+          </div>
+          <div>
+            <dt>开始时间</dt>
+            <dd>{formatTime(cell.startedAt)}</dd>
+          </div>
+          <div>
+            <dt>耗时</dt>
+            <dd>
+              {cell.durationMs != null
+                ? formatDuration(cell.durationMs)
+                : cell.running
+                  ? "进行中"
+                  : "—"}
+            </dd>
+          </div>
+          {cell.firstMs != null && (
+            <div>
+              <dt>首段输出</dt>
+              <dd>{formatDuration(cell.firstMs)}</dd>
+            </div>
+          )}
+          {cell.inputTokens != null && (
+            <div>
+              <dt>输入 Token</dt>
+              <dd>{cell.inputTokens.toLocaleString("zh-CN")}</dd>
+            </div>
+          )}
+          {cell.outputTokens != null && (
+            <div>
+              <dt>输出 Token</dt>
+              <dd>
+                {cell.exact ? "" : "≈"}
+                {cell.outputTokens.toLocaleString("zh-CN")}
+              </dd>
+            </div>
+          )}
+          {cell.callId && (
+            <div>
+              <dt>调用 ID</dt>
+              <dd><code>{cell.callId}</code></dd>
+            </div>
+          )}
+        </dl>
+        {note && <p className="traj-note">{note}</p>}
+        {cell.kind !== "context" && loading && !detail && (
+          <p className="traj-loading-note">正在读取记录…</p>
+        )}
+        <ExtractSection title={bodyTitle} value={body} />
+        {secondTitle && (
+          <ExtractSection
+            title={secondTitle}
+            value={secondBody || (cell.running ? "等待工具结果…" : "（无输出）")}
+          />
+        )}
+      </div>
+    </aside>
+  );
+}
+
+type Props = {
+  provider: string;
+  stamp: string;
+};
+
+export function Trajectory({ provider, stamp }: Props) {
+  const [view, setView] = useState<TrajectoryView | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(false);
+  const [durationMode, setDurationMode] = useState(false);
+  const [query, setQuery] = useState("");
+  const [collapsedTurns, setCollapsedTurns] = useState<Set<number>>(() => new Set());
+  const [collapsedCalls, setCollapsedCalls] = useState<Set<number>>(() => new Set());
+  const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
+  const rowRefs = useRef(new Map<number, HTMLButtonElement>());
+  const ledgerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!inTauri()) {
+      setLoading(false);
+      return;
+    }
+    let live = true;
+    setError(false);
+    trajectoryGet(provider)
+      .then((next) => {
+        if (!live) return;
+        setView(next);
+        setLoading(false);
+      })
+      .catch(() => {
+        if (!live) return;
+        setError(true);
+        setLoading(false);
+      });
+    return () => {
+      live = false;
+    };
+  }, [provider, stamp]);
+
+  const turns = view?.turns ?? EMPTY_TURNS;
+  const cells = useMemo(() => turns.flatMap((turn) => turn.cells), [turns]);
+  const normalizedQuery = query.trim().toLowerCase();
+  const searchMatches = useMemo(() => {
+    if (!normalizedQuery) return null;
+    const matches = new Set<number>();
+    for (const cell of cells) {
+      const haystack = `${cell.title ?? ""} ${cell.text}`.toLowerCase();
+      if (haystack.includes(normalizedQuery)) matches.add(cell.index);
+    }
+    return matches;
+  }, [cells, normalizedQuery]);
+
+  const collapsibleTurns = useMemo(
+    () => turns.filter((turn) => turn.cells.length > 1).map((turn) => turn.turn),
+    [turns],
+  );
+  const collapsibleAssistantIds = useMemo(() => {
+    const ids: number[] = [];
+    for (const turn of turns) {
+      for (const cell of turn.cells) {
+        if (cell.kind !== "message") continue;
+        if (
+          turn.cells.some(
+            (other) =>
+              other.kind === "tool" && other.request === cell.request && other.index > cell.index,
+          )
+        ) {
+          ids.push(cell.index);
+        }
+      }
+    }
+    return ids;
+  }, [turns]);
+  const hiddenToolIds = useMemo(() => {
+    const hidden = new Set<number>();
+    if (searchMatches) return hidden;
+    for (const turn of turns) {
+      for (const cell of turn.cells) {
+        if (cell.kind !== "message" || !collapsedCalls.has(cell.index)) continue;
+        for (const other of turn.cells) {
+          if (
+            other.kind === "tool" &&
+            other.request === cell.request &&
+            other.index > cell.index
+          ) {
+            hidden.add(other.index);
+          }
+        }
+      }
+    }
+    return hidden;
+  }, [turns, collapsedCalls, searchMatches]);
+
+  const allTurnsCollapsed =
+    collapsibleTurns.length > 0 &&
+    collapsibleTurns.every((turn) => collapsedTurns.has(turn));
+  const allCallsCollapsed =
+    collapsibleAssistantIds.length > 0 &&
+    collapsibleAssistantIds.every((index) => collapsedCalls.has(index));
+
+  const toggleTurn = useCallback((turn: number) => {
+    setCollapsedTurns((current) => {
+      const next = new Set(current);
+      if (next.has(turn)) next.delete(turn);
+      else next.add(turn);
+      return next;
+    });
+  }, []);
+  const toggleCalls = useCallback((index: number) => {
+    setCollapsedCalls((current) => {
+      const next = new Set(current);
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
+      return next;
+    });
+  }, []);
+  const toggleAllTurns = useCallback(() => {
+    setCollapsedTurns((current) => {
+      const next = new Set(current);
+      if (allTurnsCollapsed) collapsibleTurns.forEach((turn) => next.delete(turn));
+      else collapsibleTurns.forEach((turn) => next.add(turn));
+      return next;
+    });
+  }, [allTurnsCollapsed, collapsibleTurns]);
+  const toggleAllCalls = useCallback(() => {
+    setCollapsedCalls((current) => {
+      const next = new Set(current);
+      if (allCallsCollapsed) collapsibleAssistantIds.forEach((index) => next.delete(index));
+      else collapsibleAssistantIds.forEach((index) => next.add(index));
+      return next;
+    });
+  }, [allCallsCollapsed, collapsibleAssistantIds]);
+
+  const revealCell = useCallback(
+    (cell: TrajectoryCell) => {
+      for (const turn of turns) {
+        if (!turn.cells.some((candidate) => candidate.index === cell.index)) continue;
+        setCollapsedTurns((current) => {
+          if (!current.has(turn.turn)) return current;
+          const next = new Set(current);
+          next.delete(turn.turn);
+          return next;
+        });
+        if (cell.kind === "tool") {
+          const message = turn.cells.find(
+            (candidate) =>
+              candidate.kind === "message" &&
+              candidate.request === cell.request &&
+              candidate.index < cell.index &&
+              collapsedCalls.has(candidate.index),
+          );
+          if (message) {
+            setCollapsedCalls((current) => {
+              if (!current.has(message.index)) return current;
+              const next = new Set(current);
+              next.delete(message.index);
+              return next;
+            });
+          }
+        }
+        break;
+      }
+      setSelectedIndex(cell.index);
+      window.setTimeout(() => {
+        rowRefs.current.get(cell.index)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }, 0);
+    },
+    [turns, collapsedCalls],
+  );
+
+  const selectedCell = useMemo(
+    () => (selectedIndex == null ? null : cells.find((cell) => cell.index === selectedIndex) ?? null),
+    [cells, selectedIndex],
+  );
+
+  useEffect(() => {
+    if (selectedIndex != null && view && !cells.some((cell) => cell.index === selectedIndex)) {
+      setSelectedIndex(null);
+    }
+  }, [cells, selectedIndex, view]);
+
+  const renderRow = (cell: TrajectoryCell) => {
+    const content =
+      cell.kind === "message" && !cell.text
+        ? cell.running
+          ? "正在生成…"
+          : "（无输出）"
+        : cell.text || "—";
+    return (
+      <div className="traj-row-wrap" key={cell.index} data-selected={selectedIndex === cell.index || undefined}>
+        <button
+          type="button"
+          className="traj-row"
+          data-kind={cell.kind}
+          data-selected={selectedIndex === cell.index || undefined}
+          data-error={cell.isError || undefined}
+          data-running={cell.running || undefined}
+          ref={(node) => {
+            if (node) rowRefs.current.set(cell.index, node);
+            else rowRefs.current.delete(cell.index);
+          }}
+          title={rowMeta(cell)}
+          onClick={() => setSelectedIndex(cell.index)}
+        >
+          <span className="traj-pill" data-kind={cell.kind}>
+            {KIND_LABEL[cell.kind]}
+          </span>
+          <span className="traj-row-text">
+            {cell.kind === "tool" && cell.title && (
+              <code className="traj-tool-name">{cell.title}</code>
+            )}
+            {cell.kind === "tool" && cell.title && content && " "}
+            {content}
+          </span>
+        </button>
+        {cell.kind === "message" && collapsibleAssistantIds.includes(cell.index) && (
+          <button
+            type="button"
+            className="traj-fold"
+            aria-label={collapsedCalls.has(cell.index) ? "展开工具调用" : "折叠工具调用"}
+            onClick={() => toggleCalls(cell.index)}
+          >
+            {collapsedCalls.has(cell.index) ? "展开" : "折叠"}
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  const renderTurn = (turn: TrajectoryTurn) => {
+    const turnCells = searchMatches
+      ? turn.cells.filter((cell) => searchMatches.has(cell.index))
+      : turn.cells;
+    if (!turnCells.length) return null;
+    const turnCollapsed =
+      !searchMatches && collapsedTurns.has(turn.turn) && turnCells.length > 1;
+    const visibleCells = turnCollapsed
+      ? turnCells.slice(0, 1)
+      : turnCells.filter((cell) => searchMatches || !hiddenToolIds.has(cell.index));
+    const rows: ReactNode[] = [];
+    for (const cell of visibleCells) {
+      rows.push(renderRow(cell));
+      if (
+        !searchMatches &&
+        cell.kind === "message" &&
+        collapsedCalls.has(cell.index)
+      ) {
+        const tools = turn.cells.filter(
+          (other) =>
+            other.kind === "tool" && other.request === cell.request && other.index > cell.index,
+        );
+        if (tools.length) {
+          const names = Array.from(new Set(tools.map((tool) => tool.title ?? "工具")))
+            .slice(0, 4)
+            .join("、");
+          rows.push(
+            <button
+              type="button"
+              key={`calls-${cell.index}`}
+              className="traj-summary"
+              onClick={() => toggleCalls(cell.index)}
+            >
+              工具调用 × {tools.length}
+              {names ? ` · ${names}` : ""}
+            </button>,
+          );
+        }
+      }
+    }
+    if (turnCollapsed) {
+      const rest = turnCells.length - 1;
+      const toolCount = turnCells.filter((cell) => cell.kind === "tool").length;
+      rows.push(
+        <button
+          type="button"
+          key={`collapsed-${turn.turn}`}
+          className="traj-summary"
+          onClick={() => toggleTurn(turn.turn)}
+        >
+          其余 {rest} 条记录{toolCount ? ` · 工具调用 × ${toolCount}` : ""}（点击展开）
+        </button>,
+      );
+    }
+    return (
+      <section className="traj-turn" key={turn.turn} data-turn={turn.turn}>
+        <button
+          type="button"
+          className="traj-turn-head"
+          aria-expanded={!collapsedTurns.has(turn.turn)}
+          title={collapsedTurns.has(turn.turn) ? "展开本轮" : "折叠本轮"}
+          onClick={() => toggleTurn(turn.turn)}
+        >
+          {collapsedTurns.has(turn.turn) ? (
+            <ChevronRight size={12} aria-hidden="true" />
+          ) : (
+            <ChevronDown size={12} aria-hidden="true" />
+          )}
+          <span>第 {turn.turn} 轮</span>
+        </button>
+        <div className="traj-turn-rows">{rows}</div>
+      </section>
+    );
+  };
+
+  return (
+    <div className="traj">
+      <div className="traj-toolbar" role="toolbar" aria-label="轨迹工具栏">
+        <div className="traj-actions">
+          <button
+            type="button"
+            className="traj-tool"
+            aria-pressed={durationMode}
+            title={durationMode ? "按请求顺序显示等宽方块" : "按真实时长显示方块宽度"}
+            onClick={() => setDurationMode((value) => !value)}
+          >
+            <Clock size={13} aria-hidden="true" />
+            时长
+          </button>
+          <button
+            type="button"
+            className="traj-tool"
+            aria-pressed={allTurnsCollapsed}
+            disabled={!collapsibleTurns.length}
+            title={allTurnsCollapsed ? "展开全部轮次" : "折叠全部轮次"}
+            onClick={toggleAllTurns}
+          >
+            {allTurnsCollapsed ? (
+              <ChevronRight size={13} aria-hidden="true" />
+            ) : (
+              <ChevronDown size={13} aria-hidden="true" />
+            )}
+            轮次
+          </button>
+          <button
+            type="button"
+            className="traj-tool"
+            aria-pressed={allCallsCollapsed}
+            disabled={!collapsibleAssistantIds.length}
+            title={allCallsCollapsed ? "展开全部工具调用" : "折叠全部工具调用"}
+            onClick={toggleAllCalls}
+          >
+            {allCallsCollapsed ? (
+              <ChevronRight size={13} aria-hidden="true" />
+            ) : (
+              <ChevronDown size={13} aria-hidden="true" />
+            )}
+            调用
+          </button>
+        </div>
+        <div className="traj-search">
+          <Search size={12} aria-hidden="true" />
+          <input
+            type="search"
+            value={query}
+            placeholder="搜索"
+            aria-label="搜索轨迹"
+            onChange={(event) => setQuery(event.target.value)}
+          />
+        </div>
+        <span className="traj-count" title="记录保存在本地，不限制条数">
+          本地 {view?.totalCells ?? 0} 条
+        </span>
+      </div>
+      <TrajectoryTimeline
+        turns={turns}
+        durationMode={durationMode}
+        selectedIndex={selectedIndex}
+        searchMatches={searchMatches}
+        onSelect={revealCell}
+      />
+      <div className="traj-ledger-wrap">
+        <div className="traj-ledger" ref={ledgerRef}>
+          {error && <p className="traj-error">暂时无法读取轨迹记录</p>}
+          {!turns.length ? (
+            <p className="traj-empty">
+              {loading ? "正在读取本地轨迹…" : "暂无轨迹记录；请求完成后会自动保存在本地。"}
+            </p>
+          ) : (
+            turns.map(renderTurn)
+          )}
+        </div>
+        {selectedCell && (
+          <RecordInspector
+            key={`${selectedCell.index}:${selectedCell.request}:${selectedCell.part ?? ""}`}
+            provider={provider}
+            cell={selectedCell}
+            onClose={() => setSelectedIndex(null)}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
