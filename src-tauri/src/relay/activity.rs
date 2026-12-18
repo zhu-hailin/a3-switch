@@ -53,6 +53,22 @@ impl Activity {
         !self.feed.borrow().requests.is_empty()
     }
 
+    /// Clear one provider's saved history and dismiss its last error badge.
+    pub fn clear_history(&self, provider: &str) {
+        self.history.clear(provider);
+        self.feed.send_if_modified(|s| {
+            let Some(stats) = s.stats.get_mut(provider) else {
+                return false;
+            };
+            if stats.error.take().is_some() {
+                s.revision += 1;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     pub async fn snapshot(&self, after: Option<u64>) -> Snapshot {
         let mut receiver = self.feed.subscribe();
         let snapshot = receiver
@@ -214,6 +230,9 @@ impl Drop for Pending {
                 stats.error = Some(error);
             } else {
                 stats.success += 1;
+                // "最近错误" describes the latest completed request, not a
+                // permanent badge: a later success clears it.
+                stats.error = None;
             }
             s.revision += 1;
         });
@@ -248,10 +267,38 @@ mod tests {
         assert_eq!(remaining.requests[0].provider, "workbuddy");
         let stats = &remaining.stats["trae"];
         assert_eq!((stats.success, stats.failed), (1, 1));
+        // The later success clears the error left by the dropped request.
+        assert!(stats.error.is_none());
         assert_eq!(stats.last.as_ref().unwrap().tokens, 17);
         assert!(!stats.last.as_ref().unwrap().estimated);
         drop(wb);
         assert!(!activity.is_busy());
         assert!(activity.snapshot(None).await.requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failure_shows_until_a_later_success_or_history_clear() {
+        let activity = Activity::default();
+        let mut failed = activity.begin("trae", "m");
+        failed.fail(&super::super::ApiError::bad_request("bad"));
+        drop(failed);
+        let snapshot = activity.snapshot(None).await;
+        assert!(snapshot.stats["trae"].error.as_deref().unwrap().starts_with("400"));
+        assert_eq!(activity.history.list("trae").len(), 1);
+
+        activity.clear_history("trae");
+        let cleared = activity.snapshot(Some(snapshot.revision)).await;
+        assert!(cleared.stats["trae"].error.is_none());
+        assert!(activity.history.list("trae").is_empty());
+
+        let mut failed = activity.begin("trae", "m");
+        failed.fail(&super::super::ApiError::bad_request("bad"));
+        drop(failed);
+        let mut ok = activity.begin("trae", "m");
+        ok.complete(Some(3));
+        drop(ok);
+        let recovered = activity.snapshot(None).await;
+        assert!(recovered.stats["trae"].error.is_none());
+        assert_eq!(recovered.stats["trae"].success, 1);
     }
 }

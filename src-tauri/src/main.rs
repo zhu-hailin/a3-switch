@@ -333,7 +333,7 @@ fn interaction_detail(state: State<'_, AppState>, provider: String, id: u64) -> 
 
 #[tauri::command]
 fn interaction_clear(state: State<'_, AppState>, provider: String) {
-    state.activity.history.clear(&provider);
+    state.activity.clear_history(&provider);
 }
 
 #[tauri::command]
