@@ -479,8 +479,8 @@
   overflow-wrap: anywhere;
   max-height: 320px;
   overflow: auto;
-  -webkit-user-select: text;
-  user-select: text;
+  -webkit-user-select: none;
+  user-select: none;
 }
 .traj-inspector-foot {
   flex: none;
