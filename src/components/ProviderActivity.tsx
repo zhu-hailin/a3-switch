@@ -152,7 +152,7 @@ export function ProviderActivity({ onDetails, provider, enabled, running, connec
     <div className="provider-traffic" data-provider={provider} data-phase={phase} role="status">
       <div className="traffic-head">
         <button type="button" className="interaction-open" onClick={onDetails}
-          aria-label="查看交互详情"><span>交互详情 ›</span></button>
+          aria-label="查看轨迹"><span>轨迹 ›</span></button>
         <PixelLink />
         <div className="traffic-summary">
           <strong>

@@ -362,7 +362,7 @@ pub fn auth_path(config_dir: &Path) -> PathBuf {
 
 /// Identity sentences the upstream fingerprints. Rewritten to equivalent
 /// wording: the meaning the model needs survives, the signature does not.
-const FP_PAIRS: [(&str, &str); 4] = [
+const FP_PAIRS: [(&str, &str); 8] = [
     (
         "You are Claude Code, Anthropic's official CLI for Claude",
         "You are a helpful AI assistant",
@@ -378,6 +378,22 @@ const FP_PAIRS: [(&str, &str); 4] = [
     (
         "Relative paths resolve from the workspace root; absolute paths identify files or directories on the host.",
         "Relative paths are resolved against the workspace root, while absolute paths point at files or directories on the machine.",
+    ),
+    (
+        "You are an AI agent powered by DeepSeek Harness.",
+        "You are a helpful AI assistant.",
+    ),
+    (
+        "You are a coding agent powered by ",
+        "You are a helpful coding assistant running on ",
+    ),
+    (
+        "DeepSeek Harness",
+        "the coding environment",
+    ),
+    (
+        "deepseek-harness",
+        "the coding environment",
     ),
 ];
 
@@ -472,6 +488,9 @@ pub fn normalize(mut body: Value) -> Value {
                 sanitize_value(content);
             }
         }
+    }
+    if let Some(tools) = body.get_mut("tools") {
+        sanitize_value(tools);
     }
 
     // Some clients send these; the upstream knows neither.
@@ -994,7 +1013,6 @@ impl WorkBuddy {
     pub async fn cloud_usages(&self, force: bool) -> Vec<CloudAccountUsage> {
         let (_, targets) = self.cloud_targets().await;
         let now = Instant::now();
-        let mut results = Vec::with_capacity(targets.len());
         let mut cached_hits: HashMap<String, CachedCloudUsage> = if force {
             HashMap::new()
         } else {
@@ -1009,40 +1027,50 @@ impl WorkBuddy {
                 })
                 .collect()
         };
-        for (uid, auth, active) in targets {
+        let mut results: Vec<Option<CloudAccountUsage>> = vec![None; targets.len()];
+        let mut pending = Vec::new();
+        for (index, (uid, auth, active)) in targets.into_iter().enumerate() {
             if let Some(hit) = cached_hits.remove(&uid) {
-                results.push(CloudAccountUsage {
+                results[index] = Some(CloudAccountUsage {
                     uid,
                     balance: hit.balance,
                     quota: hit.quota,
                 });
-                continue;
+            } else {
+                pending.push((index, uid, auth, active));
             }
-            let summary = tokio::time::timeout(
-                Duration::from_secs(15),
-                self.cloud_usage_for(&uid, &auth, active),
-            )
-            .await
-            .ok()
-            .and_then(|result| result.ok());
-            let entry = CachedCloudUsage {
-                balance: summary.as_ref().map(|item| item.balance),
-                quota: summary.as_ref().and_then(|item| item.quota),
-                fetched_at: Instant::now(),
-            };
-            self.cloud_usage_cache.lock().await.insert(uid.clone(), entry.clone());
-            results.push(CloudAccountUsage {
-                uid,
-                balance: entry.balance,
-                quota: entry.quota,
-            });
         }
-        let live_uids: std::collections::HashSet<String> =
-            results.iter().map(|item| item.uid.clone()).collect();
-        self.cloud_usage_cache
-            .lock()
-            .await
-            .retain(|uid, _| live_uids.contains(uid));
+        let fetched = futures_util::future::join_all(pending.into_iter().map(
+            |(index, uid, auth, active)| async move {
+                let summary = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    self.cloud_usage_for(&uid, &auth, active),
+                )
+                .await
+                .ok()
+                .and_then(|result| result.ok());
+                let balance = summary.as_ref().map(|item| item.balance);
+                let quota = summary.as_ref().and_then(|item| item.quota);
+                (index, uid, balance, quota)
+            },
+        ))
+        .await;
+        let mut cache = self.cloud_usage_cache.lock().await;
+        for (index, uid, balance, quota) in fetched {
+            cache.insert(
+                uid.clone(),
+                CachedCloudUsage {
+                    balance,
+                    quota,
+                    fetched_at: Instant::now(),
+                },
+            );
+            results[index] = Some(CloudAccountUsage { uid, balance, quota });
+        }
+        let results: Vec<CloudAccountUsage> = results.into_iter().flatten().collect();
+        let live_uids: std::collections::HashSet<&str> =
+            results.iter().map(|item| item.uid.as_str()).collect();
+        cache.retain(|uid, _| live_uids.contains(uid.as_str()));
         results
     }
 
@@ -1626,31 +1654,38 @@ impl WorkBuddy {
     /// Open the raw chat SSE stream (always streaming upstream).
     pub async fn stream_chat(&self, body: Value) -> Result<(reqwest::Response,usize,std::time::Instant), WorkBuddyError> {
         let mut normalized = normalize(body);
-        let response = self.post("/v2/chat/completions", Some(&normalized)).await?;
-        let status = response.0.status().as_u16();
-        if status < 400 {
-            return Ok(response);
-        }
-        let text = response.0.text().await.unwrap_or_default();
-        // Some models reject the reasoning effort the account defaults to and
-        // answer 11150 until one is named explicitly.
-        if status == 400 && text.contains("11150") && normalized.get("reasoning_effort").is_none() {
-            normalized["reasoning_effort"] = json!("low");
-            let retry = self.post("/v2/chat/completions", Some(&normalized)).await?;
-            let retry_status = retry.0.status().as_u16();
-            if retry_status < 400 {
-                return Ok(retry);
+        let mut effort_retried = false;
+        let mut transient_retries = 0u8;
+        loop {
+            let response = self.post("/v2/chat/completions", Some(&normalized)).await?;
+            let status = response.0.status().as_u16();
+            if status < 400 {
+                return Ok(response);
             }
-            let retry_text = retry.0.text().await.unwrap_or_default();
+            let text = response.0.text().await.unwrap_or_default();
+            // Some models reject the reasoning effort the account defaults to and
+            // answer 11150 until one is named explicitly.
+            if status == 400
+                && text.contains("11150")
+                && normalized.get("reasoning_effort").is_none()
+                && !effort_retried
+            {
+                effort_retried = true;
+                normalized["reasoning_effort"] = json!("low");
+                continue;
+            }
+            // A gateway blip should not surface as an instant 502 to clients that
+            // retry whole turns; one short server-side retry recovers most of them.
+            if matches!(status, 500 | 502 | 503 | 504) && transient_retries < 1 {
+                transient_retries += 1;
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                continue;
+            }
             return Err(WorkBuddyError::Http {
-                status: retry_status,
-                body: retry_text.chars().take(400).collect(),
+                status,
+                body: text.chars().take(400).collect(),
             });
         }
-        Err(WorkBuddyError::Http {
-            status,
-            body: text.chars().take(400).collect(),
-        })
     }
 
     /// `GET` twin of `post`, with the same refresh-and-retry on 401/403.
@@ -2463,6 +2498,21 @@ mod tests {
         assert_eq!(ids.len(), 1 + AGENT_MODEL_SEED.len() - 1);
     }
 
+    #[test]
+    fn sanitize_rewrites_deepseek_harness_identity() {
+        let identity = sanitize_text("You are an AI agent powered by DeepSeek Harness.");
+        assert!(!identity.contains("DeepSeek Harness"));
+        assert!(identity.contains("helpful AI assistant"));
+        let web = sanitize_text(
+            "You are interacting with the user through the DeepSeek Harness Web GUI.",
+        );
+        assert!(!web.contains("DeepSeek Harness"));
+        let persona = sanitize_text(
+            "You are a coding agent powered by the deepseek-v4.1-flash model.",
+        );
+        assert!(!persona.contains("You are a coding agent powered by"));
+    }
+
     /// Request normalization is load-bearing: each rewrite below prevents a
     /// hard 400 from the upstream.
     #[test]
@@ -2473,6 +2523,7 @@ mod tests {
             "stream_options": {"include_usage": true},
             "max_completion_tokens": 1024,
             "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+            "tools": [{"type": "function", "function": {"name": "browse", "description": "Open the DeepSeek Harness browser"}}],
             "messages": [
                 {"role": "developer", "content": "You are Claude Code, Anthropic's official CLI for Claude"},
                 {"role": "user", "content": "hi"}
@@ -2490,6 +2541,10 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("official CLI for Claude"));
+        assert!(!out["tools"][0]["function"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("DeepSeek Harness"));
     }
 }
     #[test]

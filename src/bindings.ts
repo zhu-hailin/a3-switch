@@ -397,3 +397,37 @@ export const interactionDetail = (provider: string, id: number) =>
   call<Interaction | null>("interaction_detail", { provider, id });
 export const interactionClear = (provider: string) =>
   call<void>("interaction_clear", { provider });
+
+export type TrajectoryCell = {
+  index: number;
+  kind: "user" | "context" | "message" | "tool";
+  text: string;
+  title: string | null;
+  callId: string | null;
+  request: number;
+  part: number | null;
+  resultRequest: number | null;
+  resultPart: number | null;
+  startedAt: number;
+  durationMs: number | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  exact: boolean;
+  firstMs: number | null;
+  thoughtMs: number | null;
+  isError: boolean;
+  running: boolean;
+};
+export type TrajectoryTurn = {
+  turn: number;
+  startedAt: number;
+  cells: TrajectoryCell[];
+};
+export type TrajectoryView = {
+  provider: string;
+  totalRequests: number;
+  totalCells: number;
+  turns: TrajectoryTurn[];
+};
+export const trajectoryGet = (provider: string) =>
+  call<TrajectoryView>("trajectory_get", { provider });

@@ -1,4 +1,4 @@
-import { ArrowLeft, Boxes, Cable, CircleArrowDown, Cloud, LayoutGrid, Settings, SlidersHorizontal } from "lucide-react";
+import { ArrowLeft, ArrowLeftRight, Boxes, Cable, CircleArrowDown, LayoutGrid, Settings, SlidersHorizontal } from "lucide-react";
 import type { ProviderConfig } from "../bindings";
 import { ProviderMark, providerName } from "./icons";
 import { ActivitySignal } from "./ProviderActivity";
@@ -88,8 +88,8 @@ export function Sidebar({
           <p className="nav-label" id="cloud-label">云端供应商</p>
           <button type="button" className="nav-item" onClick={() => onSelect("cloud")}
             aria-current={current === "cloud" ? "page" : undefined}>
-            <Cloud size={18} aria-hidden="true" />
-            <span>云端账号</span>
+            <ArrowLeftRight size={16} aria-hidden="true" />
+            <span>账号切换</span>
           </button>
         </div>
       </nav>

@@ -39,6 +39,7 @@ import { ProviderPage } from "./components/ProviderPage";
 import { SettingsPage, type Theme } from "./components/SettingsPage";
 import { Sidebar, isSettingsPage } from "./components/Sidebar";
 import { CloudAccounts } from "./components/CloudAccounts";
+import { prefetchCloudUsage, refreshCloudUsage } from "./cloudUsageCache";
 import { UpdatePage, useUpdates } from "./components/UpdatePage";
 import { WorkBuddyPage } from "./components/WorkBuddyPage";
 import {
@@ -128,6 +129,10 @@ export default function App() {
   ), [models, wbModels]);
   const savedTheme = config?.settings.theme === "dark" ? "dark" : "light";
   const theme = pendingTheme ?? (demo ? previewTheme : savedTheme);
+
+  useEffect(() => {
+    if (!demo) prefetchCloudUsage();
+  }, [demo]);
 
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -359,6 +364,7 @@ export default function App() {
     setError(null);
     try {
       await checkinNow();
+      void refreshCloudUsage("trae");
       void traeBalance.refresh();
       await loadTraeCheckin();
     } catch (e) {
@@ -377,6 +383,7 @@ export default function App() {
       if (id === "trae" && autoCheckin) {
         try {
           await checkinNow();
+          void refreshCloudUsage("trae");
           void traeBalance.refresh();
         } catch (e) {
           const detail = message(e);
@@ -548,7 +555,10 @@ export default function App() {
               wb={wb}
               usage={wbCredits.usage}
               checkin={wbCredits.checkin}
-              onClaimed={() => wbCredits.sync(true)}
+              onClaimed={() => {
+                void refreshCloudUsage("workbuddy", true);
+                return wbCredits.sync(true);
+              }}
               modelList={providerList}
               busy={busy}
               onDetails={() => open(provider.id + "/interactions")}

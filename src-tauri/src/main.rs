@@ -337,6 +337,11 @@ fn interaction_clear(state: State<'_, AppState>, provider: String) {
 }
 
 #[tauri::command]
+fn trajectory_get(state: State<'_, AppState>, provider: String) -> relay::trajectory::TrajectoryView {
+    relay::trajectory::build(&state.activity.history, &provider)
+}
+
+#[tauri::command]
 async fn relay_activity(state: State<'_, AppState>, after: Option<u64>) -> Result<relay::activity::Snapshot, String> {
     Ok(state.activity.snapshot(after).await)
 }
@@ -1279,7 +1284,7 @@ pub fn run() {
             let catalog = server::Catalog::new(gateway.clone(), store.clone());
             app.manage(AppState {
                 config,
-                activity: relay::activity::Activity::default(),
+                activity: relay::activity::Activity::with_dir(&config_dir),
                 relay: Mutex::new(None),
                 relay_key: Mutex::new(String::new()),
                 store,
@@ -1435,6 +1440,7 @@ pub fn run() {
             interaction_list,
             interaction_detail,
             interaction_clear,
+            trajectory_get,
             test_model,
             relay_stop,
             list_models,

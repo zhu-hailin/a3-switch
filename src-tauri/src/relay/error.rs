@@ -51,10 +51,18 @@ fn is_context_overflow(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("context length")
         || lower.contains("context_length")
+        || lower.contains("context window")
+        || lower.contains("maximum context")
         || lower.contains("maximum limit")
+        || lower.contains("exceeds the maximum")
         || lower.contains("too many tokens")
         || lower.contains("prompt is too long")
+        || lower.contains("input is too long")
+        || lower.contains("input length")
         || message.contains("上下文长度")
+        || message.contains("上下文过长")
+        || message.contains("超出上下文")
+        || message.contains("输入过长")
 }
 
 impl From<AuthError> for ApiError {

@@ -13,8 +13,8 @@
     "windows": [
       {
         "title": "A3Switch",
-        "width": 880,
-        "height": 560,
+        "width": 1100,
+        "height": 700,
         "minWidth": 740,
         "minHeight": 480,
         "decorations": true,
