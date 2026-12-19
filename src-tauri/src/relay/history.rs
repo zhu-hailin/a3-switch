@@ -69,6 +69,9 @@ pub struct Detail {
     pub thought_ms: u64,
     pub fragments: usize,
     pub input: Option<u64>,
+    pub cache_read: Option<u64>,
+    pub cache_write: Option<u64>,
+    pub credit: Option<f64>,
     pub raw: Option<String>,
     pub finish: Option<String>,
     pub parts: Vec<Part>,
@@ -317,6 +320,11 @@ impl Trace {
             self.row.calls += 1
         }
         self.append(i, &f.arguments)
+    }
+    pub fn cost(&mut self, (read, write): (Option<u64>, Option<u64>), credit: Option<f64>) {
+        self.detail.credit = credit;
+        self.detail.cache_read = read;
+        self.detail.cache_write = write;
     }
     pub fn outcome(&mut self, input: Option<u64>, raw: Option<&str>) {
         self.detail.input = input;

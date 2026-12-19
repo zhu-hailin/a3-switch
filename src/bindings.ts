@@ -33,6 +33,7 @@ export type ModelInfo = {
   maxOutputTokens: number | null;
   /** True when the catalog offers a `__max` profile for this model. */
   supportsMaxProfile: boolean;
+  cacheRecommended: boolean;
 };
 
 export type CredentialInfo = {
@@ -72,6 +73,7 @@ export type RelayPrefs = {
 export type ReasoningEffort = "auto" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export type Settings = {
+  autoModel: string;
   reasoningEffort: ReasoningEffort;
   theme: string;
   language: string;
@@ -222,8 +224,8 @@ export type TraeAddPoll = {
   activeChanged: boolean;
 };
 
-export const traeCloudAccounts = () =>
-  call<TraeCloudAccounts>("trae_cloud_accounts");
+export const traeCloudAccounts = (refresh = false) =>
+  call<TraeCloudAccounts>("trae_cloud_accounts", { refresh });
 export const traeCloudImport = () =>
   call<TraeCloudAccounts>("trae_cloud_import");
 export const traeCloudPrepareAdd = () =>
@@ -271,8 +273,8 @@ export type WorkBuddyCloudUsage = {
   quota: number | null;
 };
 
-export const workbuddyCloudAccounts = () =>
-  call<WorkBuddyCloudAccounts>("workbuddy_cloud_accounts");
+export const workbuddyCloudAccounts = (refresh = false) =>
+  call<WorkBuddyCloudAccounts>("workbuddy_cloud_accounts", { refresh });
 export const workbuddyCloudLogin = () =>
   call<WorkBuddyCloudAccounts>("workbuddy_cloud_login");
 export const workbuddyCloudSwitch = (uid: string) =>
@@ -387,6 +389,7 @@ export type Interaction = {
   stream: boolean; bytes: number; messages: number; tools: number;
   converted: number | null; sent: number | null; upstream: number | null; headers: number | null;
   first: number | null; thinking: number | null; thought_ms: number; fragments: number;
+  cache_read: number | null; cache_write: number | null; credit: number | null;
   input: number | null; raw: string | null; finish: string | null;
   parts: InteractionPart[]; clipped: boolean; dropped: boolean;
   links: { id: string; request: number; result: InteractionPart }[];

@@ -97,6 +97,7 @@ impl Default for ProviderConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
+    pub auto_model: String,
     pub reasoning_effort: Effort,
     pub theme: String,
     pub language: String,
@@ -105,9 +106,20 @@ pub struct Settings {
     pub silent_start: bool,
 }
 
+pub const DEFAULT_AUTO_MODEL: &str = "deepseek-v4.1-flash（WorkBuddy）";
+
+// Current variants with a measured cache hit. See CACHE-TEST.md.
+pub fn cache_recommended(provider: &str, model: &str) -> bool {
+    provider == "workbuddy" && matches!(
+        model,
+        "deepseek-v4.1-flash" | "deepseek-v4-pro" | "kimi-k3.1-pro" | "step-5" | "minimax-m4"
+    )
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            auto_model: DEFAULT_AUTO_MODEL.into(),
             reasoning_effort: Effort::Auto,
             theme: default_theme(),
             language: default_language(),
@@ -226,6 +238,10 @@ impl ConfigStore {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string)
+    }
+
+    pub async fn auto_model(&self) -> String {
+        self.inner.lock().await.settings.auto_model.clone()
     }
 
     pub async fn reasoning_effort(&self) -> Effort {

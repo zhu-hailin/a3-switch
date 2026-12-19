@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, Clock, Copy, Search, X } from "lucide-react";
 import {
   inTauri,
@@ -19,6 +19,7 @@ const KIND_LABEL: Record<TrajectoryCell["kind"], string> = {
 };
 
 const EMPTY_TURNS: TrajectoryTurn[] = [];
+const FOLLOW_THRESHOLD = 24;
 
 function pad(value: number, width = 2) {
   return String(value).padStart(width, "0");
@@ -248,6 +249,38 @@ function ExtractSection({ title, value }: { title: string; value: string }) {
   );
 }
 
+export function CacheStats({ detail }: { detail: Pick<Interaction, "input" | "cache_read" | "cache_write" | "credit"> }) {
+  const { input, cache_read: read, cache_write: write } = detail;
+  const rate = input != null && input > 0 && read != null && read + (write ?? 0) <= input
+    ? (read / input).toLocaleString("zh-CN", { style: "percent", maximumFractionDigits: 1 })
+    : null;
+  return (
+    <>
+      <div>
+        <dt>缓存读取 Token</dt>
+        <dd>{read?.toLocaleString("zh-CN") ?? "—"}</dd>
+      </div>
+      <div>
+        <dt>缓存写入 Token</dt>
+        <dd>{write?.toLocaleString("zh-CN") ?? "—"}</dd>
+      </div>
+      {detail.credit != null && (
+        <div>
+          <dt>本次消耗</dt>
+          <dd>{detail.credit.toLocaleString("zh-CN", { maximumFractionDigits: 6 })} 积分</dd>
+        </div>
+      )}
+      <div className="traj-cache-rate">
+        <dt>缓存命中率</dt>
+        <dd>
+          {rate ?? "—"}
+          {rate && <progress aria-label="缓存命中率" max={input!} value={read!} />}
+        </dd>
+      </div>
+    </>
+  );
+}
+
 function RecordInspector({
   provider,
   cell,
@@ -300,6 +333,7 @@ function RecordInspector({
     cell.part,
     cell.resultRequest,
     cell.resultPart,
+    cell.running,
     cell.text,
   ]);
 
@@ -403,6 +437,9 @@ function RecordInspector({
               </dd>
             </div>
           )}
+          {cell.kind === "message" && detail && !cell.running && (
+            <CacheStats detail={detail} />
+          )}
           {cell.callId && (
             <div>
               <dt>调用 ID</dt>
@@ -442,6 +479,9 @@ export function Trajectory({ provider, stamp }: Props) {
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
   const rowRefs = useRef(new Map<number, HTMLButtonElement>());
   const ledgerRef = useRef<HTMLDivElement | null>(null);
+  const initialScrolled = useRef(false);
+  const followRef = useRef(true);
+  const [following, setFollowing] = useState(true);
 
   useEffect(() => {
     if (!inTauri()) {
@@ -520,6 +560,28 @@ export function Trajectory({ provider, stamp }: Props) {
     return hidden;
   }, [turns, collapsedCalls, searchMatches]);
 
+  const scrollToBottom = useCallback((smooth = false) => {
+    const ledger = ledgerRef.current;
+    if (!ledger) return;
+    ledger.scrollTo({ top: ledger.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+  }, []);
+  const resumeFollow = useCallback(() => {
+    followRef.current = true;
+    setFollowing(true);
+    scrollToBottom();
+    window.requestAnimationFrame(() => scrollToBottom());
+  }, [scrollToBottom]);
+  useLayoutEffect(() => {
+    if (!turns.length) return;
+    if (!initialScrolled.current) {
+      initialScrolled.current = true;
+      scrollToBottom();
+      window.requestAnimationFrame(() => scrollToBottom());
+      return;
+    }
+    if (followRef.current) scrollToBottom();
+  }, [turns, query, collapsedTurns, collapsedCalls, scrollToBottom]);
+
   const allTurnsCollapsed =
     collapsibleTurns.length > 0 &&
     collapsibleTurns.every((turn) => collapsedTurns.has(turn));
@@ -589,9 +651,17 @@ export function Trajectory({ provider, stamp }: Props) {
         }
         break;
       }
+      followRef.current = false;
+      setFollowing(false);
       setSelectedIndex(cell.index);
       window.setTimeout(() => {
+        const ledger = ledgerRef.current;
         rowRefs.current.get(cell.index)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        if (!ledger) return;
+        const atBottom =
+          ledger.scrollHeight - ledger.scrollTop - ledger.clientHeight <= FOLLOW_THRESHOLD;
+        followRef.current = atBottom;
+        setFollowing(atBottom);
       }, 0);
     },
     [turns, collapsedCalls],
@@ -798,7 +868,17 @@ export function Trajectory({ provider, stamp }: Props) {
         onSelect={revealCell}
       />
       <div className="traj-ledger-wrap">
-        <div className="traj-ledger" ref={ledgerRef}>
+        <div
+          className="traj-ledger"
+          ref={ledgerRef}
+          onScroll={(event) => {
+            const ledger = event.currentTarget;
+            const atBottom =
+              ledger.scrollHeight - ledger.scrollTop - ledger.clientHeight <= FOLLOW_THRESHOLD;
+            followRef.current = atBottom;
+            setFollowing(atBottom);
+          }}
+        >
           {error && <p className="traj-error">暂时无法读取轨迹记录</p>}
           {!turns.length ? (
             <p className="traj-empty">
@@ -808,6 +888,16 @@ export function Trajectory({ provider, stamp }: Props) {
             turns.map(renderTurn)
           )}
         </div>
+        {turns.length > 0 && !following && (
+          <button
+            type="button"
+            className="traj-follow"
+            title="回到轨迹最下方并继续跟随"
+            onClick={resumeFollow}
+          >
+            跟随最新
+          </button>
+        )}
         {selectedCell && (
           <RecordInspector
             key={`${selectedCell.index}:${selectedCell.request}:${selectedCell.part ?? ""}`}

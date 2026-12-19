@@ -216,10 +216,35 @@
 
 /* Ledger + inspector ------------------------------------------------------- */
 .traj-ledger-wrap {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
   overflow: hidden;
+}
+.traj-follow {
+  position: absolute;
+  z-index: 4;
+  right: 18px;
+  bottom: 16px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 999px;
+  background: var(--background) !important;
+  color: var(--action) !important;
+  font-size: 12px !important;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .16);
+}
+.traj-follow:hover {
+  border-color: var(--action) !important;
+  background: var(--selected) !important;
+}
+.traj-ledger-wrap:has(.traj-inspector) .traj-follow {
+  right: calc(min(380px, 42%) + 18px);
 }
 .traj-ledger {
   flex: 1;
@@ -431,6 +456,20 @@
   line-height: 17px;
   overflow-wrap: anywhere;
 }
+.traj-cache-rate {
+  grid-column: 1 / -1;
+}
+.traj-cache-rate dd {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.traj-cache-rate progress {
+  flex: 1;
+  min-width: 0;
+  height: 6px;
+  accent-color: var(--focus);
+}
 .traj-note {
   margin: 0 0 10px;
   color: var(--error-text);
@@ -507,6 +546,9 @@
   }
   .traj-ledger-wrap {
     position: relative;
+  }
+  .traj-ledger-wrap:has(.traj-inspector) .traj-follow {
+    right: 18px;
   }
   .traj-inspector {
     position: absolute;

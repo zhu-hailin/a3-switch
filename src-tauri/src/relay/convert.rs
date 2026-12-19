@@ -138,6 +138,18 @@ fn history_call(field: &str, id: &str, name: &str, arguments: Option<&Value>) ->
     })
 }
 
+/// Stabilize only plain function catalogs. Preserve mixed tools and explicit cache boundaries.
+pub(super) fn stabilize_tools(body: &mut Map<String, Value>) {
+    let Some(Value::Array(tools)) = body.get_mut("tools") else { return };
+    if tools.len() < 2 || tools.iter().any(|t| {
+        t["type"] != "function" || !t["function"]["name"].is_string()
+            || t.get("cache_control").is_some() || t["function"].get("cache_control").is_some()
+    }) {
+        return;
+    }
+    tools.sort_by(|a, b| a["function"]["name"].as_str().cmp(&b["function"]["name"].as_str()));
+}
+
 /// Convert OpenAI tool definitions to the gateway's FunctionDefinition.
 /// `parameters` must be a serialized JSON string; the object shape is
 /// rejected with HTTP 400 before model dispatch.
@@ -595,7 +607,9 @@ fn convert_anthropic(
             if role == "system" {
                 let text = anthropic_text(content);
                 if !text.trim().is_empty() {
-                    messages.insert(0, json!({"role": "system", "content": [{"type": "text", "text": text}]}));
+                    // Claude appends changing budget reminders after tool results.
+                    // Hoisting them invalidates the cached prefix on every turn.
+                    messages.push(json!({"role": "system", "content": [{"type": "text", "text": text}]}));
                 }
                 continue;
             }
@@ -685,6 +699,21 @@ mod tests {
     use super::*;
     use crate::relay::gateway::build_chat_body;
     use serde_json::json;
+
+    #[test]
+    fn tool_catalog_has_stable_order_without_moving_cache_boundaries() {
+        let a = json!({"type":"function","function":{"name":"a","parameters":{}}});
+        let z = json!({"type":"function","function":{"name":"z","parameters":{}}});
+        let body = json!({"tools":[z,a],"tool_choice":"z"});
+        let (trae, _) = build_chat_body("m","m",vec![],1,tool_extra(&body));
+        assert_eq!(trae["tools"], json!(gateway_tools(Some(&json!([a,z])))));
+        let wb = crate::relay::workbuddy::normalize(body.clone());
+        assert_eq!(wb["tools"], json!([a,z]));
+        assert_eq!(wb["tool_choice"], "z");
+        let mut marked = body;
+        marked["tools"][0]["cache_control"] = json!({"type":"ephemeral"});
+        assert_eq!(crate::relay::workbuddy::normalize(marked.clone())["tools"], marked["tools"]);
+    }
 
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
@@ -836,6 +865,42 @@ mod tests {
         ]);
         assert_eq!(converted.tools, gateway_tools(Some(&openai)));
         assert_eq!(converted.tools[0]["function"]["parameters"], schema.to_string());
+    }
+
+    #[test]
+    fn appended_system_reminders_preserve_the_tool_history_prefix() {
+        use crate::relay::workbuddy;
+
+        let upstream = |body: &Value| {
+            let req = workbuddy_from_anthropic(body.clone(), &[]).unwrap();
+            let mut wb = workbuddy::normalize(workbuddy::chat_body("m", req.messages, Map::new()));
+            let trae = from_anthropic(body, &[]).unwrap();
+            let (mut gateway, _) = build_chat_body("m", "m", trae.messages, 1, Map::new());
+            [wb["messages"].take(), gateway["messages"].take()]
+        };
+        let reminder = "<system-reminder><total_tokens>5400 tokens left</total_tokens></system-reminder>";
+        let mut body = json!({"system":"instructions","messages":[
+            {"role":"user","content":"lookup"},
+            {"role":"system","content":reminder}
+        ]});
+        let before = upstream(&body);
+        // Claude wraps the previous reminder in a text block on the next turn.
+        body["messages"][1]["content"] = json!([{"type":"text","text":reminder}]);
+        body["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"lookup","input":{}}]}),
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"done"}]}),
+            json!({"role":"system","content":"<total_tokens>5000 tokens left</total_tokens>"}),
+        ]);
+        for (previous, next) in before.iter().zip(upstream(&body)) {
+            let messages = next.as_array().unwrap();
+            assert!(messages.starts_with(previous.as_array().unwrap()));
+            let roles: Vec<_> = messages.iter().map(|m| m["role"].as_str().unwrap()).collect();
+            assert_eq!(roles, ["system", "user", "system", "assistant", "tool", "system"]);
+            assert_eq!(messages[0]["content"][0]["text"], "instructions");
+            assert_eq!(messages[2]["content"][0]["text"], reminder);
+            assert_eq!(messages[4]["tool_call_id"], "c1");
+            assert_eq!(messages[5]["content"][0]["text"], body["messages"][4]["content"]);
+        }
     }
 
     #[test]
@@ -1004,6 +1069,9 @@ mod tests {
             }
         }
         let (actual, sid) = build_chat_body("test-model", "test-model__max", messages, 1, extra);
+        // The catalog now has a canonical order. Every other field must still match.
+        expected["tools"].as_array_mut().unwrap()
+            .sort_by_key(|t| t["function"]["name"].as_str().unwrap().to_owned());
         expected["session_id"] = json!(sid);
         expected["conversation_id"] = json!(sid);
         assert_eq!(actual, expected);

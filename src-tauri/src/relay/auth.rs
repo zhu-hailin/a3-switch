@@ -1190,6 +1190,101 @@ impl CredentialStore {
         cloud_view(&cloud)
     }
 
+    /// Clear a stale availability error after the account answered a request.
+    pub async fn clear_cloud_error(&self, uid: &str) {
+        let uid = uid.trim();
+        let mut cloud = self.cloud.lock().await;
+        let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == uid) else {
+            return;
+        };
+        if entry.last_error.is_none() && entry.retry_after.is_none() {
+            return;
+        }
+        entry.last_error = None;
+        entry.retry_after = None;
+        let _ = self.write_cloud(&cloud);
+    }
+
+    /// Explicit refresh: retry accounts whose last automatic renewal failed,
+    /// ignoring the retry backoff once. Accounts whose access token is still
+    /// valid are checked by the quota read instead.
+    pub async fn refresh_cloud_status(&self) {
+        if self.cloud_path.as_os_str().is_empty() {
+            return;
+        }
+        if self.add_flow.lock().await.is_none() {
+            let _renew = self.renew_lock.lock().await;
+            self.sync_local_cloud_credential_locked().await;
+        }
+        let candidates: Vec<String> = {
+            let cloud = self.cloud.lock().await;
+            cloud
+                .accounts
+                .iter()
+                .filter(|account| account.last_error.is_some())
+                .filter(|account| {
+                    !account.credential.refresh_token.trim().is_empty()
+                        && needs_refresh(&account.credential)
+                })
+                .map(|account| account.uid.clone())
+                .collect()
+        };
+        for uid in candidates {
+            let _renew = self.renew_lock.lock().await;
+            let Some(current) = ({
+                let cloud = self.cloud.lock().await;
+                cloud.accounts.iter().find(|entry| entry.uid == uid).cloned()
+            }) else {
+                continue;
+            };
+            if current.last_error.is_none()
+                || current.credential.refresh_token.trim().is_empty()
+                || !needs_refresh(&current.credential)
+            {
+                continue;
+            }
+            let local = if self.add_flow.lock().await.is_none() {
+                self.read_local_login_opt()
+            } else {
+                None
+            };
+            if let Some(snap) = &local {
+                if credential_uid(&snap.credential) == current.uid
+                    && credential_is_newer(&snap.credential, &current.credential)
+                {
+                    self.apply_local_sync(snap).await;
+                    continue;
+                }
+            }
+            let owns_current = local
+                .as_ref()
+                .is_some_and(|snap| credential_uid(&snap.credential) == current.uid);
+            let running = self.is_trae_running_for();
+            let token_valid =
+                jwt_expiry(&current.credential.token).map_or(false, |exp| exp > now_secs());
+            if owns_current && running && token_valid {
+                continue;
+            }
+            match self.exchange_refresh_meta(&current.credential).await {
+                Ok(outcome) => {
+                    self.commit_refreshed_locked(
+                        &current.uid,
+                        &current.credential,
+                        &outcome,
+                        local.as_ref(),
+                        owns_current,
+                        running,
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    self.mark_cloud_refresh_error(&current.uid, &current.credential, &error)
+                        .await;
+                }
+            }
+        }
+    }
+
     /// Credentials for every saved Trae account, preferring the live active
     /// credential when it belongs to the pool. Callers must never log or expose
     /// these values; they are only used to query quotas.
@@ -2831,6 +2926,70 @@ mod tests {
         assert_eq!(store.inner.lock().await.as_ref().unwrap().token, renewed_token);
         let local = read_local_login_from(&storage).unwrap();
         assert_eq!(local.credential.token, renewed_token);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn explicit_refresh_retries_failed_renewal_and_clears_stale_error() {
+        use axum::{routing::post, Json, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        let renewed = jwt_fixture("uid-due", now_secs() as i64 + 100, now_secs() as i64 + 14 * 86400);
+        let renewed_for_server = renewed.clone();
+        let app = Router::new().route(
+            "/cloudide/api/v3/trae/oauth/ExchangeToken",
+            post(move || {
+                let renewed = renewed_for_server.clone();
+                async move {
+                    Json(json!({"Result": {
+                        "Token": renewed,
+                        "RefreshToken": "next-rt",
+                        "TokenExpireAt": (now_secs() as i64 + 14 * 86400) * 1000,
+                        "RefreshExpireAt": (now_secs() as i64 + 180 * 86400) * 1000
+                    }}))
+                }
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let now = now_secs() as i64;
+        let soon = jwt_fixture("uid-due", now - 100, now + 10);
+        let due = Credential {
+            token: soon,
+            user_id: "uid-due".into(),
+            refresh_token: "rt-due".into(),
+            client_id: DEFAULT_CLIENT_ID.into(),
+            exchange_host: host,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLOUD_ACCOUNTS_FILE);
+        let mut cloud = TraeCloudAccountsFile::default();
+        cloud.upsert("uid-due", &due, None, None);
+        cloud.accounts[0].last_error = Some("自动续期未完成：temporary".into());
+        cloud.accounts[0].retry_after = Some(now + 3600);
+        cloud.active_uid = Some("uid-due".into());
+        wb_session::save_json(&path, &cloud, false).unwrap();
+
+        let store = test_store(dir.path(), None, false);
+        store.refresh_cloud_status().await;
+        let view = store.cloud_accounts().await;
+        let account = view.accounts.iter().find(|a| a.uid == "uid-due").unwrap();
+        assert!(account.last_error.is_none());
+        {
+            let cloud = store.cloud.lock().await;
+            let entry = &cloud.accounts[0];
+            assert_eq!(entry.credential.token, renewed);
+            assert_eq!(entry.credential.refresh_token, "next-rt");
+            assert!(entry.retry_after.is_none());
+        }
+        assert_eq!(store.get().await.unwrap().token, renewed);
+
+        // A later quota success clears an availability error on a usable account.
+        let mut cloud = store.cloud.lock().await;
+        cloud.accounts[0].last_error = Some("old error".into());
+        cloud.accounts[0].retry_after = Some(now + 600);
+        drop(cloud);
+        store.clear_cloud_error("uid-due").await;
+        assert!(store.cloud_accounts().await.accounts[0].last_error.is_none());
         task.abort();
     }
 

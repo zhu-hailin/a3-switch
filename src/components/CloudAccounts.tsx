@@ -135,6 +135,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
   const [checkins, setCheckins] = useState<Record<string, WorkBuddyCloudCheckinResult>>({});
   const [loading, setLoading] = useState(true);
   const [usageLoading, setUsageLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [editingUid, setEditingUid] = useState<string | null>(null);
@@ -166,14 +167,14 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
     }
   }, []);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (refresh = false) => {
     if (!inTauri()) {
       setLoading(false);
       return;
     }
     setLoading(true);
     try {
-      const next = await workbuddyCloudAccounts();
+      const next = await workbuddyCloudAccounts(refresh);
       if (alive.current) {
         setData(next);
         setError(null);
@@ -200,14 +201,14 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
     }
   }, []);
 
-  const loadTrae = useCallback(async () => {
+  const loadTrae = useCallback(async (refresh = false) => {
     if (!inTauri()) {
       setTraeLoading(false);
       return;
     }
     setTraeLoading(true);
     try {
-      const next = await traeCloudAccounts();
+      const next = await traeCloudAccounts(refresh);
       if (alive.current) {
         setTraeData(next);
         setTraeError(null);
@@ -233,8 +234,17 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
   }, [load, loadTrae, loadUsages, loadTraeUsages]);
 
   const refreshAll = async () => {
-    if (!inTauri() || busy !== null || traeBusy !== null) return;
-    await Promise.all([load(), loadTrae(), loadUsages(true), loadTraeUsages(true)]);
+    if (!inTauri() || refreshing || busy !== null || traeBusy !== null) return;
+    setRefreshing(true);
+    try {
+      // Re-check availability (including token renewal) before fetching quotas,
+      // so refreshed tokens are used and status changes reach the list view.
+      await Promise.all([load(true), loadTrae(true)]);
+      await Promise.all([loadUsages(true), loadTraeUsages(true)]);
+      await loadTrae();
+    } finally {
+      if (alive.current) setRefreshing(false);
+    }
   };
 
   const addAccount = async () => {
@@ -517,10 +527,10 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
         <button
           type="button"
           className="button"
-          disabled={loading || traeLoading || usageLoading || traeUsageLoading || busy !== null || traeBusy !== null || !inTauri()}
+          disabled={refreshing || loading || traeLoading || usageLoading || traeUsageLoading || busy !== null || traeBusy !== null || !inTauri()}
           onClick={() => void refreshAll()}
         >
-          {loading || traeLoading || usageLoading || traeUsageLoading ? "刷新中…" : "刷新"}
+          {refreshing || loading || traeLoading || usageLoading || traeUsageLoading ? "刷新中…" : "刷新"}
         </button>
       </header>
 
@@ -563,7 +573,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
 
         {error && <p className="cloud-error" role="alert">{error}</p>}
 
-        {loading ? (
+        {loading && !data ? (
           <p className="empty">正在读取…</p>
         ) : !inTauri() ? (
           <p className="empty">请在桌面应用中使用。</p>
@@ -730,7 +740,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
           </p>
         )}
 
-        {traeLoading ? (
+        {traeLoading && !traeData ? (
           <p className="empty">正在读取…</p>
         ) : !inTauri() ? (
           <p className="empty">请在桌面应用中使用。</p>

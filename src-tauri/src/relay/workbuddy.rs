@@ -500,6 +500,7 @@ pub fn normalize(mut body: Value) -> Value {
                 map.insert("max_tokens".into(), max);
             }
         }
+        super::convert::stabilize_tools(map);
         map.remove("stream_options");
         map.remove("parallel_tool_calls");
         map.remove("prompt_cache_key");
@@ -955,6 +956,152 @@ impl WorkBuddy {
         }
         accounts.sort_by_key(|account| !account.active);
         Ok(CloudAccountsView { active_uid, auto_renew: cloud.auto_renew, accounts })
+    }
+
+    async fn probe_active_config(&self) -> Result<(), WorkBuddyError> {
+        let response = self.get("/v3/config").await?;
+        let status = response.status().as_u16();
+        if status >= 400 {
+            return Err(WorkBuddyError::Catalog(format!("HTTP {status}")));
+        }
+        Ok(())
+    }
+
+    async fn probe_cloud_auth(&self, auth: &WorkBuddyAuth) -> Result<WorkBuddyAuth, WorkBuddyError> {
+        let url = format!("{}{}", self.chat_base_for(auth), "/v3/config");
+        let client = self.http.clone();
+        let send = |auth: &WorkBuddyAuth| {
+            let client = client.clone();
+            let url = url.clone();
+            let headers = self.headers_for(auth);
+            async move {
+                let mut request = client.get(&url).timeout(Duration::from_secs(15));
+                for (name, value) in headers {
+                    request = request.header(name, value);
+                }
+                request
+                    .send()
+                    .await
+                    .map_err(|e| WorkBuddyError::Transport(e.to_string()))
+            }
+        };
+        let mut current = auth.clone();
+        let mut response = send(&current).await?;
+        let mut status = response.status().as_u16();
+        if status == 401 || status == 403 {
+            current = self.refresh_auth(&current).await?;
+            response = send(&current).await?;
+            status = response.status().as_u16();
+        }
+        if status >= 400 {
+            if status == 401 || status == 403 {
+                return Err(WorkBuddyError::Other("账号授权已失效，请重新登录。".into()));
+            }
+            return Err(WorkBuddyError::Catalog(format!("HTTP {status}")));
+        }
+        Ok(current)
+    }
+
+    fn status_message(error: &WorkBuddyError) -> String {
+        match error {
+            WorkBuddyError::Http { status: 401 | 403, .. } => {
+                "账号授权已失效，请重新登录。".to_string()
+            }
+            WorkBuddyError::Http { status, .. } => {
+                format!("WorkBuddy 请求失败（HTTP {status}）。")
+            }
+            WorkBuddyError::Catalog(_) => "WorkBuddy 模型目录读取失败。".to_string(),
+            _ => error.to_string(),
+        }
+    }
+
+    /// Re-check every saved account against the upstream on an explicit
+    /// refresh. A successful probe clears the error left by an earlier
+    /// failure; a failed probe records the current reason.
+    pub async fn refresh_cloud_status(&self) -> Result<CloudAccountsView, WorkBuddyError> {
+        let live = self.auth.lock().await.clone();
+        let live_uid = if live.is_usable() { Some(account_key(&live)) } else { None };
+        let cloud = self.cloud.lock().await.clone();
+        let mut targets: Vec<(String, WorkBuddyAuth, bool)> = cloud
+            .accounts
+            .iter()
+            .map(|entry| {
+                let active = live_uid.as_deref() == Some(entry.uid.as_str());
+                let auth = if active { live.clone() } else { entry.auth.clone() };
+                (entry.uid.clone(), auth, active)
+            })
+            .collect();
+        if let Some(uid) = &live_uid {
+            if !targets.iter().any(|(existing, _, _)| existing == uid) {
+                targets.push((uid.clone(), live.clone(), true));
+            }
+        }
+        let results = futures_util::future::join_all(targets.into_iter().map(
+            |(uid, auth, active)| async move {
+                let outcome = tokio::time::timeout(Duration::from_secs(20), async {
+                    if active {
+                        self.probe_active_config().await.map(|_| None)
+                    } else {
+                        self.probe_cloud_auth(&auth).await.map(Some)
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| Err(WorkBuddyError::Other("连接检查超时。".into())));
+                (uid, auth, active, outcome)
+            },
+        ))
+        .await;
+        let live_now = self.auth.lock().await.clone();
+        let now = chrono::Utc::now().timestamp();
+        {
+            let mut cloud = self.cloud.lock().await;
+            let mut changed = false;
+            for (uid, original, active, outcome) in results {
+                let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == uid) else {
+                    continue;
+                };
+                let before = (
+                    entry.auth.access_token.clone(),
+                    entry.auth.refresh_token.clone(),
+                    entry.last_error.clone(),
+                    entry.retry_after,
+                );
+                if active && live_now.is_usable() && account_key(&live_now) == uid {
+                    entry.auth = live_now.clone();
+                }
+                match outcome {
+                    Ok(Some(next)) => {
+                        if !active
+                            && entry.auth.access_token == original.access_token
+                            && entry.auth.refresh_token == original.refresh_token
+                        {
+                            entry.auth = next;
+                        }
+                        entry.last_error = None;
+                        entry.retry_after = None;
+                    }
+                    Ok(None) => {
+                        entry.last_error = None;
+                        entry.retry_after = None;
+                    }
+                    Err(error) => {
+                        entry.last_error = Some(Self::status_message(&error));
+                        entry.retry_after = Some(now + 600);
+                    }
+                }
+                changed |= before
+                    != (
+                        entry.auth.access_token.clone(),
+                        entry.auth.refresh_token.clone(),
+                        entry.last_error.clone(),
+                        entry.retry_after,
+                    );
+            }
+            if changed {
+                let _ = self.write_cloud(&cloud);
+            }
+        }
+        self.cloud_accounts().await
     }
 
     /// Set a local-only display name for a cloud account. An empty name clears
@@ -2096,6 +2243,73 @@ mod tests {
         assert_eq!(wb_session::load(&path).unwrap().0.access_token, "token-a");
         let listed = client.remove_cloud_account("acct-b").await.unwrap();
         assert_eq!(listed.accounts.len(), 1);
+        task.abort();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn explicit_refresh_clears_or_updates_account_availability() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use axum::{http::StatusCode, response::IntoResponse, routing::get, Router, Json};
+        let unavailable = Arc::new(AtomicBool::new(true));
+        let flag = unavailable.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let domain = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/v3/config",
+            get(move |headers: axum::http::HeaderMap| {
+                let flag = flag.clone();
+                async move {
+                    if headers["authorization"].to_str().unwrap_or("") == "Bearer token-b"
+                        && flag.load(Ordering::SeqCst)
+                    {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, "unavailable").into_response();
+                    }
+                    Json(json!({"data":{"agents":[{"models":["test-model"]}]}})).into_response()
+                }
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("test-app");
+        let path = dir.join(AUTH_FILE_NAME);
+        let active_a = WorkBuddyAuth {
+            access_token: "token-a".into(), refresh_token: "refresh-a".into(),
+            uid: "acct-a".into(), domain: domain.clone(), ..Default::default()
+        };
+        wb_session::save(&path, &active_a, false).unwrap();
+        let client = WorkBuddy::from_path(&dir, path.clone());
+        let login_b = LoginResult {
+            auth: WorkBuddyAuth {
+                access_token: "token-b".into(), refresh_token: "refresh-b".into(),
+                uid: "acct-b".into(), domain: domain.clone(), ..Default::default()
+            },
+            nickname: "朋友 B".into(),
+            avatar_url: String::new(),
+        };
+        client.add_cloud_account(&login_b).await.unwrap();
+        client.mark_cloud_error("acct-a", "stale active error").await;
+        client.mark_cloud_error("acct-b", "stale error").await;
+
+        let checked = client.refresh_cloud_status().await.unwrap();
+        let a = checked.accounts.iter().find(|a| a.uid == "acct-a").unwrap();
+        assert!(a.last_error.is_none());
+        let b = checked.accounts.iter().find(|a| a.uid == "acct-b").unwrap();
+        assert!(b.last_error.as_deref().unwrap().contains("模型目录读取失败"));
+
+        unavailable.store(false, Ordering::SeqCst);
+        let recovered = client.refresh_cloud_status().await.unwrap();
+        let b = recovered.accounts.iter().find(|a| a.uid == "acct-b").unwrap();
+        assert!(b.last_error.is_none());
+        let reopened = WorkBuddy::from_path(&dir, path);
+        assert!(reopened
+            .cloud_accounts()
+            .await
+            .unwrap()
+            .accounts
+            .iter()
+            .all(|account| account.last_error.is_none()));
         task.abort();
     }
 

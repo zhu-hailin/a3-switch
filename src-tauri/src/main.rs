@@ -94,6 +94,7 @@ pub struct ModelInfo {
     supported_efforts: Option<Vec<relay::effort::Effort>>,
     max_output_tokens: Option<i64>,
     supports_max_profile: bool,
+    cache_recommended: bool,
 }
 
 #[derive(Serialize)]
@@ -151,6 +152,7 @@ pub struct RelayPrefsPatch {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SettingsPatch {
+    auto_model: Option<String>,
     reasoning_effort: Option<relay::effort::Effort>,
     theme: Option<String>,
     language: Option<String>,
@@ -383,13 +385,18 @@ async fn list_models(state: State<'_, AppState>, force: Option<bool>) -> Result<
         supported_efforts: m.efforts.clone(),
         max_output_tokens: m.max_output,
         supports_max_profile: snapshot.supports_max(&m.config_name),
+        cache_recommended: relay::config::cache_recommended("trae", &m.config_name),
     }).collect())
 }
 
 #[tauri::command]
 async fn trae_cloud_accounts(
     state: State<'_, AppState>,
+    refresh: Option<bool>,
 ) -> Result<relay::auth::TraeCloudAccountsView, String> {
+    if refresh.unwrap_or(false) {
+        state.store.refresh_cloud_status().await;
+    }
     Ok(state.store.cloud_accounts().await)
 }
 
@@ -575,6 +582,9 @@ async fn trae_cloud_usages(
     let mut fetched_cache = Vec::new();
     for (index, uid, balance, quota) in fetched {
         if balance.is_some() {
+            // A successful quota read proves the account is reachable with its
+            // current credential; dismiss any stale availability error.
+            state.store.clear_cloud_error(&uid).await;
             fetched_cache.push((
                 uid.clone(),
                 CachedTraeUsage {
@@ -864,8 +874,13 @@ async fn workbuddy_login(state: State<'_, AppState>) -> Result<serde_json::Value
 #[tauri::command]
 async fn workbuddy_cloud_accounts(
     state: State<'_, AppState>,
+    refresh: Option<bool>,
 ) -> Result<relay::workbuddy::CloudAccountsView, String> {
-    state.workbuddy.cloud_accounts().await.map_err(|e| e.to_string())
+    if refresh.unwrap_or(false) {
+        state.workbuddy.refresh_cloud_status().await.map_err(|e| e.to_string())
+    } else {
+        state.workbuddy.cloud_accounts().await.map_err(|e| e.to_string())
+    }
 }
 
 /// Log in another WorkBuddy account into the cloud vault without switching.
@@ -1024,6 +1039,7 @@ async fn workbuddy_models(state: State<'_, AppState>, force: Option<bool>) -> Re
         .into_iter()
         .map(|m| ModelInfo {
             client_id: server::model_id(&m.config_name, "workbuddy"),
+            cache_recommended: relay::config::cache_recommended("workbuddy", &m.config_name),
             provider: "workbuddy",
             id: m.config_name,
             display: m.display,
@@ -1090,10 +1106,18 @@ async fn settings_update(
     state: State<'_, AppState>,
     patch: SettingsPatch,
 ) -> Result<Settings, String> {
+    if let Some(target) = patch.auto_model.as_deref() {
+        if !server::valid_auto_target(target) {
+            return Err("请选择带供应商名称的模型。".into());
+        }
+    }
     let theme_changed = patch.theme.is_some();
     let settings = state
         .config
         .update(|cfg| {
+            if let Some(target) = patch.auto_model {
+                cfg.settings.auto_model = target;
+            }
             if let Some(theme) = patch.theme {
                 cfg.settings.theme = theme;
             }

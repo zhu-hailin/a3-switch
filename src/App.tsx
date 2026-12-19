@@ -37,6 +37,7 @@ import { OverviewPage } from "./components/OverviewPage";
 import { ModelList, type ModelSelection } from "./components/ModelList";
 import { ProviderPage } from "./components/ProviderPage";
 import { SettingsPage, type Theme } from "./components/SettingsPage";
+import { AutoPage } from "./components/AutoPage";
 import { Sidebar, isSettingsPage } from "./components/Sidebar";
 import { CloudAccounts } from "./components/CloudAccounts";
 import { prefetchCloudUsage, refreshCloudUsage } from "./cloudUsageCache";
@@ -125,7 +126,8 @@ export default function App() {
   const wbCredits = useWorkbuddyCredits(current === "workbuddy" && !!wb?.configured && !wb.failure);
   const [wbModels, setWbModels] = useState<ModelInfo[]>(demo ? demoWbModels : []);
   const allModels = useMemo(() => [...models, ...wbModels].sort(
-    (a, b) => a.id.localeCompare(b.id) || a.provider.localeCompare(b.provider)
+    (a, b) => Number(b.cacheRecommended) - Number(a.cacheRecommended)
+      || a.id.localeCompare(b.id) || a.provider.localeCompare(b.provider)
   ), [models, wbModels]);
   const savedTheme = config?.settings.theme === "dark" ? "dark" : "light";
   const theme = pendingTheme ?? (demo ? previewTheme : savedTheme);
@@ -466,7 +468,7 @@ export default function App() {
   const details = current.endsWith("/interactions");
   const providers = useMemo(() => config?.providers ?? [], [config]);
   const provider = providers.find((p) => p.id === current.split("/")[0]) ?? null;
-  const page = current === "cloud" || isSettingsPage(current) ? current : provider?.id ?? "overview";
+  const page = current === "auto" || current === "cloud" || isSettingsPage(current) ? current : provider?.id ?? "overview";
   const modelsByProvider = useMemo(() => {
     const grouped: Record<string, ModelInfo[]> = {};
     for (const item of providers) grouped[item.id] = [];
@@ -502,6 +504,10 @@ export default function App() {
           {error && <div className="notice" role="alert">{error}</div>}
           {!ready ? (
             <p className="empty" role="status">正在读取本机状态…</p>
+          ) : page === "auto" ? (
+            <AutoPage models={allModels} providers={providers} value={config?.settings.autoModel ?? ""}
+              busy={busy !== null} onSelect={autoModel => void saveSettings({ autoModel })}
+              onRefresh={demo ? undefined : () => void refreshModels()} />
           ) : page === "cloud" ? (
             <CloudAccounts
               onWorkbuddyChanged={async () => {

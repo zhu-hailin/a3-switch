@@ -703,6 +703,7 @@ pub fn build_chat_body(
     body.insert("stream".into(), json!(true));
     body.insert("messages".into(), Value::Array(messages));
     body.extend(extra.into_iter().filter(|(_, value)| !value.is_null()));
+    super::convert::stabilize_tools(&mut body);
     (Value::Object(body), sid)
 }
 

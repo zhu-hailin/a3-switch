@@ -286,12 +286,10 @@ async fn count_tokens_handler(
     };
     let mut selected = None;
     if let Some(model) = body["model"].as_str() {
-        let stripped = convert::strip_context_suffix(model);
-        let (hint, bare) = split_provider(&stripped);
-        if let Err(e) = check_hint(hint, split_provider(bare).0) {
-            return e.into_response();
-        }
-        selected = hint;
+        selected = match resolve_selector(&state, model).await {
+            Ok((hint, _)) => hint,
+            Err(e) => return e.into_response(),
+        };
     }
     if selected == Some("workbuddy") {
         if let Err(e) = state.workbuddy().await {
@@ -399,6 +397,29 @@ pub fn model_id(name: &str, provider: &str) -> String {
     format!("{name}（{label}）")
 }
 
+pub fn valid_auto_target(target: &str) -> bool {
+    let (provider, name) = split_provider(target);
+    provider.is_some_and(|id| !name.is_empty() && split_provider(name).0.is_none()
+        && model_id(name, id) == target)
+}
+
+async fn resolve_selector(state: &RelayState, requested: &str) -> Result<(Option<&'static str>, String), ApiError> {
+    let mut selector = convert::strip_context_suffix(requested);
+    if selector == "auto" {
+        let Some(config) = &state.managed_keys else {
+            return Err(ApiError::bad_request("请在 A3 的 Auto 模式中设置映射模型。"));
+        };
+        selector = config.auto_model().await;
+        if !valid_auto_target(&selector) {
+            return Err(ApiError::bad_request("Auto 映射无效，请重新选择模型。"));
+        }
+    }
+    let (hint, bare) = split_provider(&selector);
+    let model = convert::strip_context_suffix(bare);
+    check_hint(hint, split_provider(&model).0)?;
+    Ok((hint, model))
+}
+
 fn check_hint(scope: Option<&str>, hint: Option<&str>) -> Result<(), ApiError> {
     if let (Some(expected), Some(actual)) = (scope, hint) {
         if actual != expected {
@@ -436,14 +457,11 @@ async fn route_chat<'a>(
     let bytes = raw_body.len();
     drop(raw_body);
     let requested = body.get("model").and_then(Value::as_str).unwrap_or("").trim();
-    let stripped = convert::strip_context_suffix(requested);
-    let (hint, model) = split_provider(&stripped);
+    let (hint, model) = resolve_selector(state, requested).await?;
     let reply_id = hint.map(|_| requested.to_owned());
-    let model = if hint.is_some() { convert::strip_context_suffix(model) } else { stripped };
     if model.is_empty() {
         return Err(ApiError::bad_request("需要 model 字段。"));
     }
-    check_hint(hint, split_provider(&model).0)?;
     let client_model = requested.to_owned();
     body["model"] = Value::String(model);
     let workbuddy = if hint == Some("workbuddy") {
@@ -483,9 +501,13 @@ async fn models_handler(State(state): State<RelayState>, headers: HeaderMap) -> 
     if !authorized(&headers, &state.key, state.managed_keys.as_deref()).await {
         return ApiError::unauthorized().into_response();
     }
+    let target = match &state.managed_keys {
+        Some(config) => config.auto_model().await,
+        None => String::new(),
+    };
     let (trae, wb) = tokio::join!(
-        provider_models(&state, "trae", true),
-        provider_models(&state, "workbuddy", state.workbuddy.is_some()),
+        provider_models(&state, "trae", true, &target),
+        provider_models(&state, "workbuddy", state.workbuddy.is_some(), &target),
     );
     let mut data = Vec::new();
     let mut first_error = None;
@@ -504,6 +526,15 @@ async fn models_handler(State(state): State<RelayState>, headers: HeaderMap) -> 
             return e.into_response();
         }
     }
+    data.sort_by_key(|row| match row["id"].as_str() {
+        Some("auto") => 0,
+        Some(super::config::DEFAULT_AUTO_MODEL) => 1,
+        _ if super::config::cache_recommended(
+            row["provider"].as_str().unwrap_or_default(),
+            row["config_name"].as_str().unwrap_or_default().trim_end_matches("[1m]"),
+        ) => 2,
+        _ => 3,
+    });
     axum::Json(json!({"object":"list", "data":data})).into_response()
 }
 
@@ -511,24 +542,41 @@ async fn provider_models(
     state: &RelayState,
     provider: &'static str,
     include: bool,
+    target: &str,
 ) -> Result<Vec<Value>, ApiError> {
     if !include {
         return Ok(Vec::new());
     }
+    let (scope, name) = split_provider(target);
+    let mapped = scope == Some(provider) && valid_auto_target(target);
     let selected = match &state.managed_keys {
-        Some(config) => match config.model_selection(provider).await {
-            Some(ids) => ids,
-            None => return Ok(Vec::new()),
-        },
-        None => Vec::new(),
+        Some(config) => config.model_selection(provider).await,
+        None => Some(Vec::new()),
+    };
+    if selected.is_none() && !(mapped && state.provider_enabled(provider).await) {
+        return Ok(Vec::new());
+    }
+    // The alias is independent of which direct model IDs the client can discover.
+    let rows = |models: &[ModelInfo]| {
+        let mut data = selected.as_ref().map(|ids| listed_models(provider, models, ids)).unwrap_or_default();
+        if mapped {
+            if let Some(model) = models.iter().find(|m| m.config_name == name) {
+                let mut alias = listed_models(provider, std::slice::from_ref(model), &[]).remove(0);
+                alias["id"] = json!("auto");
+                alias["config_name"] = json!("auto");
+                alias["display_name"] = json!("Auto");
+                data.push(alias);
+            }
+        }
+        data
     };
     if provider == "trae" {
         let snapshot = state.catalog.snapshot().await?;
-        Ok(listed_models(provider, &snapshot.models, &selected))
+        Ok(rows(&snapshot.models))
     } else {
         let wb = state.workbuddy().await?;
         let models = wb.models(false).await.map_err(|e| ApiError::upstream(e.to_string()))?;
-        Ok(listed_models(provider, &models, &selected))
+        Ok(rows(&models))
     }
 }
 
@@ -623,10 +671,10 @@ async fn collect_openai_stream(
                 continue;
             }
             if let Some(usage) = payload.get("usage").filter(|v| v.is_object()) {
-                for key in ["prompt_tokens", "completion_tokens", "total_tokens"] {
-                    if let Some(n) = usage.get(key).and_then(|v| v.as_i64()) {
-                        result.usage.insert(key.to_string(), json!(n));
-                    }
+                result.merge_usage(usage);
+                // The charge is a per-request total, not an incremental stream delta.
+                if let Some(credit) = usage["credit"].as_f64().filter(|n| *n >= 0.0) {
+                    result.credit = Some(credit);
                 }
             }
             let Some(choice) = payload
@@ -712,17 +760,7 @@ async fn collect_stream(
                 }
             }
             "token_usage" => {
-                for key in ["prompt_tokens", "completion_tokens", "total_tokens"] {
-                    if let Some(n) = ev.data.get(key).and_then(|v| v.as_i64()) {
-                        result.usage.insert(key.to_string(), json!(n));
-                    }
-                }
-                if let Some(n) = ev.data.get("cache_read_input_tokens").and_then(|v| v.as_i64()) {
-                    result
-                        .usage
-                        .entry("prompt_tokens_details".to_string())
-                        .or_insert_with(|| json!({}))["cached_tokens"] = json!(n);
-                }
+                result.merge_usage(&ev.data);
                 if let Some(n) = ev.data.get("reasoning_tokens").and_then(|v| v.as_i64()) {
                     result
                         .usage
@@ -772,6 +810,7 @@ struct StreamResult {
     reasoning_parts: Vec<String>,
     tool_parts: Vec<ToolFragment>,
     usage: Map<String, Value>,
+    credit: Option<f64>,
     finish: String,
     raw_finish: Option<String>,
     first_content_at: Option<Instant>,
@@ -826,6 +865,36 @@ impl StreamResult {
         }
     }
 
+    fn merge_usage(&mut self, data: &Value) {
+        for key in ["prompt_tokens", "completion_tokens", "total_tokens"] {
+            if let Some(n) = data[key].as_u64() {
+                self.usage.insert(key.into(), json!(n));
+            }
+        }
+        // WorkBuddy can report zero in its compatibility fields alongside a real hit.
+        let read = [
+            &data["prompt_tokens_details"]["cached_tokens"],
+            &data["prompt_cache_hit_tokens"],
+            &data["cache_read_input_tokens"],
+            &data["cached_tokens"],
+        ].into_iter().filter_map(Value::as_u64).max();
+        let write = [&data["cache_creation_input_tokens"], &data["prompt_cache_write_tokens"]]
+            .into_iter().filter_map(Value::as_u64).max();
+        if let Some(n) = read {
+            self.usage.entry("prompt_tokens_details").or_insert_with(|| json!({}))["cached_tokens"] = json!(n);
+        }
+        if let Some(n) = write {
+            self.usage.insert("cache_creation_input_tokens".into(), json!(n));
+        }
+    }
+
+    fn cache_counts(&self) -> (Option<u64>, Option<u64>) {
+        let read = self.usage.get("prompt_tokens_details")
+            .and_then(|v| v["cached_tokens"].as_u64());
+        let write = self.usage.get("cache_creation_input_tokens").and_then(Value::as_u64);
+        (read, write)
+    }
+
     fn anthropic_delta_usage(&self) -> Value {
         let output_tokens = self
             .usage
@@ -833,8 +902,29 @@ impl StreamResult {
             .and_then(Value::as_i64)
             .unwrap_or(0);
         let mut usage = json!({"output_tokens": output_tokens});
-        if let Some(input_tokens) = self.usage.get("prompt_tokens").and_then(Value::as_i64) {
-            usage["input_tokens"] = json!(input_tokens);
+        let (read, write) = self.cache_counts();
+        // OpenAI counts the whole prompt. Anthropic reports three disjoint buckets.
+        if let Some(total) = self.usage.get("prompt_tokens").and_then(Value::as_u64) {
+            usage["input_tokens"] = json!(total);
+            let Some(rest) = total.checked_sub(read.unwrap_or(0))
+                .and_then(|v| v.checked_sub(write.unwrap_or(0))) else {
+                return usage;
+            };
+            usage["input_tokens"] = json!(rest);
+        }
+        if let Some(n) = read {
+            usage["cache_read_input_tokens"] = json!(n);
+        }
+        if let Some(n) = write {
+            usage["cache_creation_input_tokens"] = json!(n);
+        }
+        usage
+    }
+
+    fn anthropic_response_usage(&self) -> Value {
+        let mut usage = self.anthropic_delta_usage();
+        if usage.get("input_tokens").is_none() {
+            usage["input_tokens"] = json!(0);
         }
         usage
     }
@@ -926,6 +1016,7 @@ impl StreamEvent {
 }
 
 fn record_outcome(activity: &mut Pending, result: &StreamResult, outcome: &Result<(), ApiError>) {
+    activity.trace.cost(result.cache_counts(), result.credit);
     activity.trace.outcome(result.usage.get("prompt_tokens").and_then(Value::as_u64), result.raw_finish.as_deref());
     match outcome {
         Ok(()) => activity.complete(result.usage.get("completion_tokens").and_then(Value::as_u64)),
@@ -1401,8 +1492,6 @@ async fn anthropic_handler(
     if content.is_empty() {
         content.push(json!({"type": "text", "text": ""}));
     }
-    let input_tokens = result.usage.get("prompt_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
-    let output_tokens = result.usage.get("completion_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
     let has_tool_calls = !calls.is_empty();
     let finish = normalize_finish_reason(&result.finish, has_tool_calls).anthropic;
     activity.trace.client(finish);
@@ -1417,7 +1506,7 @@ async fn anthropic_handler(
             "content": content,
             "stop_reason": finish,
             "stop_sequence": null,
-            "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
+            "usage": result.anthropic_response_usage(),
         })),
     )
         .into_response()
@@ -1927,8 +2016,6 @@ async fn wb_anthropic_response(
         content.push(json!({"type": "text", "text": ""}));
     }
     activity.trace.client(normalize_finish_reason(&result.finish, !calls.is_empty()).anthropic);
-    let input_tokens = result.usage.get("prompt_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
-    let output_tokens = result.usage.get("completion_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
     (
         StatusCode::OK,
         axum::Json(json!({
@@ -1939,7 +2026,7 @@ async fn wb_anthropic_response(
             "content": content,
             "stop_reason": normalize_finish_reason(&result.finish, !calls.is_empty()).anthropic,
             "stop_sequence": null,
-            "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
+            "usage": result.anthropic_response_usage(),
         })),
     )
         .into_response()
@@ -2048,6 +2135,81 @@ mod tests {
             gateway,
             store,
             workbuddy: Some(Arc::new(WorkBuddy::unconfigured_for_test())),
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_switches_live_without_redirecting_tagged_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Arc::new(crate::relay::config::ConfigStore::load(dir.path()));
+        let state = isolated_relay(Some(config.clone()));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", "local-test".parse().unwrap());
+        let body = |model| json!({"model":model}).to_string().into();
+        let uri = Uri::from_static("/v1/messages");
+        assert!(route_chat(&state, &uri, &headers, body("auto")).await.is_err());
+        config.update(|cfg| cfg.providers.iter_mut().find(|p| p.id == "workbuddy").unwrap().enabled = true).await.unwrap();
+        let first = route_chat(&state, &uri, &headers, body("auto")).await.unwrap();
+        assert!(first.workbuddy.is_some());
+        assert_eq!(first.body["model"], "deepseek-v4.1-flash");
+        assert_eq!(first.reply_id.as_deref(), Some("auto"));
+        config.update(|cfg| cfg.settings.auto_model = model_id("other", "trae")).await.unwrap();
+        let uri = Uri::from_static("/v1/chat/completions");
+        let next = route_chat(&state, &uri, &headers, body("auto[1m]")).await.unwrap();
+        assert!(next.workbuddy.is_none());
+        assert_eq!(next.body["model"], "other");
+        assert_eq!(next.reply_id.as_deref(), Some("auto[1m]"));
+        let native = route_chat(&state, &uri, &headers, body("auto（WorkBuddy）")).await.unwrap();
+        assert!(native.workbuddy.is_some());
+        assert_eq!(native.body["model"], "auto");
+        assert_eq!(crate::relay::config::ConfigStore::load(dir.path()).auto_model().await, "other（Trae）");
+        assert!(!valid_auto_target("auto"));
+        assert!(!valid_auto_target("trae/test（WorkBuddy）"));
+    }
+
+    #[test]
+    fn cache_recommendations_are_provider_specific() {
+        for id in ["deepseek-v4.1-flash", "deepseek-v4-pro", "kimi-k3.1-pro", "step-5", "minimax-m4"] {
+            assert!(crate::relay::config::cache_recommended("workbuddy", id));
+            assert!(!crate::relay::config::cache_recommended("trae", id));
+        }
+        for id in ["auto", "glm-5.2", "deepseek-v4-flash", "kimi-k2.5", "minimax-m3.1-flash"] {
+            assert!(!crate::relay::config::cache_recommended("workbuddy", id));
+        }
+        assert!(!crate::relay::config::cache_recommended("workbuddy", "glm-5.4"));
+    }
+
+    #[tokio::test]
+    async fn auto_directory_inherits_target_limits_and_respects_provider_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Arc::new(crate::relay::config::ConfigStore::load(dir.path()));
+        let mut state = isolated_relay(Some(config.clone()));
+        let models = ["auto", "deepseek-v4.1-flash", "step-5"].map(|id| ModelInfo {
+            config_name: id.into(), display: id.into(), wire: id.into(),
+            context: Some(128000), max_output: Some(8192), context_source: "catalog", efforts: None,
+        });
+        state.workbuddy = Some(Arc::new(WorkBuddy::cached_for_test(models.to_vec())));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", "local-test".parse().unwrap());
+        for enabled in [true, false] {
+            config.update(|cfg| {
+                for p in &mut cfg.providers { p.enabled = enabled && p.id == "workbuddy"; }
+            }).await.unwrap();
+            let response = models_handler(State(state.clone()), headers.clone()).await;
+            let body = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+            let rows = &serde_json::from_slice::<Value>(&body).unwrap()["data"];
+            if enabled {
+                assert_eq!(rows[0]["id"], "auto");
+                assert_eq!(rows[0]["context_length"], 128000);
+                assert_eq!(rows[1]["id"], "deepseek-v4.1-flash（WorkBuddy）");
+                assert_eq!(rows[2]["id"], "step-5（WorkBuddy）");
+                assert_eq!(rows[3]["id"], "auto（WorkBuddy）");
+                let response = count_tokens_handler(State(state.clone()), headers.clone(),
+                    json!({"model":"auto","messages":[]}).to_string().into()).await;
+                assert_eq!(response.status(), StatusCode::OK);
+            } else {
+                assert_eq!(rows, &json!([]));
+            }
         }
     }
 
@@ -2443,7 +2605,7 @@ mod tests {
         let mock = Router::new().route("/v2/chat/completions", post(|| async {
             concat!(
                 "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
-                "data: {\"choices\":[],\"usage\":{\"completion_tokens\":19}}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"credit\":0.51,\"completion_tokens\":19,\"prompt_tokens\":50,\"prompt_cache_hit_tokens\":40,\"prompt_cache_write_tokens\":2}}\n\n",
                 "data: [DONE]\n\n",
             )
         }));
@@ -2468,6 +2630,12 @@ mod tests {
             let detail = json!(state.activity.history.detail("workbuddy",stats["last"]["id"].as_u64().unwrap()));
             assert_eq!(detail["stream"], stream);
             assert_eq!(detail["row"]["tokens"],19);
+            assert_eq!(detail["input"], 50);
+            assert_eq!(detail["cache_read"], 40);
+            assert_eq!(detail["cache_write"], 2);
+            assert_eq!(detail["credit"], 0.51);
+            assert!(!std::str::from_utf8(&body).unwrap().contains("credit"));
+            assert!(std::str::from_utf8(&body).unwrap().contains(r#""cached_tokens":40"#));
             assert_eq!(detail["parts"][1]["text"],"ok");
             assert!(detail["upstream"].as_u64().unwrap()>0);
             assert_eq!(stats["last"]["estimated"], false);
@@ -2548,6 +2716,62 @@ mod tests {
         .expect("heartbeat held the response open")
         .unwrap();
         assert_eq!(bytes.as_ref(), b"data: [DONE]\n\n");
+    }
+
+    #[tokio::test]
+    async fn workbuddy_credit_preserves_zero_and_does_not_sum_snapshots() {
+        for (usage, expected) in [("{}", None), (r#"{"credit":0}"#, Some(0.0)),
+            (r#"{"credit":0.23}"#, Some(0.23))] {
+            let frame = format!("data: {{\"choices\":[],\"usage\":{usage}}}\n\n");
+            let response = axum::http::Response::new(format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"ok\"}}}}]}}\n\n{frame}{frame}data: [DONE]\n\n"
+            )).into();
+            let mut result = StreamResult::new();
+            collect_openai_stream(response, &mut result, |_| Ok(())).await.unwrap();
+            assert_eq!(result.credit, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn workbuddy_cache_aliases_count_hits_once_despite_placeholder_zeros() {
+        let response = axum::http::Response::new(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            r#"data: {"choices":[],"usage":{"prompt_tokens":6538,"completion_tokens":3,"prompt_cache_hit_tokens":6400,"prompt_tokens_details":{"cached_tokens":6400},"cached_tokens":0,"cache_read_input_tokens":0,"prompt_cache_write_tokens":0}}"#,
+            "\n\ndata: [DONE]\n\n",
+        )).into();
+        let mut result = StreamResult::new();
+        collect_openai_stream(response, &mut result, |_| Ok(())).await.unwrap();
+        assert_eq!(result.usage["prompt_tokens"], 6538);
+        assert_eq!(result.usage["prompt_tokens_details"]["cached_tokens"], 6400);
+        let expected = json!({"input_tokens":138,"output_tokens":3,
+            "cache_read_input_tokens":6400,"cache_creation_input_tokens":0});
+        assert_eq!(result.anthropic_delta_usage(), expected);
+        assert_eq!(result.anthropic_response_usage(), expected);
+    }
+
+    #[tokio::test]
+    async fn trae_cache_reads_and_writes_are_separate_from_uncached_input() {
+        let response = axum::http::Response::new(concat!(
+            "event: output\ndata: {\"response\":\"ok\"}\n\n",
+            "event: token_usage\ndata: {\"prompt_tokens\":100,\"cache_read_input_tokens\":70,\"cache_creation_input_tokens\":20}\n\n",
+            "event: done\ndata: {\"finish_reason\":\"stop\"}\n\n"
+        )).into();
+        let mut result = StreamResult::new();
+        collect_stream(response, &mut result, |_| Ok(())).await.unwrap();
+        assert_eq!(result.cache_counts(), (Some(70), Some(20)));
+        assert_eq!(result.anthropic_delta_usage(), json!({"input_tokens":10,"output_tokens":0,
+            "cache_read_input_tokens":70,"cache_creation_input_tokens":20}));
+    }
+
+    #[test]
+    fn cache_stats_distinguish_absent_zero_and_invalid_counts() {
+        let mut result = StreamResult::new();
+        result.merge_usage(&json!({"prompt_tokens":10}));
+        assert_eq!(result.cache_counts(), (None, None));
+        result.merge_usage(&json!({"prompt_cache_hit_tokens":0}));
+        assert_eq!(result.cache_counts(), (Some(0), None));
+        result.merge_usage(&json!({"prompt_cache_hit_tokens":8,"cache_creation_input_tokens":5}));
+        assert_eq!(result.anthropic_delta_usage(), json!({"input_tokens":10,"output_tokens":0}));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowLeftRight, Boxes, Cable, CircleArrowDown, LayoutGrid, Settings, SlidersHorizontal } from "lucide-react";
+import { ArrowLeft, ArrowLeftRight, Boxes, Cable, CircleArrowDown, Shuffle, LayoutGrid, Settings, SlidersHorizontal } from "lucide-react";
 import type { ProviderConfig } from "../bindings";
 import { ProviderMark, providerName } from "./icons";
 import { ActivitySignal } from "./ProviderActivity";
@@ -64,6 +64,12 @@ export function Sidebar({
         >
           <LayoutGrid size={16} aria-hidden="true" />
           <span>总览</span>
+        </button>
+
+        <button type="button" className="nav-item" onClick={() => onSelect("auto")}
+          aria-current={current === "auto" ? "page" : undefined}>
+          <Shuffle size={16} aria-hidden="true" />
+          <span>Auto 模式</span>
         </button>
 
         {providers.length > 0 && (

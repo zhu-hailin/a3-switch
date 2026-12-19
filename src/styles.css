@@ -995,6 +995,37 @@ code {
   outline: none;
 }
 
+.auto-route, .auto-options {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.auto-route { padding: 16px; background: var(--subtle); }
+.auto-route > div, .auto-options button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  overflow-wrap: anywhere;
+}
+.auto-route code, .auto-options small, .auto-options button[aria-pressed="true"] svg {
+  color: var(--pixel);
+  font-weight: 600;
+}
+.auto-route p { margin: 8px 0 0; }
+.auto-options { margin-top: 12px; }
+.auto-options button {
+  width: 100%;
+  padding: 13px 15px;
+  text-align: left;
+  color: var(--ink);
+  font-size: 13px;
+}
+.auto-options button + button { border-top: 1px solid var(--line); }
+.auto-options button:hover:enabled { background: var(--hover); }
+.auto-options button[aria-pressed="true"] { background: var(--selected); }
+.auto-options button:focus-visible { outline-offset: -3px; }
+.auto-options button > span:first-of-type { flex: 1; }
+.auto-options small { white-space: nowrap; }
 .model-settings { gap: 14px; }
 .model-settings > .muted { margin-top: -6px; }
 .model-toolbar { flex-wrap: wrap; }

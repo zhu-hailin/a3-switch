@@ -62,7 +62,7 @@ export const demoConfig: AppConfig = {
       lastCheckinAt: null, options: {}, selectedModels: [], modelsHidden: false,
     },
   ],
-  settings: { theme: "light", language: "zh-CN", launchAtStartup: false, silentStart: false, reasoningEffort: "auto" },
+  settings: { autoModel: "deepseek-v4.1-flash（WorkBuddy）", theme: "light", language: "zh-CN", launchAtStartup: false, silentStart: false, reasoningEffort: "auto" },
 };
 
 export const demoCredential: CredentialInfo = {
@@ -82,7 +82,7 @@ export const demoModels: ModelInfo[] = [
   { id: "Doubao-Seed-Code", display: "Seed-Code", contextWindow: 256_000, maxOutputTokens: 16_000, supportsMaxProfile: false },
   { id: "Doubao-Seed-2.1-Pro", display: "Seed-2.1-Pro", contextWindow: 256_000, maxOutputTokens: 16_000, supportsMaxProfile: true },
   { id: "qwen4-max", display: "Qwen4-Max", contextWindow: 1_000_000, maxOutputTokens: 64_000, supportsMaxProfile: true },
-].map((model): ModelInfo => ({ ...model, provider: "trae", clientId: model.id + "（Trae）",
+].map((model): ModelInfo => ({ ...model, cacheRecommended: false, provider: "trae", clientId: model.id + "（Trae）",
   contextSource: "catalog", supportedEfforts: ["low", "high", "xhigh"] }));
 
 export const demoWbModels: ModelInfo[] = [
@@ -92,7 +92,7 @@ export const demoWbModels: ModelInfo[] = [
   { id: "hy4flash", display: "HY4 Flash", contextWindow: 960_000, maxOutputTokens: 64000 },
   { id: "fast-model", display: "快速", contextWindow: 300_000, maxOutputTokens: 48000 },
 ].map((model): ModelInfo => ({
-  ...model, provider: "workbuddy", clientId: model.id + "（WorkBuddy）", supportsMaxProfile: false,
+  ...model, cacheRecommended: model.id === "deepseek-v4.1-flash", provider: "workbuddy", clientId: model.id + "（WorkBuddy）", supportsMaxProfile: false,
   contextSource: model.id === "deepseek-v4-flash" ? "catalog" : "workbuddy",
   supportedEfforts: model.id === "deepseek-v4.1-flash" ? ["none", "low", "high", "max"] : null,
 }));

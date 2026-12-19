@@ -80,7 +80,10 @@ async fn read_probe(response: Response, started: Instant) -> Result<ProbeResult,
                     let usage = usage.ok_or("响应缺少结束原因。")?;
                     return Ok(ProbeResult {
                         first_text_ms: first_text.ok_or("未收到正文，请换一个模型测试。")?,
-                        input_tokens: usage["input_tokens"].as_u64(),
+                        input_tokens: usage["input_tokens"].as_u64().map(|input| {
+                            input + usage["cache_read_input_tokens"].as_u64().unwrap_or(0)
+                                + usage["cache_creation_input_tokens"].as_u64().unwrap_or(0)
+                        }),
                         output_tokens: usage["output_tokens"].as_u64(),
                     });
                 }
@@ -96,6 +99,18 @@ async fn read_probe(response: Response, started: Instant) -> Result<ProbeResult,
 mod tests {
     use super::*;
     use axum::body::Body;
+
+    #[tokio::test]
+    async fn probe_counts_cached_input_once() {
+        let body = concat!(
+            "event: content_block_delta\ndata: {\"delta\":{\"text\":\"ok\"}}\n\n",
+            "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},",
+            "\"usage\":{\"input_tokens\":5,\"cache_read_input_tokens\":70,\"cache_creation_input_tokens\":25}}\n\n",
+            "event: message_stop\ndata: {}\n\n"
+        );
+        let result = read_probe(Response::new(Body::from(body)), Instant::now()).await.unwrap();
+        assert_eq!(result.input_tokens, Some(100));
+    }
 
     #[tokio::test]
     async fn probe_needs_text_and_a_clean_end_not_heartbeats_or_reasoning() {

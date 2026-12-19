@@ -1,0 +1,91 @@
+import { useState } from "react";
+import { ArrowRight, Check, RefreshCw, Search } from "lucide-react";
+import type { ModelInfo, ProviderConfig } from "../bindings";
+import { CopyButton } from "./CopyButton";
+import { providerLabel, ProviderMark } from "./icons";
+
+type Props = {
+  models: ModelInfo[];
+  providers: ProviderConfig[];
+  value: string;
+  busy: boolean;
+  onSelect: (id: string) => void;
+  onRefresh?: () => void;
+};
+
+export function AutoPage({ models, providers, value, busy, onSelect, onRefresh }: Props) {
+  const [query, setQuery] = useState("");
+  const [provider, setProvider] = useState("");
+  const enabled = new Set(providers.filter(p => p.enabled).map(p => p.id));
+  const current = models.find(m => m.clientId === value);
+  const needle = query.trim().toLowerCase();
+  const visible = models.filter(m => (!provider || m.provider === provider)
+    && (m.clientId + " " + m.display).toLowerCase().includes(needle));
+  const groups = [
+    { title: "推荐模型", rows: visible.filter(m => m.cacheRecommended) },
+    { title: "全部模型", rows: visible.filter(m => !m.cacheRecommended) },
+  ];
+  return (
+    <div className="page-content auto-page">
+      <header className="page-heading">
+        <h1>Auto 模式</h1>
+        {onRefresh && <button type="button" className="button" disabled={busy} onClick={onRefresh}>
+          <RefreshCw size={14} aria-hidden="true" />刷新列表
+        </button>}
+      </header>
+      <section className="auto-route" aria-label="当前映射">
+        <div aria-live="polite">
+          <code>auto</code>
+          <CopyButton value="auto" label="复制模型 ID" compact />
+          <ArrowRight size={17} aria-hidden="true" />
+          {current && <ProviderMark id={current.provider} size={18} />}
+          <strong>{value || "请选择模型"}</strong>
+        </div>
+        <p className="muted">
+          {!current ? "未找到映射模型，请刷新列表或重新选择。" :
+            !enabled.has(current.provider) ? "映射的供应商未启用，请启用或切换模型。" :
+            "在 CC Switch 选择 auto。在这里切换模型，下一次请求生效。"}
+        </p>
+      </section>
+      <div className="section-heading model-toolbar">
+        <div role="group" className="choice-group" aria-label="筛选供应商">
+          {["", "trae", "workbuddy"].map(id => (
+            <button key={id} type="button" className="button" aria-pressed={provider === id}
+              onClick={() => setProvider(id)}>
+              {id ? providerLabel(id) : "全部"}
+            </button>
+          ))}
+        </div>
+        <label className="search-field">
+          <Search size={14} aria-hidden="true" />
+          <input type="search" value={query} onChange={e => setQuery(e.target.value)}
+            placeholder="搜索模型或供应商" aria-label="搜索模型或供应商" />
+        </label>
+      </div>
+      {groups.map(({ title, rows }) => rows.length > 0 && (
+        <section key={title} aria-label={title}>
+          <div className="section-heading">
+            <h2>{title}</h2>
+            <span className="muted">{rows.length} 个</span>
+          </div>
+          <div className="auto-options">
+            {rows.map(m => {
+              const selected = m.clientId === value;
+              const disabled = !enabled.has(m.provider);
+              return (
+                <button key={m.clientId} type="button" aria-pressed={selected}
+                  disabled={busy || disabled} onClick={() => !selected && onSelect(m.clientId)}>
+                  <ProviderMark id={m.provider} size={18} />
+                  <span>{m.clientId}</span>
+                  {m.cacheRecommended && <small>{m.id === "minimax-m4" ? "实测命中较少" : "实测有缓存"}</small>}
+                  {disabled ? <span className="muted">未启用</span> : selected && <Check size={17} />}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      ))}
+      {!visible.length && <p className="empty">{needle ? "没有匹配的模型" : "暂无模型，请检查供应商登录状态。"}</p>}
+    </div>
+  );
+}
