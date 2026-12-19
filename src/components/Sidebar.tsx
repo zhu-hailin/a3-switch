@@ -91,7 +91,7 @@ export function Sidebar({
           </div>
         )}
         <div className="nav-group" role="group" aria-labelledby="cloud-label">
-          <p className="nav-label" id="cloud-label">云端供应商</p>
+          <p className="nav-label" id="cloud-label">账号管理</p>
           <button type="button" className="nav-item" onClick={() => onSelect("cloud")}
             aria-current={current === "cloud" ? "page" : undefined}>
             <ArrowLeftRight size={16} aria-hidden="true" />

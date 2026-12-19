@@ -565,6 +565,8 @@ async fn provider_models(
                 alias["id"] = json!("auto");
                 alias["config_name"] = json!("auto");
                 alias["display_name"] = json!("Auto");
+                // Clients group the model menu by `owned_by`; keep auto out of a provider group.
+                alias["owned_by"] = json!("自动选择");
                 data.push(alias);
             }
         }
@@ -2200,6 +2202,7 @@ mod tests {
             let rows = &serde_json::from_slice::<Value>(&body).unwrap()["data"];
             if enabled {
                 assert_eq!(rows[0]["id"], "auto");
+                assert_eq!(rows[0]["owned_by"], "自动选择");
                 assert_eq!(rows[0]["context_length"], 128000);
                 assert_eq!(rows[1]["id"], "deepseek-v4.1-flash（WorkBuddy）");
                 assert_eq!(rows[2]["id"], "step-5（WorkBuddy）");

@@ -1457,6 +1457,7 @@ pub fn run() {
             update::download_update,
             update::install_update,
             update::open_releases,
+            update::open_external,
             update::open_update_folder,
             relay_status,
             relay_start,

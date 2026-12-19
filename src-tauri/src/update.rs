@@ -304,6 +304,17 @@ pub fn open_releases() -> Result<(), String> {
     open::that_detached(RELEASE_PAGE).map_err(|e| format!("无法打开 GitHub 发布页。{e}"))
 }
 
+#[tauri::command]
+pub fn open_external(url: String) -> Result<(), String> {
+    let url = url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://"))
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("只能打开 http 或 https 链接。".into());
+    }
+    open::that_detached(url).map_err(|e| format!("无法打开链接。{e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -9,6 +9,7 @@ import type {
   CreatedKey,
   CredentialInfo,
   ModelInfo,
+  Release,
   RelayStatus,
   WorkBuddyStatus,
 } from "./bindings";
@@ -104,4 +105,31 @@ export const demoWb: WorkBuddyStatus = {
   refreshable: true, encrypted: true, expiresAt: new Date(Date.now() + 14 * 86400_000).toISOString(),
   configured: true, authFile: "workbuddy-auth.json", authFileExists: true,
   baseUrl: "https://copilot.tencent.com", models: demoWbModels.length, failure: null,
+};
+
+export const demoRelease: Release = {
+  tag: "v0.1.13",
+  prerelease: false,
+  publishedAt: "2026-12-19T10:43:26Z",
+  comparison: "same",
+  asset: {
+    id: 905541227,
+    name: "A3Switch_0.1.13_x64-setup.exe",
+    size: 5483188,
+    digest: "sha256:f81c34e314608934d278e46c835a88a22b91ce48c9d26ddb44ca1b03ea682604",
+  },
+  notes: [
+    "## 更新内容",
+    "",
+    "- 新增 Auto 模式。客户端选用 `auto` 后，可在 A3 内切换 Trae 和 WorkBuddy 的目标模型。推荐列表优先展示实测有缓存读取的较新型号。",
+    "- 修复 Claude 多轮工具调用时系统提醒被移到最前、导致缓存失效的问题。保持原有消息顺序，并稳定工具列表顺序。",
+    "- 轨迹详情新增缓存读取、写入、命中率和 WorkBuddy 单次积分，完善两种协议的缓存用量统计。",
+    "- 改进云端账号状态刷新和错误清理。",
+    "",
+    "## Windows x64",
+    "",
+    "下载 `A3Switch_0.1.13_x64-setup.exe` 安装，或在 A3 设置中检查更新。",
+    "",
+    "SHA-256 · f81c34e314608934d278e46c835a88a22b91ce48c9d26ddb44ca1b03ea682604",
+  ].join("\n"),
 };

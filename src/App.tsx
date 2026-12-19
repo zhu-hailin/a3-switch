@@ -1,5 +1,5 @@
 import { Interactions } from "./components/Interactions";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { useUsage, useWorkbuddyCredits } from "./useCredits";
 import { RefreshCw } from "lucide-react";
 import {
@@ -56,6 +56,24 @@ import {
 
 const previewThemeKey = "a3switch.preview.theme";
 const noModels: ModelInfo[] = [];
+const SIDEBAR_MIN = 132;
+const SIDEBAR_MAX = 320;
+const sidebarKey = "a3switch.sidebar.width";
+
+function clampSidebar(value: number) {
+  return Math.round(Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, value)));
+}
+
+const SIDEBAR_DEFAULT = 170;
+
+function readSidebarWidth(): number {
+  try {
+    const stored = Number(window.localStorage.getItem(sidebarKey));
+    return Number.isFinite(stored) && stored > 0 ? clampSidebar(stored) : 0;
+  } catch {
+    return 0;
+  }
+}
 
 function readPreviewTheme(): Theme {
   try {
@@ -99,7 +117,7 @@ const fetchTraeUsage = async () => parseUsage(await providerUsage());
 
 export default function App() {
   const demo = !inTauri();
-  const updates = useUpdates();
+  const updates = useUpdates(demo);
   const returnTo = useRef("overview");
 
   const [status, setStatus] = useState<RelayStatus | null>(demo ? demoStatus : null);
@@ -118,6 +136,8 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [ready, setReady] = useState(demo);
   const [previewTheme, setPreviewTheme] = useState(readPreviewTheme);
+  const [sidebarWidth, setSidebarWidth] = useState(readSidebarWidth);
+  const [draggingSidebar, setDraggingSidebar] = useState(false);
   const [pendingTheme, setPendingTheme] = useState<Theme | null>(null);
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [checkin, setCheckin] = useState<CheckinView | null>(demo ? demoCheckin : null);
@@ -488,8 +508,86 @@ export default function App() {
       providers={providers} running={!!status?.running} onManage={open} />
   );
 
+  const shellRef = useRef<HTMLDivElement>(null);
+  const resizerRef = useRef<HTMLDivElement>(null);
+  const widthRef = useRef(sidebarWidth);
+
+  function applySidebarWidth(width: number) {
+    widthRef.current = width;
+    shellRef.current?.style.setProperty("--sidebar-width", `${width}px`);
+    resizerRef.current?.setAttribute("aria-valuenow", String(width));
+  }
+
+  function commitSidebar(next: number) {
+    const width = clampSidebar(next);
+    applySidebarWidth(width);
+    try {
+      window.localStorage.setItem(sidebarKey, String(width));
+    } catch {
+      /* storage may be unavailable in the Tauri window; the width still applies */
+    }
+  }
+
+  function resetSidebar() {
+    widthRef.current = 0;
+    shellRef.current?.style.removeProperty("--sidebar-width");
+    resizerRef.current?.setAttribute("aria-valuenow", String(currentSidebarWidth()));
+    try {
+      window.localStorage.removeItem(sidebarKey);
+    } catch {
+      /* nothing stored */
+    }
+  }
+
+  function currentSidebarWidth() {
+    return widthRef.current || parseFloat(
+      getComputedStyle(shellRef.current!).getPropertyValue("--sidebar-width")
+    ) || SIDEBAR_DEFAULT;
+  }
+
+  function startSidebarDrag(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const handle = event.currentTarget;
+    handle.setPointerCapture(event.pointerId);
+    const startX = event.clientX;
+    const startWidth = currentSidebarWidth();
+    setDraggingSidebar(true);
+    const move = (e: PointerEvent) => {
+      applySidebarWidth(clampSidebar(startWidth + e.clientX - startX));
+    };
+    const end = (e: PointerEvent) => {
+      handle.removeEventListener("pointermove", move);
+      handle.removeEventListener("pointerup", end);
+      handle.removeEventListener("pointercancel", end);
+      setDraggingSidebar(false);
+      commitSidebar(startWidth + e.clientX - startX);
+    };
+    handle.addEventListener("pointermove", move);
+    handle.addEventListener("pointerup", end);
+    handle.addEventListener("pointercancel", end);
+  }
+
+  function nudgeSidebar(event: ReactKeyboardEvent<HTMLDivElement>) {
+    const delta = event.key === "ArrowLeft" ? -8 : event.key === "ArrowRight" ? 8 : 0;
+    if (!delta) return;
+    event.preventDefault();
+    commitSidebar(currentSidebarWidth() + delta);
+  }
+
+  useLayoutEffect(() => {
+    if (sidebarWidth) applySidebarWidth(sidebarWidth);
+    resizerRef.current?.setAttribute("aria-valuenow", String(currentSidebarWidth()));
+    // Restore the saved width once; later drags update the DOM directly.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   return (
-    <div className="shell">
+    <div
+      ref={shellRef}
+      className="shell"
+      data-dragging={draggingSidebar || undefined}
+    >
       <Sidebar
         key={isSettingsPage(page) ? "settings" : "main"}
         providers={providers}
@@ -497,6 +595,20 @@ export default function App() {
         onSelect={open}
         onBack={() => open(returnTo.current)}
         demo={demo}
+      />
+      <div
+        ref={resizerRef}
+        className="sidebar-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="调整侧栏宽度"
+        aria-valuemin={SIDEBAR_MIN}
+        aria-valuemax={SIDEBAR_MAX}
+        tabIndex={0}
+        title="拖动调整侧栏宽度，双击恢复默认"
+        onPointerDown={startSidebarDrag}
+        onKeyDown={nudgeSidebar}
+        onDoubleClick={resetSidebar}
       />
 
       <main className="workspace">
