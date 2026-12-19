@@ -69,7 +69,7 @@ export function ActivitySignal({ provider }: { provider: string }) {
   return (
     <span className="traffic-signal" data-provider={provider} data-phase={phase}
       role="img" aria-label={`${active.length} 个请求，${label}`}>
-      <i /><i /><i /><i />
+      <i />
     </span>
   );
 }

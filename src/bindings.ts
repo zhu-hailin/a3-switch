@@ -431,7 +431,9 @@ export type TrajectoryView = {
   provider: string;
   totalRequests: number;
   totalCells: number;
+  totalTurns: number;
+  hasOlder: boolean;
   turns: TrajectoryTurn[];
 };
-export const trajectoryGet = (provider: string) =>
-  call<TrajectoryView>("trajectory_get", { provider });
+export const trajectoryGet = (provider: string, before?: number, limit?: number) =>
+  call<TrajectoryView>("trajectory_get", { provider, before: before ?? null, limit: limit ?? null });

@@ -339,8 +339,13 @@ fn interaction_clear(state: State<'_, AppState>, provider: String) {
 }
 
 #[tauri::command]
-fn trajectory_get(state: State<'_, AppState>, provider: String) -> relay::trajectory::TrajectoryView {
-    relay::trajectory::build(&state.activity.history, &provider)
+fn trajectory_get(
+    state: State<'_, AppState>,
+    provider: String,
+    before: Option<u32>,
+    limit: Option<usize>,
+) -> relay::trajectory::TrajectoryView {
+    relay::trajectory::build(&state.activity.history, &provider, before, limit)
 }
 
 #[tauri::command]

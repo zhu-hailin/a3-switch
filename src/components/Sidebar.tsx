@@ -1,9 +1,7 @@
-import { ArrowLeft, ArrowLeftRight, Boxes, Cable, CircleArrowDown, Shuffle, LayoutGrid, Settings, SlidersHorizontal } from "lucide-react";
+import { ArrowLeft, ArrowLeftRight, Boxes, Cable, CircleArrowDown, Shuffle, LayoutGrid, PanelLeftClose, PanelLeftOpen, Settings, SlidersHorizontal } from "lucide-react";
 import type { ProviderConfig } from "../bindings";
 import { ProviderMark, providerName } from "./icons";
 import { ActivitySignal } from "./ProviderActivity";
-
-const appIcon = new URL("../assets/a3switch-logo.svg", import.meta.url).href;
 
 const sections = [
   { id: "settings", label: "通用设置", Icon: SlidersHorizontal },
@@ -21,6 +19,8 @@ type Props = {
   onSelect: (target: string) => void;
   onBack: () => void;
   demo: boolean;
+  collapsed: boolean;
+  onToggleCollapsed: () => void;
 };
 
 export function Sidebar({
@@ -29,20 +29,40 @@ export function Sidebar({
   onSelect,
   onBack,
   demo,
+  collapsed,
+  onToggleCollapsed,
 }: Props) {
+  const toggle = (
+    <button
+      type="button"
+      className="sidebar-toggle"
+      aria-label={collapsed ? "展开侧栏" : "收起侧栏"}
+      aria-expanded={!collapsed}
+      title={collapsed ? "展开侧栏" : "收起侧栏"}
+      onClick={onToggleCollapsed}
+    >
+      {collapsed ? <PanelLeftOpen size={16} aria-hidden="true" /> : <PanelLeftClose size={16} aria-hidden="true" />}
+    </button>
+  );
   if (isSettingsPage(current)) {
     return (
-      <aside className="sidebar">
-        <button type="button" className="wordmark settings-back" aria-label="返回上一个页面" title="返回" onClick={onBack}>
-          <ArrowLeft size={20} aria-hidden="true" />
-          设置
-        </button>
+      <aside className="sidebar" data-collapsed={collapsed || undefined}>
+        <div className="sidebar-head">
+          <button type="button" className="wordmark settings-back" aria-label="返回上一个页面" title="返回" onClick={onBack}>
+            <ArrowLeft size={20} aria-hidden="true" />
+            <span className="nav-text">设置</span>
+          </button>
+          {toggle}
+        </div>
         <nav className="sidebar-nav settings-nav" aria-label="设置导航">
           {sections.map(({ id, label, Icon }) => (
             <button type="button" className="nav-item" key={id}
-              aria-current={current === id ? "page" : undefined} onClick={() => onSelect(id)}>
+              aria-current={current === id ? "page" : undefined}
+              aria-label={collapsed ? label : undefined}
+              title={collapsed ? label : undefined}
+              onClick={() => onSelect(id)}>
               <Icon size={16} aria-hidden="true" />
-              <span>{label}</span>
+              <span className="nav-text">{label}</span>
             </button>
           ))}
         </nav>
@@ -50,26 +70,32 @@ export function Sidebar({
     );
   }
   return (
-    <aside className="sidebar">
-      <p className="wordmark">
-        <img src={appIcon} alt="" />
-        A3Switch
-      </p>
+    <aside className="sidebar" data-collapsed={collapsed || undefined}>
+      <div className="sidebar-head">
+        <p className="wordmark">
+          <span className="nav-text">A3Switch</span>
+        </p>
+        {toggle}
+      </div>
       <nav className="sidebar-nav" aria-label="主导航">
         <button
           type="button"
           className="nav-item"
           onClick={() => onSelect("overview")}
           aria-current={current === "overview" ? "page" : undefined}
+          aria-label={collapsed ? "总览" : undefined}
+          title={collapsed ? "总览" : undefined}
         >
           <LayoutGrid size={16} aria-hidden="true" />
-          <span>总览</span>
+          <span className="nav-text">总览</span>
         </button>
 
         <button type="button" className="nav-item" onClick={() => onSelect("auto")}
-          aria-current={current === "auto" ? "page" : undefined}>
+          aria-current={current === "auto" ? "page" : undefined}
+          aria-label={collapsed ? "Auto 模式" : undefined}
+          title={collapsed ? "Auto 模式" : undefined}>
           <Shuffle size={16} aria-hidden="true" />
-          <span>Auto 模式</span>
+          <span className="nav-text">Auto 模式</span>
         </button>
 
         {providers.length > 0 && (
@@ -82,9 +108,11 @@ export function Sidebar({
                 className="nav-item"
                 onClick={() => onSelect(provider.id)}
                 aria-current={current === provider.id ? "page" : undefined}
+                aria-label={collapsed ? providerName(provider) : undefined}
+                title={collapsed ? providerName(provider) : undefined}
               >
                 <ProviderMark id={provider.id} />
-                <span>{providerName(provider)}</span>
+                <span className="nav-text">{providerName(provider)}</span>
                 <ActivitySignal provider={provider.id} />
               </button>
             ))}
@@ -93,9 +121,11 @@ export function Sidebar({
         <div className="nav-group" role="group" aria-labelledby="cloud-label">
           <p className="nav-label" id="cloud-label">账号管理</p>
           <button type="button" className="nav-item" onClick={() => onSelect("cloud")}
-            aria-current={current === "cloud" ? "page" : undefined}>
+            aria-current={current === "cloud" ? "page" : undefined}
+            aria-label={collapsed ? "账号切换" : undefined}
+            title={collapsed ? "账号切换" : undefined}>
             <ArrowLeftRight size={16} aria-hidden="true" />
-            <span>账号切换</span>
+            <span className="nav-text">账号切换</span>
           </button>
         </div>
       </nav>
@@ -106,9 +136,11 @@ export function Sidebar({
           type="button"
           className="nav-item"
           onClick={() => onSelect("settings")}
+          aria-label={collapsed ? "设置" : undefined}
+          title={collapsed ? "设置" : undefined}
         >
           <Settings size={16} aria-hidden="true" />
-          <span>设置</span>
+          <span className="nav-text">设置</span>
         </button>
       </div>
     </aside>

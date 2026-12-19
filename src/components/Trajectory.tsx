@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Clock, Copy, Search, X } from "lucide-react";
 import {
   inTauri,
@@ -142,20 +142,57 @@ function deriveTimeline(turns: TrajectoryTurn[], durationMode: boolean) {
   return { spans, boundaries };
 }
 
+const TimelineSpan = memo(function TimelineSpan({
+  span,
+  selected,
+  matched,
+  onSelect,
+}: {
+  span: TimelineSpan;
+  selected: boolean;
+  matched: boolean | undefined;
+  onSelect: (cell: TrajectoryCell) => void;
+}) {
+  return (
+    <button
+      type="button"
+      className="traj-span"
+      data-kind={span.cell.kind}
+      data-error={span.cell.isError || undefined}
+      data-selected={selected ? "true" : undefined}
+      data-match={matched === undefined ? undefined : matched ? "true" : "false"}
+      style={{
+        left: `${span.left}%`,
+        width: span.width > 0 ? `max(2px, calc(${span.width}% - 2px))` : "2px",
+        top: `${7 + span.lane * 14}px`,
+      }}
+      title={cellTooltip(span.cell)}
+      aria-label={`${KIND_LABEL[span.cell.kind]}：${span.cell.text.slice(0, 80)}`}
+      onClick={() => onSelect(span.cell)}
+    />
+  );
+});
+
 function TrajectoryTimeline({
   turns,
   durationMode,
   selectedIndex,
   searchMatches,
   onSelect,
+  hasOlder,
+  loadingOlder,
+  onLoadEarlier,
 }: {
   turns: TrajectoryTurn[];
   durationMode: boolean;
   selectedIndex: number | null;
   searchMatches: ReadonlySet<number> | null;
   onSelect: (cell: TrajectoryCell) => void;
+  hasOlder: boolean;
+  loadingOlder: boolean;
+  onLoadEarlier: () => void;
 }) {
-  const [hover, setHover] = useState<number | null>(null);
+  const hoverRef = useRef<HTMLSpanElement | null>(null);
   const geometry = useMemo(() => deriveTimeline(turns, durationMode), [turns, durationMode]);
   return (
     <div className="traj-timeline">
@@ -167,11 +204,17 @@ function TrajectoryTimeline({
       <div
         className="traj-track"
         onPointerMove={(event) => {
+          const line = hoverRef.current;
+          if (!line) return;
           const rect = event.currentTarget.getBoundingClientRect();
           const fraction = (event.clientX - rect.left) / Math.max(1, rect.width);
-          setHover(Math.min(1, Math.max(0, fraction)) * 100);
+          const left = Math.min(1, Math.max(0, fraction)) * 100;
+          line.style.left = `${left}%`;
+          line.style.opacity = "1";
         }}
-        onPointerLeave={() => setHover(null)}
+        onPointerLeave={() => {
+          if (hoverRef.current) hoverRef.current.style.opacity = "0";
+        }}
       >
         {geometry ? (
           <>
@@ -179,33 +222,27 @@ function TrajectoryTimeline({
               <span key={index} className="traj-boundary" style={{ left: `${left}%` }} aria-hidden="true" />
             ))}
             {geometry.spans.map((span) => (
-              <button
+              <TimelineSpan
                 key={span.cell.index}
-                type="button"
-                className="traj-span"
-                data-kind={span.cell.kind}
-                data-error={span.cell.isError || undefined}
-                data-selected={selectedIndex === span.cell.index ? "true" : undefined}
-                data-match={
-                  searchMatches
-                    ? searchMatches.has(span.cell.index)
-                      ? "true"
-                      : "false"
-                    : undefined
-                }
-                style={{
-                  left: `${span.left}%`,
-                  width: span.width > 0 ? `max(2px, calc(${span.width}% - 2px))` : "2px",
-                  top: `${7 + span.lane * 14}px`,
-                }}
-                title={cellTooltip(span.cell)}
-                aria-label={`${KIND_LABEL[span.cell.kind]}：${span.cell.text.slice(0, 80)}`}
-                onClick={() => onSelect(span.cell)}
+                span={span}
+                selected={selectedIndex === span.cell.index}
+                matched={searchMatches ? searchMatches.has(span.cell.index) : undefined}
+                onSelect={onSelect}
               />
             ))}
-            {hover !== null && (
-              <span className="traj-hover-line" style={{ left: `${hover}%` }} aria-hidden="true" />
+            {hasOlder && (
+              <button
+                type="button"
+                className="traj-earlier"
+                disabled={loadingOlder}
+                title={loadingOlder ? "正在加载更早记录…" : "加载更早记录"}
+                aria-label={loadingOlder ? "正在加载更早记录" : "加载更早记录"}
+                onClick={onLoadEarlier}
+              >
+                …
+              </button>
             )}
+            <span ref={hoverRef} className="traj-hover-line" aria-hidden="true" />
           </>
         ) : (
           <span className="traj-timeline-empty">暂无轨迹</span>
@@ -474,14 +511,29 @@ type LedgerItem =
   | { kind: "tools"; key: string; messageIndex: number; count: number; names: string }
   | { kind: "rest"; key: string; turnId: number; rest: number; toolCount: number };
 
-const PAGE_ITEMS = 120;
+const LOADER_KEY = "loader";
 const OVERSCAN_PX = 12 * 28;
-const ITEM_HEIGHT = { head: 28, cell: 28, tools: 28, rest: 28, loader: 32 } as const;
+const ITEM_HEIGHT = { head: 28, cell: 28, tools: 28, rest: 28 } as const;
+const LOADER_HEIGHT = 32;
+const LOAD_EARLIER_THRESHOLD_PX = 48;
+const REFRESH_DEBOUNCE_MS = 120;
+const ZERO_META = { totalRequests: 0, totalCells: 0, totalTurns: 0 };
+
+type Loaded = { turns: TrajectoryTurn[]; hasOlder: boolean };
+const EMPTY_LOADED: Loaded = { turns: EMPTY_TURNS, hasOlder: false };
 
 type VirtualEntry = {
+  key: string;
   item: LedgerItem | null;
   offset: number;
   height: number;
+};
+
+type VirtualLayout = {
+  entries: VirtualEntry[];
+  byKey: Map<string, VirtualEntry>;
+  total: number;
+  loadedCells: number;
 };
 
 function boundsOf(entries: VirtualEntry[], scrollTop: number, viewport: number) {
@@ -505,50 +557,139 @@ function boundsOf(entries: VirtualEntry[], scrollTop: number, viewport: number) 
   return [first, Math.max(first, lo)] as const;
 }
 
+function sameMeta(
+  left: typeof ZERO_META,
+  right: { totalRequests: number; totalCells: number; totalTurns: number },
+) {
+  return (
+    left.totalRequests === right.totalRequests &&
+    left.totalCells === right.totalCells &&
+    left.totalTurns === right.totalTurns
+  );
+}
+
+function mergeTail(previous: Loaded, next: TrajectoryView): Loaded {
+  if (!next.turns.length) return EMPTY_LOADED;
+  const tailFirst = next.turns[0].turn;
+  const older = previous.turns.filter((turn) => turn.turn < tailFirst);
+  if (!older.length) return { turns: next.turns, hasOlder: next.hasOlder };
+  return { turns: [...older, ...next.turns], hasOlder: previous.hasOlder };
+}
+
 export function Trajectory({ provider, stamp }: Props) {
-  const [view, setView] = useState<TrajectoryView | null>(null);
+  const [loaded, setLoaded] = useState<Loaded>(EMPTY_LOADED);
+  const [meta, setMeta] = useState(ZERO_META);
   const [loading, setLoading] = useState(true);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [error, setError] = useState(false);
   const [durationMode, setDurationMode] = useState(false);
   const [query, setQuery] = useState("");
   const [collapsedTurns, setCollapsedTurns] = useState<Set<number>>(() => new Set());
   const [collapsedCalls, setCollapsedCalls] = useState<Set<number>>(() => new Set());
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
-  const [anchorKey, setAnchorKey] = useState<string | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewport, setViewport] = useState(600);
+  const [following, setFollowing] = useState(true);
   const ledgerRef = useRef<HTMLDivElement | null>(null);
   const pendingReveal = useRef<number | null>(null);
-  const prependShift = useRef(0);
+  const pendingAnchor = useRef<{ key: string; delta: number } | null>(null);
   const scrollFrame = useRef(0);
   const initialScrolled = useRef(false);
   const followRef = useRef(true);
-  const [following, setFollowing] = useState(true);
+  const followingRef = useRef(true);
+  const lastScrollTop = useRef(0);
+  const olderReq = useRef(false);
+  const tailSig = useRef("");
+  const layoutRef = useRef<VirtualLayout | null>(null);
+  const providerRef = useRef(provider);
+  const loadedRef = useRef(false);
+  const pendingRefresh = useRef(false);
+  const refreshSeq = useRef(0);
+  const tailFetched = useRef(false);
 
   useEffect(() => {
     if (!inTauri()) {
       setLoading(false);
       return;
     }
+    const initial = !loadedRef.current || providerRef.current !== provider;
+    if (initial) {
+      providerRef.current = provider;
+      setLoaded(EMPTY_LOADED);
+      setMeta(ZERO_META);
+      setLoading(true);
+      setLoadingOlder(false);
+      setError(false);
+      setQuery("");
+      setCollapsedTurns(new Set());
+      setCollapsedCalls(new Set());
+      setSelectedIndex(null);
+      initialScrolled.current = false;
+      followRef.current = true;
+      followingRef.current = true;
+      setFollowing(true);
+      olderReq.current = false;
+      tailSig.current = "";
+      pendingReveal.current = null;
+      pendingAnchor.current = null;
+      lastScrollTop.current = 0;
+      pendingRefresh.current = false;
+    }
     let live = true;
-    setError(false);
-    trajectoryGet(provider)
-      .then((next) => {
-        if (!live) return;
-        setView(next);
-        setLoading(false);
-      })
-      .catch(() => {
-        if (!live) return;
-        setError(true);
-        setLoading(false);
-      });
+    let timer = 0;
+    const load = () => {
+      const seq = ++refreshSeq.current;
+      const first = !tailFetched.current;
+      trajectoryGet(provider)
+        .then((next) => {
+          if (!live || seq !== refreshSeq.current) return;
+          loadedRef.current = true;
+          tailFetched.current = true;
+          setMeta((prev) => (sameMeta(prev, next) ? prev : {
+            totalRequests: next.totalRequests,
+            totalCells: next.totalCells,
+            totalTurns: next.totalTurns,
+          }));
+          const sig = JSON.stringify(next.turns);
+          if (first) {
+            tailSig.current = sig;
+            setLoaded({ turns: next.turns, hasOlder: next.hasOlder });
+            setLoading(false);
+            return;
+          }
+          if (sig === tailSig.current) return;
+          tailSig.current = sig;
+          setLoaded((prev) => mergeTail(prev, next));
+        })
+        .catch(() => {
+          if (!live || seq !== refreshSeq.current) return;
+          if (!tailFetched.current) {
+            setError(true);
+            setLoading(false);
+          }
+        });
+    };
+    if (initial) {
+      tailFetched.current = false;
+      load();
+      return () => {
+        live = false;
+      };
+    }
+    timer = window.setTimeout(() => {
+      if (pendingRefresh.current) return;
+      pendingRefresh.current = true;
+      load();
+      window.setTimeout(() => { pendingRefresh.current = false; }, REFRESH_DEBOUNCE_MS);
+    }, REFRESH_DEBOUNCE_MS);
     return () => {
       live = false;
+      window.clearTimeout(timer);
     };
   }, [provider, stamp]);
 
-  const turns = view?.turns ?? EMPTY_TURNS;
+  const turns = loaded.turns;
+  const hasOlder = loaded.hasOlder;
   const cells = useMemo(() => turns.flatMap((turn) => turn.cells), [turns]);
   const normalizedQuery = query.trim().toLowerCase();
   const searchMatches = useMemo(() => {
@@ -666,27 +807,31 @@ export function Trajectory({ provider, stamp }: Props) {
     return list;
   }, [turns, searchMatches, collapsedTurns, collapsedCalls, hiddenToolIds, foldableAssistantIds]);
 
-  const layout = useMemo(() => {
-    const anchored = anchorKey === null ? -1 : items.findIndex((item) => item.key === anchorKey);
-    const startIndex =
-      anchored >= 0 ? anchored : Math.max(0, items.length - PAGE_ITEMS);
+  const layout = useMemo<VirtualLayout>(() => {
     const entries: VirtualEntry[] = [];
+    const byKey = new Map<string, VirtualEntry>();
     let offset = 0;
-    let hiddenCells = 0;
-    for (let i = 0; i < startIndex; i += 1) {
-      if (items[i].kind === "cell") hiddenCells += 1;
+    if (hasOlder) {
+      const entry = { key: LOADER_KEY, item: null, offset, height: LOADER_HEIGHT };
+      entries.push(entry);
+      byKey.set(LOADER_KEY, entry);
+      offset += LOADER_HEIGHT;
     }
-    if (startIndex > 0) {
-      entries.push({ item: null, offset, height: ITEM_HEIGHT.loader });
-      offset += ITEM_HEIGHT.loader;
-    }
-    for (let i = startIndex; i < items.length; i += 1) {
-      const height = ITEM_HEIGHT[items[i].kind];
-      entries.push({ item: items[i], offset, height });
+    let loadedCells = 0;
+    for (const item of items) {
+      const height = ITEM_HEIGHT[item.kind];
+      const entry = { key: item.key, item, offset, height };
+      entries.push(entry);
+      byKey.set(item.key, entry);
       offset += height;
+      if (item.kind === "cell") loadedCells += 1;
     }
-    return { startIndex, hiddenCells, entries, total: offset };
-  }, [items, anchorKey]);
+    return { entries, byKey, total: offset, loadedCells };
+  }, [items, hasOlder]);
+
+  useLayoutEffect(() => {
+    layoutRef.current = layout;
+  }, [layout]);
 
   const [firstVisible, lastVisible] = useMemo(
     () => boundsOf(layout.entries, scrollTop, viewport),
@@ -706,20 +851,72 @@ export function Trajectory({ provider, stamp }: Props) {
     };
   }, []);
 
-  const scrollToBottom = useCallback((smooth = false) => {
+  const scrollToBottom = useCallback(() => {
     const ledger = ledgerRef.current;
     if (!ledger) return;
     const top = Math.max(0, ledger.scrollHeight - ledger.clientHeight);
-    ledger.scrollTo({ top, behavior: smooth ? "smooth" : "auto" });
+    ledger.scrollTo({ top, behavior: "auto" });
     setScrollTop(top);
   }, []);
+
   const resumeFollow = useCallback(() => {
     followRef.current = true;
+    followingRef.current = true;
     setFollowing(true);
-    setAnchorKey(null);
     scrollToBottom();
     window.requestAnimationFrame(() => scrollToBottom());
   }, [scrollToBottom]);
+
+  const loadEarlier = useCallback(() => {
+    if (!inTauri() || olderReq.current || !loaded.hasOlder) return;
+    const first = loaded.turns[0];
+    if (!first) return;
+    olderReq.current = true;
+    setLoadingOlder(true);
+    followRef.current = false;
+    followingRef.current = false;
+    setFollowing(false);
+    const ledger = ledgerRef.current;
+    const current = layoutRef.current;
+    if (ledger && current) {
+      const anchor = current.entries.find(
+        (entry) => entry.item !== null && entry.offset + entry.height > ledger.scrollTop,
+      );
+      if (anchor) {
+        pendingAnchor.current = { key: anchor.key, delta: ledger.scrollTop - anchor.offset };
+      }
+    }
+    trajectoryGet(provider, first.turn)
+      .then((page) => {
+        olderReq.current = false;
+        setLoadingOlder(false);
+        setMeta((prev) => (sameMeta(prev, page) ? prev : {
+          totalRequests: page.totalRequests,
+          totalCells: page.totalCells,
+          totalTurns: page.totalTurns,
+        }));
+        if (!page.turns.length) {
+          pendingAnchor.current = null;
+          setLoaded((prev) => ({ ...prev, hasOlder: false }));
+          return;
+        }
+        setLoaded((prev) => {
+          const prevFirst = prev.turns[0]?.turn ?? Infinity;
+          const older = page.turns.filter((turn) => turn.turn < prevFirst);
+          if (!older.length) {
+            pendingAnchor.current = null;
+            return { ...prev, hasOlder: page.hasOlder };
+          }
+          return { turns: [...older, ...prev.turns], hasOlder: page.hasOlder };
+        });
+      })
+      .catch(() => {
+        olderReq.current = false;
+        pendingAnchor.current = null;
+        setLoadingOlder(false);
+      });
+  }, [provider, loaded.hasOlder, loaded.turns]);
+
   useLayoutEffect(() => {
     if (!turns.length) return;
     if (!initialScrolled.current) {
@@ -728,17 +925,23 @@ export function Trajectory({ provider, stamp }: Props) {
       window.requestAnimationFrame(() => scrollToBottom());
       return;
     }
-    if (followRef.current) scrollToBottom();
+    if (followRef.current && pendingAnchor.current === null) scrollToBottom();
   }, [turns, query, collapsedTurns, collapsedCalls, scrollToBottom]);
 
   useLayoutEffect(() => {
-    if (!prependShift.current) return;
+    const anchor = pendingAnchor.current;
+    if (!anchor) return;
+    pendingAnchor.current = null;
+    const entry = layout.byKey.get(anchor.key);
     const ledger = ledgerRef.current;
-    if (ledger) {
-      ledger.scrollTop += prependShift.current;
-      setScrollTop(ledger.scrollTop);
-    }
-    prependShift.current = 0;
+    if (!entry || !ledger) return;
+    const target = Math.max(0, entry.offset + anchor.delta);
+    ledger.scrollTop = target;
+    lastScrollTop.current = target;
+    followRef.current = false;
+    followingRef.current = false;
+    setFollowing(false);
+    setScrollTop(target);
   }, [layout]);
 
   const allTurnsCollapsed =
@@ -781,20 +984,6 @@ export function Trajectory({ provider, stamp }: Props) {
     });
   }, [allCallsCollapsed, collapsibleAssistantIds]);
 
-  const loadEarlier = useCallback(() => {
-    const startIndex = layout.startIndex;
-    if (startIndex <= 0) return;
-    const newStart = Math.max(0, startIndex - PAGE_ITEMS);
-    let added = 0;
-    for (let i = newStart; i < startIndex; i += 1) added += ITEM_HEIGHT[items[i].kind];
-    const oldOffset = ITEM_HEIGHT.loader;
-    const newOffset = (newStart > 0 ? ITEM_HEIGHT.loader : 0) + added;
-    prependShift.current = newOffset - oldOffset;
-    followRef.current = false;
-    setFollowing(false);
-    setAnchorKey(items[newStart].key);
-  }, [items, layout.startIndex]);
-
   const revealCell = useCallback(
     (cell: TrajectoryCell) => {
       for (const turn of turns) {
@@ -825,6 +1014,7 @@ export function Trajectory({ provider, stamp }: Props) {
         break;
       }
       followRef.current = false;
+      followingRef.current = false;
       setFollowing(false);
       setSelectedIndex(cell.index);
       pendingReveal.current = cell.index;
@@ -835,25 +1025,13 @@ export function Trajectory({ provider, stamp }: Props) {
   useLayoutEffect(() => {
     const index = pendingReveal.current;
     if (index == null) return;
-    const position = items.findIndex(
-      (item) => item.kind === "cell" && item.cell.index === index,
-    );
-    if (position < 0) {
-      pendingReveal.current = null;
-      return;
-    }
-    const needed = Math.min(items.length, items.length - position + 4);
-    if (layout.startIndex > items.length - needed) {
-      setAnchorKey(items[items.length - needed].key);
-      return;
-    }
     pendingReveal.current = null;
-    const entry = layout.entries[position - layout.startIndex + (layout.startIndex > 0 ? 1 : 0)];
+    const entry = layout.byKey.get(`cell-${index}`);
     const ledger = ledgerRef.current;
     if (!entry || !ledger) return;
     const target = Math.max(0, entry.offset - Math.max(0, (ledger.clientHeight - entry.height) / 2));
     ledger.scrollTo({ top: target, behavior: "smooth" });
-  }, [items, layout]);
+  }, [layout]);
 
   const selectedCell = useMemo(
     () => (selectedIndex == null ? null : cells.find((cell) => cell.index === selectedIndex) ?? null),
@@ -861,10 +1039,10 @@ export function Trajectory({ provider, stamp }: Props) {
   );
 
   useEffect(() => {
-    if (selectedIndex != null && view && !cells.some((cell) => cell.index === selectedIndex)) {
+    if (selectedIndex != null && !loading && !cells.some((cell) => cell.index === selectedIndex)) {
       setSelectedIndex(null);
     }
-  }, [cells, selectedIndex, view]);
+  }, [cells, selectedIndex, loading]);
 
   const renderItem = (item: LedgerItem) => {
     if (item.kind === "head") {
@@ -916,6 +1094,7 @@ export function Trajectory({ provider, stamp }: Props) {
           data-selected={selectedIndex === cell.index || undefined}
           data-error={cell.isError || undefined}
           data-running={cell.running || undefined}
+          data-request={cell.request}
           title={rowMeta(cell)}
           onClick={() => setSelectedIndex(cell.index)}
         >
@@ -943,6 +1122,8 @@ export function Trajectory({ provider, stamp }: Props) {
       </div>
     );
   };
+
+  const remainingTurns = Math.max(0, meta.totalTurns - turns.length);
 
   return (
     <div className="traj">
@@ -995,15 +1176,16 @@ export function Trajectory({ provider, stamp }: Props) {
             type="search"
             value={query}
             placeholder="搜索"
+            title="搜索已加载的记录"
             aria-label="搜索轨迹"
-            onChange={(event) => {
-              setAnchorKey(null);
-              setQuery(event.target.value);
-            }}
+            onChange={(event) => setQuery(event.target.value)}
           />
         </div>
-        <span className="traj-count" title="记录保存在本地，不限制条数">
-          本地 {view?.totalCells ?? 0} 条
+        <span
+          className="traj-count"
+          title={`已载入 ${layout.loadedCells} 条，本地共 ${meta.totalCells} 条，记录不限制条数`}
+        >
+          本地 {meta.totalCells} 条
         </span>
       </div>
       <TrajectoryTimeline
@@ -1012,6 +1194,9 @@ export function Trajectory({ provider, stamp }: Props) {
         selectedIndex={selectedIndex}
         searchMatches={searchMatches}
         onSelect={revealCell}
+        hasOlder={hasOlder}
+        loadingOlder={loadingOlder}
+        onLoadEarlier={loadEarlier}
       />
       <div className="traj-ledger-wrap">
         <div
@@ -1019,12 +1204,22 @@ export function Trajectory({ provider, stamp }: Props) {
           ref={ledgerRef}
           onScroll={(event) => {
             const ledger = event.currentTarget;
+            const previousTop = lastScrollTop.current;
+            lastScrollTop.current = ledger.scrollTop;
             const atBottom =
               ledger.scrollHeight - ledger.scrollTop - ledger.clientHeight <= FOLLOW_THRESHOLD;
             followRef.current = atBottom;
-            setFollowing(atBottom);
-            if (!atBottom && anchorKey === null && layout.startIndex > 0) {
-              setAnchorKey(items[layout.startIndex].key);
+            if (followingRef.current !== atBottom) {
+              followingRef.current = atBottom;
+              setFollowing(atBottom);
+            }
+            if (
+              initialScrolled.current &&
+              ledger.scrollTop <= LOAD_EARLIER_THRESHOLD_PX &&
+              ledger.scrollTop < previousTop &&
+              ledger.scrollHeight > ledger.clientHeight + 1
+            ) {
+              loadEarlier();
             }
             cancelAnimationFrame(scrollFrame.current);
             scrollFrame.current = window.requestAnimationFrame(() => setScrollTop(ledger.scrollTop));
@@ -1041,7 +1236,7 @@ export function Trajectory({ provider, stamp }: Props) {
             <div className="traj-virtual" style={{ height: layout.total }}>
               {layout.entries.slice(firstVisible, lastVisible).map((entry) => (
                 <div
-                  key={entry.item ? entry.item.key : "loader"}
+                  key={entry.key}
                   className="traj-vrow"
                   data-kind={entry.item ? entry.item.kind : "loader"}
                   style={{ top: entry.offset, height: entry.height }}
@@ -1049,8 +1244,16 @@ export function Trajectory({ provider, stamp }: Props) {
                   {entry.item ? (
                     renderItem(entry.item)
                   ) : (
-                    <button type="button" className="traj-loader" onClick={loadEarlier}>
-                      加载更早记录（还有 {layout.hiddenCells} 条）
+                    <button
+                      type="button"
+                      className="traj-loader"
+                      disabled={loadingOlder}
+                      aria-busy={loadingOlder || undefined}
+                      onClick={loadEarlier}
+                    >
+                      {loadingOlder
+                        ? "正在加载更早记录…"
+                        : `加载更早记录（还有 ${remainingTurns} 轮）`}
                     </button>
                   )}
                 </div>

@@ -59,6 +59,7 @@ const noModels: ModelInfo[] = [];
 const SIDEBAR_MIN = 132;
 const SIDEBAR_MAX = 320;
 const sidebarKey = "a3switch.sidebar.width";
+const sidebarCollapsedKey = "a3switch.sidebar.collapsed";
 
 function clampSidebar(value: number) {
   return Math.round(Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, value)));
@@ -72,6 +73,14 @@ function readSidebarWidth(): number {
     return Number.isFinite(stored) && stored > 0 ? clampSidebar(stored) : 0;
   } catch {
     return 0;
+  }
+}
+
+function readSidebarCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(sidebarCollapsedKey) === "1";
+  } catch {
+    return false;
   }
 }
 
@@ -137,6 +146,7 @@ export default function App() {
   const [ready, setReady] = useState(demo);
   const [previewTheme, setPreviewTheme] = useState(readPreviewTheme);
   const [sidebarWidth, setSidebarWidth] = useState(readSidebarWidth);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(readSidebarCollapsed);
   const [draggingSidebar, setDraggingSidebar] = useState(false);
   const [pendingTheme, setPendingTheme] = useState<Theme | null>(null);
   const [info, setInfo] = useState<AppInfo | null>(null);
@@ -518,6 +528,18 @@ export default function App() {
     resizerRef.current?.setAttribute("aria-valuenow", String(width));
   }
 
+  const toggleSidebar = useCallback(() => {
+    setSidebarCollapsed((current) => {
+      const next = !current;
+      try {
+        window.localStorage.setItem(sidebarCollapsedKey, next ? "1" : "0");
+      } catch {
+        /* storage may be unavailable in the Tauri window; the state still applies */
+      }
+      return next;
+    });
+  }, []);
+
   function commitSidebar(next: number) {
     const width = clampSidebar(next);
     applySidebarWidth(width);
@@ -525,6 +547,15 @@ export default function App() {
       window.localStorage.setItem(sidebarKey, String(width));
     } catch {
       /* storage may be unavailable in the Tauri window; the width still applies */
+    }
+  }
+
+  function collapseSidebar() {
+    setSidebarCollapsed(true);
+    try {
+      window.localStorage.setItem(sidebarCollapsedKey, "1");
+    } catch {
+      /* storage may be unavailable in the Tauri window; the state still applies */
     }
   }
 
@@ -554,6 +585,11 @@ export default function App() {
     const startWidth = currentSidebarWidth();
     setDraggingSidebar(true);
     const move = (e: PointerEvent) => {
+      // Dragging the divider far to the left collapses the sidebar entirely.
+      if (startWidth + e.clientX - startX <= SIDEBAR_MIN / 2) {
+        applySidebarWidth(SIDEBAR_MIN);
+        return;
+      }
       applySidebarWidth(clampSidebar(startWidth + e.clientX - startX));
     };
     const end = (e: PointerEvent) => {
@@ -561,6 +597,10 @@ export default function App() {
       handle.removeEventListener("pointerup", end);
       handle.removeEventListener("pointercancel", end);
       setDraggingSidebar(false);
+      if (startWidth + e.clientX - startX <= SIDEBAR_MIN / 2) {
+        collapseSidebar();
+        return;
+      }
       commitSidebar(startWidth + e.clientX - startX);
     };
     handle.addEventListener("pointermove", move);
@@ -587,6 +627,7 @@ export default function App() {
       ref={shellRef}
       className="shell"
       data-dragging={draggingSidebar || undefined}
+      data-sidebar-collapsed={sidebarCollapsed || undefined}
     >
       <Sidebar
         key={isSettingsPage(page) ? "settings" : "main"}
@@ -595,6 +636,8 @@ export default function App() {
         onSelect={open}
         onBack={() => open(returnTo.current)}
         demo={demo}
+        collapsed={sidebarCollapsed}
+        onToggleCollapsed={toggleSidebar}
       />
       <div
         ref={resizerRef}

@@ -167,6 +167,92 @@ code {
   background: var(--sidebar);
 }
 
+.sidebar-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0 0 18px;
+}
+
+.sidebar-head .wordmark {
+  margin: 0 0 0 8px;
+}
+
+.sidebar-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  margin-left: auto;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--secondary);
+  transition: background-color var(--motion-fast) var(--motion-ease),
+    color var(--motion-fast) var(--motion-ease);
+}
+.sidebar-toggle:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.shell[data-sidebar-collapsed] {
+  grid-template-columns: 50px minmax(0, 1fr);
+}
+.shell[data-sidebar-collapsed] .sidebar-resizer {
+  display: none;
+}
+.shell[data-sidebar-collapsed] .workspace-scroll {
+  padding-left: 20px;
+}
+
+.sidebar[data-collapsed] {
+  padding-inline: 6px;
+}
+.sidebar[data-collapsed] .sidebar-head {
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.sidebar[data-collapsed] .sidebar-head .wordmark {
+  display: none;
+}
+.sidebar[data-collapsed] .nav-label,
+.sidebar[data-collapsed] .nav-text,
+.sidebar[data-collapsed] .preview-label {
+  display: none;
+}
+.sidebar[data-collapsed] .settings-back {
+  min-width: 28px;
+  justify-content: center;
+  padding: 0;
+}
+.sidebar[data-collapsed] .sidebar-toggle {
+  margin-left: 0;
+}
+.sidebar[data-collapsed] .nav-item {
+  position: relative;
+  justify-content: center;
+  padding: 6px 0;
+  gap: 0;
+}
+.sidebar[data-collapsed] .nav-item .traffic-signal {
+  inset: 0;
+  border-radius: 6px;
+}
+.sidebar[data-collapsed] .nav-group {
+  gap: 3px;
+  padding-top: 5px;
+  border-top: 1px solid var(--line);
+}
+.sidebar[data-collapsed] .sidebar-footer {
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
 .wordmark {
   display: flex;
   align-items: center;
@@ -701,8 +787,8 @@ code {
 }
 
 .nav-item:has(.traffic-signal) {
-  padding-right: 5px;
-  gap: 5px;
+  padding-right: 8px;
+  gap: 8px;
 }
 
 .sidebar-footer {
@@ -1432,7 +1518,7 @@ code {
   }
 
   .sidebar { padding-inline: 7px; }
-  .nav-item:has(.traffic-signal) { padding-inline: 5px; gap: 4px; }
+  .nav-item:has(.traffic-signal) { padding-inline: 6px; gap: 6px; }
   .account-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .model-table th:not(:first-child, :last-child),
   .model-table td:not(:first-child, :last-child) { width: 66px; }
