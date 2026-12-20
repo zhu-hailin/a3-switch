@@ -915,13 +915,17 @@ async fn workbuddy_cloud_switch(
     state: State<'_, AppState>,
     uid: String,
 ) -> Result<relay::workbuddy::CloudAccountsView, String> {
-    let auth = state
+    let target = state
         .workbuddy
         .prepare_cloud_switch(&uid)
         .await
         .map_err(|e| e.to_string())?;
-    if let Err(error) = connect_workbuddy(&state, Some(auth), None).await {
-        state.workbuddy.mark_cloud_error(&uid, &error).await;
+    let generation = target.generation();
+    if let Err(error) = connect_workbuddy_switch(&state, target).await {
+        state
+            .workbuddy
+            .mark_cloud_error_if_generation(&uid, generation, &error)
+            .await;
         return Err(error);
     }
     state.workbuddy.cloud_accounts().await.map_err(|e| e.to_string())
@@ -1017,6 +1021,37 @@ async fn connect_workbuddy(
                         provider.last_checkin_at = None;
                         provider.last_workbuddy_checkin = None;
                     }
+                }
+            })
+            .await?;
+    }
+    let models = state
+        .workbuddy
+        .models(false)
+        .await
+        .map_err(|e| format!("凭据已保存，但验证失败：{e}"))?;
+    Ok(serde_json::json!({ "models": models.len() }))
+}
+
+/// Activate a prepared cloud account through the credential coordinator, then
+/// apply the same provider settings as a regular login. The target is never
+/// revalidated through an isolated client, which could race its token refresh.
+async fn connect_workbuddy_switch(
+    state: &AppState,
+    target: relay::workbuddy::SwitchTarget,
+) -> Result<serde_json::Value, String> {
+    {
+        let mut last_attempt = state.workbuddy_auto_attempt.lock().await;
+        state.workbuddy.store_switch(target).await.map_err(|e| e.to_string())?;
+        *state.workbuddy_resume_error.lock().await = None;
+        *last_attempt = None;
+        state
+            .config
+            .update(|cfg| {
+                if let Some(provider) = cfg.providers.iter_mut().find(|p| p.id == "workbuddy") {
+                    provider.enabled = true;
+                    provider.last_checkin_at = None;
+                    provider.last_workbuddy_checkin = None;
                 }
             })
             .await?;

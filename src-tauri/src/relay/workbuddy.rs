@@ -17,11 +17,12 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 
 use super::{effort::Effort, gateway::ModelInfo, wb_session};
 
@@ -39,10 +40,9 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const LOGIN_PENDING_CODE: i64 = 11217;
 const ACCOUNT_PENDING_CODE: i64 = 12151;
 const RENEW_WINDOW_SECONDS: i64 = 10 * 24 * 60 * 60;
-const RENEW_RETRY_SECONDS: i64 = 3600;
 const CLOUD_USAGE_TTL: Duration = Duration::from_secs(300);
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum WorkBuddyError {
     #[error("未配置 WorkBuddy 凭据：请把 accessToken / refreshToken 填入 {0}。")]
     NotConfigured(String),
@@ -54,6 +54,23 @@ pub enum WorkBuddyError {
     Catalog(String),
     #[error("{0}")]
     Other(String),
+}
+
+impl WorkBuddyError {
+    /// Only a definite refresh-token rejection is final for this token pair.
+    /// A timeout, 5xx, or another temporary failure must remain retryable.
+    fn is_terminal_refresh(&self) -> bool {
+        match self {
+            Self::Http { status, .. } if *status >= 500 || matches!(*status, 408 | 429) => false,
+            Self::Http { body, .. } => {
+                let reason = body.to_ascii_lowercase();
+                ["invalid_grant", "invalid_refresh_token", "refresh token expired", "refresh token revoked",
+                 "refresh token invalid", "刷新令牌已过期", "刷新令牌已撤销", "刷新令牌已失效"]
+                    .iter().any(|hint| reason.contains(hint))
+            }
+            _ => false,
+        }
+    }
 }
 
 // --- credentials -------------------------------------------------------------
@@ -72,7 +89,289 @@ pub struct WorkBuddyAuth {
     pub domain: String,
 }
 
+#[derive(Clone, Debug)]
+struct Credential {
+    auth: WorkBuddyAuth,
+    generation: u64,
+    revision: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct SwitchTarget {
+    uid: String,
+    credential: Credential,
+}
+
+impl SwitchTarget {
+    pub fn generation(&self) -> u64 {
+        self.credential.generation
+    }
+}
+
+impl Default for Credential {
+    fn default() -> Self {
+        Self { auth: WorkBuddyAuth::default(), generation: 0, revision: 0 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RefreshKey {
+    generation: u64,
+    revision: u64,
+    refresh: String,
+}
+
+struct RefreshFlow {
+    result: watch::Sender<Option<Result<Credential, WorkBuddyError>>>,
+}
+
+struct RefreshGuard {
+    state: Arc<Mutex<CredentialState>>,
+    key: RefreshKey,
+    flow: Arc<RefreshFlow>,
+    completed: bool,
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        if self.completed { return; }
+        let flow = self.flow.clone();
+        let key = self.key.clone();
+        let error = || WorkBuddyError::Other("续期任务已停止，请重试。".into());
+        // A panic or abort can unwind the owner before it publishes its result.
+        // Release every waiter and let a later request start a fresh exchange.
+        if let Ok(mut state) = self.state.try_lock() {
+            if Arc::ptr_eq(state.flows.get(&key).unwrap_or(&flow), &flow) {
+                state.flows.remove(&key);
+            }
+            drop(state);
+            flow.result.send_replace(Some(Err(error())));
+        } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let state = self.state.clone();
+            runtime.spawn(async move {
+                let mut state = state.lock().await;
+                if Arc::ptr_eq(state.flows.get(&key).unwrap_or(&flow), &flow) {
+                    state.flows.remove(&key);
+                }
+                drop(state);
+                flow.result.send_replace(Some(Err(error())));
+            });
+        } else {
+            // Even without a runtime to edit the map, never leave subscribers waiting.
+            flow.result.send_replace(Some(Err(error())));
+        }
+    }
+}
+
+impl Drop for RefreshFlow {
+    fn drop(&mut self) {
+        if self.result.borrow().is_none() {
+            let _ = self.result.send_replace(Some(Err(WorkBuddyError::Other("续期任务已停止，请重试。".into()))));
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CredentialState {
+    active: Credential,
+    cloud: CloudAccountsFile,
+    next_generation: u64,
+    next_revision: u64,
+    flows: HashMap<RefreshKey, Arc<RefreshFlow>>,
+    failed_refreshes: HashMap<RefreshKey, WorkBuddyError>,
+    warning: Option<String>,
+}
+
+impl CredentialState {
+    fn seed(active_auth: WorkBuddyAuth, mut cloud: CloudAccountsFile, warning: Option<String>) -> Self {
+        let mut next_generation = 0u64;
+        let mut refresh_generations = HashMap::new();
+        for entry in &mut cloud.accounts {
+            next_generation += 1;
+            let refresh = entry.auth.refresh_token.trim();
+            let generation = if !refresh.is_empty() && refresh != "PASTE_REFRESH_TOKEN" {
+                *refresh_generations.entry(refresh.to_string()).or_insert(next_generation)
+            } else {
+                next_generation
+            };
+            entry.generation = generation;
+            entry.revision = 0;
+        }
+        let mut active = Credential { auth: active_auth, ..Default::default() };
+        if active.auth.is_usable() {
+            let key = account_key(&active.auth);
+            let refresh = active.auth.refresh_token.trim();
+            active.generation = cloud.accounts.iter().find(|entry| {
+                entry.uid == key && entry.auth.refresh_token.trim() == refresh
+            }).map(|entry| entry.generation)
+                .or_else(|| refresh_generations.get(refresh).copied())
+                .unwrap_or_else(|| { next_generation += 1; next_generation });
+            if let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == key) {
+                entry.auth = active.auth.clone();
+                entry.generation = active.generation;
+                entry.revision = active.revision;
+            }
+        }
+        Self {
+            active, cloud, next_generation, next_revision: 0,
+            flows: HashMap::new(), failed_refreshes: HashMap::new(), warning,
+        }
+    }
+
+    fn current(&self, uid: &str) -> Option<Credential> {
+        if self.active.auth.is_usable() && account_key(&self.active.auth) == uid {
+            return Some(self.active.clone());
+        }
+        self.cloud.accounts.iter().find(|entry| entry.uid == uid).map(|entry| Credential {
+            auth: entry.auth.clone(), generation: entry.generation, revision: entry.revision,
+        })
+    }
+
+    fn put(&mut self, uid: &str, credential: &Credential, nickname: Option<&str>, avatar_url: Option<&str>) {
+        self.cloud.upsert(uid, &credential.auth, nickname, avatar_url);
+        let mut seen = false;
+        self.cloud.accounts.retain(|entry| {
+            if entry.uid != uid {
+                return true;
+            }
+            if seen {
+                return false;
+            }
+            seen = true;
+            true
+        });
+        if let Some(entry) = self.cloud.accounts.iter_mut().find(|entry| entry.uid == uid) {
+            entry.generation = credential.generation;
+            entry.revision = credential.revision;
+        }
+    }
+
+    fn matches(&self, credential: &Credential, observed: &Credential) -> bool {
+        credential.generation == observed.generation
+            && credential.revision == observed.revision
+            && credential.auth.refresh_token.trim() == observed.auth.refresh_token.trim()
+    }
+
+    fn same_session(&self, uid: &str, observed: &Credential) -> bool {
+        self.current(uid).is_some_and(|current| self.matches(&current, observed))
+    }
+
+    fn has_lineage(&self, observed: &Credential) -> bool {
+        self.matches(&self.active, observed)
+            || self.cloud.accounts.iter().any(|entry| {
+                entry.generation == observed.generation
+                    && entry.revision == observed.revision
+                    && entry.auth.refresh_token.trim() == observed.auth.refresh_token.trim()
+            })
+    }
+
+    fn install_login(&mut self, uid: &str, auth: WorkBuddyAuth, nickname: Option<&str>, avatar_url: Option<&str>, activate: bool) -> (Credential, bool) {
+        let active_was_usable = self.active.auth.is_usable();
+        let previous_active = self.active.clone();
+        let old_uid = account_key(&previous_active.auth);
+        self.next_generation += 1;
+        self.next_revision += 1;
+        let active = activate || (previous_active.auth.is_usable() && old_uid == uid);
+        let credential = Credential {
+            auth, generation: self.next_generation, revision: self.next_revision,
+        };
+        self.put(uid, &credential, nickname, avatar_url);
+        if active && active_was_usable && old_uid != uid {
+            self.put(&old_uid, &previous_active, None, None);
+        }
+        if active {
+            self.active = credential.clone();
+            self.cloud.active_uid = Some(uid.to_string());
+        }
+        (credential, active)
+    }
+
+    fn activate(&mut self, uid: &str, generation: u64) -> Option<Credential> {
+        let credential = self.current(uid)?;
+        if credential.generation != generation || !credential.auth.is_usable() { return None; }
+        let previous = self.active.clone();
+        let old_uid = account_key(&previous.auth);
+        if previous.auth.is_usable() && old_uid != uid {
+            self.put(&old_uid, &previous, None, None);
+        }
+        self.active = credential.clone();
+        self.cloud.active_uid = Some(uid.to_string());
+        Some(credential)
+    }
+
+    fn commit_rotation(&mut self, uid: &str, observed: &Credential, auth: WorkBuddyAuth) -> Option<(Credential, bool)> {
+        if uid.trim().is_empty() || !self.has_lineage(observed) {
+            return None;
+        }
+        self.next_revision += 1;
+        let revision = self.next_revision;
+        let mut next = Credential { auth: auth.clone(), generation: observed.generation, revision };
+        next.auth.uid = self.current(uid).map(|c| c.auth.uid).unwrap_or(auth.uid);
+        let rotated_into = |mut credential: Credential| {
+            // Mirrored rows can have different UIDs while sharing a token lineage.
+            credential.auth.access_token = auth.access_token.clone();
+            credential.auth.refresh_token = auth.refresh_token.clone();
+            if !auth.domain.trim().is_empty() {
+                credential.auth.domain = auth.domain.clone();
+            }
+            credential.revision = revision;
+            credential
+        };
+        let mut active_changed = false;
+        if self.matches(&self.active, observed) {
+            let mut active = rotated_into(self.active.clone());
+            // Token refresh may follow a different UID alias, but never relabel
+            // the active account to the caller's UID.
+            active.auth.uid = self.active.auth.uid.clone();
+            self.active = active;
+            active_changed = true;
+        }
+        for entry in &mut self.cloud.accounts {
+            if entry.generation == observed.generation
+                && entry.revision == observed.revision
+                && entry.auth.refresh_token.trim() == observed.auth.refresh_token.trim()
+            {
+                let mirror = Credential {
+                    auth: entry.auth.clone(),
+                    generation: entry.generation,
+                    revision: entry.revision,
+                };
+                entry.auth = rotated_into(mirror).auth;
+                entry.revision = revision;
+                entry.last_error = None;
+                entry.retry_after = None;
+            }
+        }
+        Some((next, active_changed))
+    }
+
+    fn record_failure(&mut self, _uid: &str, observed: &Credential, message: String, retry_after: i64) {
+        if !self.has_lineage(observed) {
+            return;
+        }
+        for entry in self.cloud.accounts.iter_mut().filter(|entry| {
+            entry.generation == observed.generation
+                && entry.revision == observed.revision
+                && entry.auth.refresh_token.trim() == observed.auth.refresh_token.trim()
+        }) {
+            entry.last_error = Some(message.clone());
+            entry.retry_after = Some(retry_after);
+        }
+    }
+}
+
 impl WorkBuddyAuth {
+    // Identify only the stale primary that failed to save, never a later login.
+    fn session_id(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for part in [&self.uid, &self.enterprise_id, &self.domain, &self.access_token, &self.refresh_token] {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part.as_bytes());
+        }
+        format!("{:x}", hash.finalize())
+    }
+
     fn is_usable(&self) -> bool {
         !self.access_token.trim().is_empty() && self.access_token != "PASTE_ACCESS_TOKEN"
     }
@@ -114,6 +413,10 @@ struct CloudAccount {
     auth: WorkBuddyAuth,
     last_error: Option<String>,
     retry_after: Option<i64>,
+    #[serde(skip)]
+    generation: u64,
+    #[serde(skip)]
+    revision: u64,
 }
 
 impl Default for CloudAccount {
@@ -127,6 +430,8 @@ impl Default for CloudAccount {
             auth: WorkBuddyAuth::default(),
             last_error: None,
             retry_after: None,
+            generation: 0,
+            revision: 0,
         }
     }
 }
@@ -140,6 +445,8 @@ fn default_auto_renew() -> bool {
 struct CloudAccountsFile {
     version: u32,
     active_uid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stale_primary: Option<String>,
     #[serde(default = "default_auto_renew")]
     auto_renew: bool,
     accounts: Vec<CloudAccount>,
@@ -150,6 +457,7 @@ impl Default for CloudAccountsFile {
         Self {
             version: 1,
             active_uid: None,
+            stale_primary: None,
             auto_renew: true,
             accounts: Vec::new(),
         }
@@ -189,6 +497,8 @@ impl CloudAccountsFile {
                 auth: auth.clone(),
                 last_error: None,
                 retry_after: None,
+                generation: 0,
+                revision: 0,
             });
         }
     }
@@ -514,14 +824,12 @@ pub fn normalize(mut body: Value) -> Value {
 // --- client ------------------------------------------------------------------
 
 pub struct WorkBuddy {
-    auth: Mutex<WorkBuddyAuth>,
+    state: Arc<Mutex<CredentialState>>,
     account: tokio::sync::RwLock<()>,
     path: PathBuf,
     encrypted: bool,
-    warning: Mutex<Option<String>>,
     previous: Option<PathBuf>,
     cloud_path: PathBuf,
-    cloud: Mutex<CloudAccountsFile>,
     cloud_usage_cache: Mutex<HashMap<String, CachedCloudUsage>>,
     http: reqwest::Client,
     version: String,
@@ -534,11 +842,12 @@ impl WorkBuddy {
     pub(super) fn unconfigured_for_test() -> Self {
         Self {
             account: tokio::sync::RwLock::new(()),
-            auth: Mutex::new(WorkBuddyAuth::default()),
+            state: Arc::new(Mutex::new(CredentialState::seed(
+                WorkBuddyAuth::default(), CloudAccountsFile::default(), None,
+            ))),
             path: PathBuf::new(),
-            encrypted: false, warning: Mutex::new(None), previous: None,
+            encrypted: false, previous: None,
             cloud_path: PathBuf::new(),
-            cloud: Mutex::new(CloudAccountsFile::default()),
             cloud_usage_cache: Mutex::new(HashMap::new()),
             http: reqwest::Client::new(),
             version: DEFAULT_VERSION.into(),
@@ -559,7 +868,7 @@ impl WorkBuddy {
         let managed = path == config_dir.join(AUTH_FILE_NAME);
         let previous = config_dir.parent().map(|p| p.join("com.a3switch.desktop.local").join(AUTH_FILE_NAME))
             .filter(|p| managed && p != &path);
-        let (auth, protected, mut warning) = if path.exists() {
+        let (mut auth, protected, mut warning) = if path.exists() {
             match wb_session::load(&path) {
                 Ok((auth, protected)) => (auth, protected, None),
                 Err(e) => (WorkBuddyAuth::default(), false, Some(e)),
@@ -573,7 +882,7 @@ impl WorkBuddy {
         }
         let cloud_path = config_dir.join(CLOUD_ACCOUNTS_FILE);
         let mut cloud_loaded = true;
-        let cloud = if cloud_path.exists() {
+        let mut cloud = if cloud_path.exists() {
             match wb_session::load_json::<CloudAccountsFile>(&cloud_path) {
                 Ok((file, _)) => file,
                 Err(error) => {
@@ -587,16 +896,37 @@ impl WorkBuddy {
         } else {
             CloudAccountsFile::default()
         };
+        // Recover before seed() mirrors the primary back into the account pool.
+        if auth.is_usable() && cloud.stale_primary.is_some() {
+            let key = account_key(&auth);
+            if cloud.stale_primary.take() == Some(auth.session_id())
+                && cloud.active_uid.as_deref() == Some(key.as_str())
+            {
+                if let Some(saved) = cloud.accounts.iter().find(|row| {
+                    row.uid == key && row.auth.uid == auth.uid
+                        && row.auth.enterprise_id == auth.enterprise_id
+                        && row.auth.is_usable() && !row.auth.refresh_token.trim().is_empty()
+                }) {
+                    let stale = auth.session_id();
+                    auth = saved.auth.clone();
+                    if let Err(error) = wb_session::save(&path, &auth, encrypted) {
+                        cloud.stale_primary = Some(stale);
+                        warning = Some(error);
+                    }
+                }
+            }
+        }
         let version = std::env::var("WB_CLIENT_VERSION")
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| DEFAULT_VERSION.to_string());
+        let state = CredentialState::seed(auth, cloud, warning);
         let client = Self {
             account: tokio::sync::RwLock::new(()),
-            auth: Mutex::new(auth),
-            path, encrypted, previous, warning: Mutex::new(warning),
-            cloud_path, cloud: Mutex::new(cloud),
+            state: Arc::new(Mutex::new(state)),
+            path, encrypted, previous,
+            cloud_path,
             cloud_usage_cache: Mutex::new(HashMap::new()),
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(30))
@@ -612,23 +942,18 @@ impl WorkBuddy {
     }
 
     fn sync_active_cloud_account_on_startup(&self) {
-        let Ok(mut cloud) = self.cloud.try_lock() else { return };
-        let auth = match self.auth.try_lock() {
-            Ok(auth) => auth.clone(),
-            Err(_) => return,
-        };
-        if !auth.is_usable() {
+        let Ok(mut state) = self.state.try_lock() else { return };
+        if !state.active.auth.is_usable() {
             return;
         }
-        let key = account_key(&auth);
-        cloud.upsert(&key, &auth, None, None);
-        cloud.active_uid = Some(key);
-        if let Err(error) = self.write_cloud(&cloud) {
+        let key = account_key(&state.active.auth);
+        let active = state.active.clone();
+        state.put(&key, &active, None, None);
+        state.cloud.active_uid = Some(key);
+        if let Err(error) = self.write_cloud(&state.cloud) {
             // Keep the loaded credential usable; surface the vault problem on next store.
-            if let Ok(mut warning) = self.warning.try_lock() {
-                if warning.is_none() {
-                    *warning = Some(error);
-                }
+            if state.warning.is_none() {
+                state.warning = Some(error);
             }
         }
     }
@@ -648,7 +973,6 @@ impl WorkBuddy {
     /// A3Switch session, so a network error never switches accounts.
     pub async fn authorize(&self) -> Result<(), WorkBuddyError> {
         if self.configured().await {
-            self.models(true).await?;
             return Ok(());
         }
         if let Some(warning) = self.warning().await {
@@ -663,7 +987,7 @@ impl WorkBuddy {
 
     pub fn encrypted(&self) -> bool { self.encrypted }
 
-    pub async fn warning(&self) -> Option<String> { self.warning.lock().await.clone() }
+    pub async fn warning(&self) -> Option<String> { self.state.lock().await.warning.clone() }
 
     /// Headers shared by the WorkBuddy web-login endpoints.
     fn login_headers(
@@ -892,27 +1216,63 @@ impl WorkBuddy {
         }
     }
 
-    /// Add or update an account in the cloud vault without touching the active login.
+    /// Save a fresh login without switching accounts. A login for the active UID replaces its session.
     pub async fn add_cloud_account(&self, login: &LoginResult) -> Result<(), WorkBuddyError> {
         let key = account_key(&login.auth);
-        let mut cloud = self.cloud.lock().await;
-        cloud.upsert(&key, &login.auth, Some(&login.nickname), Some(&login.avatar_url));
-        self.write_cloud(&cloud).map_err(WorkBuddyError::Other)?;
-        drop(cloud);
+        let _switch = self.account.write().await;
+        let mut state = self.state.lock().await;
+        let active_was_usable = state.active.auth.is_usable();
+        let was_current_session = active_was_usable && account_key(&state.active.auth) == key;
+        let existing = state.cloud.accounts.iter().find(|entry| entry.uid == key)
+            .map(|entry| Credential { auth: entry.auth.clone(), generation: entry.generation, revision: entry.revision })
+            .unwrap_or_default();
+        let newly_issued = existing.auth.refresh_token.trim() != login.auth.refresh_token.trim();
+        if was_current_session {
+            let same_pair = existing.revision > 0 && existing.auth.access_token == login.auth.access_token
+                && existing.auth.refresh_token.trim() == login.auth.refresh_token.trim();
+            let credential = if same_pair {
+                existing
+            } else {
+                state.install_login(&key, login.auth.clone(), Some(&login.nickname), Some(&login.avatar_url), true).0
+            };
+            if !self.path.as_os_str().is_empty() {
+                if let Err(error) = wb_session::save(&self.path, &credential.auth, self.encrypted) {
+                    state.warning = Some(error);
+                }
+            }
+        } else if newly_issued || !existing.auth.is_usable() {
+            state.install_login(
+                &key, login.auth.clone(), Some(&login.nickname), Some(&login.avatar_url), false,
+            );
+        } else {
+            // Reopening or replaying the same saved session must not replace an
+            // anonymous or newer token pair, or discard its revision.
+            if let Some(entry) = state.cloud.accounts.iter_mut().find(|entry| entry.uid == key) {
+                entry.nickname = login.nickname.clone();
+                entry.avatar_url = login.avatar_url.clone();
+            }
+        }
+        let cloud_error = self.write_cloud(&state.cloud).err();
+        if cloud_error.is_some() { state.warning = cloud_error; }
+        drop(state);
+        if was_current_session {
+            self.models.lock().await.take();
+        }
         self.invalidate_cloud_usage(&key).await;
         Ok(())
     }
 
     pub async fn cloud_accounts(&self) -> Result<CloudAccountsView, WorkBuddyError> {
-        let live = self.auth.lock().await.clone();
-        let live_uid = if live.is_usable() { Some(account_key(&live)) } else { None };
-        let cloud = self.cloud.lock().await.clone();
-        let active_uid = live_uid.clone().or(cloud.active_uid);
+        let state = self.state.lock().await;
+        let live = &state.active.auth;
+        let live_uid = if live.is_usable() { Some(account_key(live)) } else { None };
+        let cloud = &state.cloud;
+        let active_uid = live_uid.clone().or_else(|| cloud.active_uid.clone());
         let mut accounts = Vec::with_capacity(cloud.accounts.len() + 1);
         let mut saw_live = false;
         for entry in &cloud.accounts {
             let is_active = live_uid.as_deref() == Some(entry.uid.as_str());
-            let auth = if is_active { &live } else { &entry.auth };
+            let auth = if is_active { live } else { &entry.auth };
             if is_active {
                 saw_live = true;
             }
@@ -958,21 +1318,11 @@ impl WorkBuddy {
         Ok(CloudAccountsView { active_uid, auto_renew: cloud.auto_renew, accounts })
     }
 
-    async fn probe_active_config(&self) -> Result<(), WorkBuddyError> {
-        let response = self.get("/v3/config").await?;
-        let status = response.status().as_u16();
-        if status >= 400 {
-            return Err(WorkBuddyError::Catalog(format!("HTTP {status}")));
-        }
-        Ok(())
-    }
-
-    async fn probe_cloud_auth(&self, auth: &WorkBuddyAuth) -> Result<WorkBuddyAuth, WorkBuddyError> {
-        let url = format!("{}{}", self.chat_base_for(auth), "/v3/config");
+    async fn probe_cloud_auth(&self, uid: &str, observed: &Credential) -> Result<(Credential, reqwest::Response), WorkBuddyError> {
         let client = self.http.clone();
         let send = |auth: &WorkBuddyAuth| {
             let client = client.clone();
-            let url = url.clone();
+            let url = format!("{}/v3/config", self.chat_base_for(auth));
             let headers = self.headers_for(auth);
             async move {
                 let mut request = client.get(&url).timeout(Duration::from_secs(15));
@@ -985,12 +1335,15 @@ impl WorkBuddy {
                     .map_err(|e| WorkBuddyError::Transport(e.to_string()))
             }
         };
-        let mut current = auth.clone();
-        let mut response = send(&current).await?;
+        let mut verified = observed.clone();
+        let mut response = send(&observed.auth).await?;
         let mut status = response.status().as_u16();
         if status == 401 || status == 403 {
-            current = self.refresh_auth(&current).await?;
-            response = send(&current).await?;
+            verified = self.rotate_if_needed(uid, observed).await?;
+            if verified.generation != observed.generation {
+                return Err(WorkBuddyError::Other("账号登录已更新，请重试。".into()));
+            }
+            response = send(&verified.auth).await?;
             status = response.status().as_u16();
         }
         if status >= 400 {
@@ -999,12 +1352,12 @@ impl WorkBuddy {
             }
             return Err(WorkBuddyError::Catalog(format!("HTTP {status}")));
         }
-        Ok(current)
+        Ok((verified, response))
     }
 
     fn status_message(error: &WorkBuddyError) -> String {
         match error {
-            WorkBuddyError::Http { status: 401 | 403, .. } => {
+            WorkBuddyError::Http { .. } if error.is_terminal_refresh() => {
                 "账号授权已失效，请重新登录。".to_string()
             }
             WorkBuddyError::Http { status, .. } => {
@@ -1019,86 +1372,46 @@ impl WorkBuddy {
     /// refresh. A successful probe clears the error left by an earlier
     /// failure; a failed probe records the current reason.
     pub async fn refresh_cloud_status(&self) -> Result<CloudAccountsView, WorkBuddyError> {
-        let live = self.auth.lock().await.clone();
-        let live_uid = if live.is_usable() { Some(account_key(&live)) } else { None };
-        let cloud = self.cloud.lock().await.clone();
-        let mut targets: Vec<(String, WorkBuddyAuth, bool)> = cloud
-            .accounts
-            .iter()
-            .map(|entry| {
-                let active = live_uid.as_deref() == Some(entry.uid.as_str());
-                let auth = if active { live.clone() } else { entry.auth.clone() };
-                (entry.uid.clone(), auth, active)
-            })
-            .collect();
-        if let Some(uid) = &live_uid {
-            if !targets.iter().any(|(existing, _, _)| existing == uid) {
-                targets.push((uid.clone(), live.clone(), true));
-            }
-        }
+        let (_, targets) = self.cloud_targets().await;
         let results = futures_util::future::join_all(targets.into_iter().map(
-            |(uid, auth, active)| async move {
+            |(uid, observed, _active)| async move {
                 let outcome = tokio::time::timeout(Duration::from_secs(20), async {
-                    if active {
-                        self.probe_active_config().await.map(|_| None)
-                    } else {
-                        self.probe_cloud_auth(&auth).await.map(Some)
-                    }
+                    self.probe_cloud_auth(&uid, &observed).await.map(|(credential, _)| credential)
                 })
                 .await
                 .unwrap_or_else(|_| Err(WorkBuddyError::Other("连接检查超时。".into())));
-                (uid, auth, active, outcome)
+                (uid, observed, outcome)
             },
         ))
         .await;
-        let live_now = self.auth.lock().await.clone();
         let now = chrono::Utc::now().timestamp();
         {
-            let mut cloud = self.cloud.lock().await;
+            let mut state = self.state.lock().await;
             let mut changed = false;
-            for (uid, original, active, outcome) in results {
-                let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == uid) else {
+            for (uid, observed, outcome) in results {
+                if !state.same_session(&uid, &observed) {
+                    continue;
+                }
+                let Some(entry) = state.cloud.accounts.iter_mut().find(|entry| entry.uid == uid) else {
                     continue;
                 };
-                let before = (
-                    entry.auth.access_token.clone(),
-                    entry.auth.refresh_token.clone(),
-                    entry.last_error.clone(),
-                    entry.retry_after,
-                );
-                if active && live_now.is_usable() && account_key(&live_now) == uid {
-                    entry.auth = live_now.clone();
-                }
+                let before = (entry.last_error.clone(), entry.retry_after);
                 match outcome {
-                    Ok(Some(next)) => {
-                        if !active
-                            && entry.auth.access_token == original.access_token
-                            && entry.auth.refresh_token == original.refresh_token
-                        {
-                            entry.auth = next;
+                    Ok(next) => {
+                        if next.revision == observed.revision {
+                            entry.last_error = None;
+                            entry.retry_after = None;
                         }
-                        entry.last_error = None;
-                        entry.retry_after = None;
-                    }
-                    Ok(None) => {
-                        entry.last_error = None;
-                        entry.retry_after = None;
                     }
                     Err(error) => {
                         entry.last_error = Some(Self::status_message(&error));
                         entry.retry_after = Some(now + 600);
                     }
                 }
-                changed |= before
-                    != (
-                        entry.auth.access_token.clone(),
-                        entry.auth.refresh_token.clone(),
-                        entry.last_error.clone(),
-                        entry.retry_after,
-                    );
+                changed |= before != (entry.last_error.clone(), entry.retry_after);
             }
             if changed {
-                let _ = self.write_cloud(&cloud);
+                let _ = self.write_cloud(&state.cloud);
             }
         }
         self.cloud_accounts().await
@@ -1114,39 +1427,45 @@ impl WorkBuddy {
         let uid = uid.trim();
         let alias: String = name.trim().chars().take(32).collect();
         {
-            let mut cloud = self.cloud.lock().await;
+            let mut state = self.state.lock().await;
+            let cloud = &mut state.cloud;
             let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == uid) else {
                 return Err(WorkBuddyError::Other("找不到该账号。".into()));
             };
             entry.alias = alias;
-            self.write_cloud(&cloud).map_err(WorkBuddyError::Other)?;
+            self.write_cloud(cloud).map_err(WorkBuddyError::Other)?;
         }
         self.cloud_accounts().await
     }
 
     pub async fn set_cloud_auto_renew(&self, enabled: bool) -> Result<CloudAccountsView, WorkBuddyError> {
         {
-            let mut cloud = self.cloud.lock().await;
-            cloud.auto_renew = enabled;
-            self.write_cloud(&cloud).map_err(WorkBuddyError::Other)?;
+            let mut state = self.state.lock().await;
+            state.cloud.auto_renew = enabled;
+            self.write_cloud(&state.cloud).map_err(WorkBuddyError::Other)?;
         }
         self.cloud_accounts().await
     }
 
-    async fn cloud_targets(&self) -> (Option<String>, Vec<(String, WorkBuddyAuth, bool)>) {
-        let live = self.auth.lock().await.clone();
-        let live_uid = if live.is_usable() { Some(account_key(&live)) } else { None };
-        let cloud = self.cloud.lock().await.clone();
-        let mut targets: Vec<(String, WorkBuddyAuth, bool)> = cloud
+    async fn cloud_targets(&self) -> (Option<String>, Vec<(String, Credential, bool)>) {
+        let state = self.state.lock().await;
+        let live = state.active.clone();
+        let live_uid = if live.auth.is_usable() { Some(account_key(&live.auth)) } else { None };
+        let cloud = &state.cloud;
+        let mut targets: Vec<(String, Credential, bool)> = cloud
             .accounts
             .iter()
             .filter_map(|entry| {
                 let active = live_uid.as_deref() == Some(entry.uid.as_str());
-                let auth = if active { live.clone() } else { entry.auth.clone() };
-                if !auth.is_usable() {
+                let credential = if active {
+                    live.clone()
+                } else {
+                    Credential { auth: entry.auth.clone(), generation: entry.generation, revision: entry.revision }
+                };
+                if !credential.auth.is_usable() {
                     return None;
                 }
-                Some((entry.uid.clone(), auth, active))
+                Some((entry.uid.clone(), credential, active))
             })
             .collect();
         if let Some(uid) = &live_uid {
@@ -1227,13 +1546,9 @@ impl WorkBuddy {
 
     pub async fn cloud_checkin_all(&self) -> CloudCheckinReport {
         let (active_uid, targets) = self.cloud_targets().await;
-        let work = targets.into_iter().map(|(uid, auth, active)| async move {
+        let work = targets.into_iter().map(|(uid, credential, _)| async move {
             let result = tokio::time::timeout(Duration::from_secs(20), async {
-                if active {
-                    self.claim_checkin().await
-                } else {
-                    self.cloud_checkin_for(&uid, &auth).await
-                }
+                self.cloud_checkin_for(&uid, &credential).await
             })
             .await;
             let result = match result {
@@ -1264,33 +1579,21 @@ impl WorkBuddy {
     async fn cloud_checkin_for(
         &self,
         uid: &str,
-        auth: &WorkBuddyAuth,
+        credential: &Credential,
     ) -> Result<CheckinOutcome, WorkBuddyError> {
         let payload = self
-            .cloud_billing_for(uid, auth, "/billing/meter/daily-checkin")
+            .cloud_billing_for(uid, credential, "/billing/meter/daily-checkin")
             .await?;
         CheckinOutcome::from_payload(&payload)
-    }
-
-    async fn replace_cloud_auth(&self, uid: &str, previous: &WorkBuddyAuth, next: &WorkBuddyAuth) {
-        let mut cloud = self.cloud.lock().await;
-        if let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == uid) {
-            if entry.auth.refresh_token == previous.refresh_token {
-                entry.auth = next.clone();
-                entry.last_error = None;
-                entry.retry_after = None;
-                let _ = self.write_cloud(&cloud);
-            }
-        }
     }
 
     async fn cloud_billing_for(
         &self,
         uid: &str,
-        auth: &WorkBuddyAuth,
+        credential: &Credential,
         path: &str,
     ) -> Result<Value, WorkBuddyError> {
-        let url = format!("{}{}", self.chat_base_for(auth), path);
+        let url = format!("{}{}", self.chat_base_for(&credential.auth), path);
         let attempt = |auth: &WorkBuddyAuth| {
             let client = self.http.clone();
             let url = url.clone();
@@ -1303,14 +1606,13 @@ impl WorkBuddy {
                 request.json(&json!({})).send().await
             }
         };
-        let response = attempt(auth)
+        let response = attempt(&credential.auth)
             .await
             .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
         let status = response.status().as_u16();
         let response = if status == 401 || status == 403 {
-            let next = self.refresh_auth(auth).await?;
-            self.replace_cloud_auth(uid, auth, &next).await;
-            attempt(&next)
+            let next = self.rotate_if_needed(uid, credential).await?;
+            attempt(&next.auth)
                 .await
                 .map_err(|e| WorkBuddyError::Transport(e.to_string()))?
         } else {
@@ -1332,92 +1634,120 @@ impl WorkBuddy {
     async fn cloud_usage_for(
         &self,
         uid: &str,
-        auth: &WorkBuddyAuth,
+        credential: &Credential,
         active: bool,
     ) -> Result<CreditSummary, WorkBuddyError> {
-        if active {
-            return self.usage().await;
-        }
+        let _ = active;
         let payload = self
-            .cloud_billing_for(uid, auth, "/billing/meter/get-user-resource-summary")
+            .cloud_billing_for(uid, credential, "/billing/meter/get-user-resource-summary")
             .await?;
         credit_summary(&payload)
             .ok_or_else(|| WorkBuddyError::Other("暂时无法读取 WorkBuddy 积分。".into()))
     }
 
-    /// Flush the active login into the vault, then return the selected account's
-    /// credential after refreshing it if needed. The caller still validates and
-    /// installs it through `store_auth`, so a failed switch leaves the active login intact.
-    pub async fn prepare_cloud_switch(&self, uid: &str) -> Result<WorkBuddyAuth, WorkBuddyError> {
+    /// Return a revision-bound target so a delayed switch can never reinstall
+    /// an older pair after another task rotated or replaced it.
+    pub async fn prepare_cloud_switch(&self, uid: &str) -> Result<SwitchTarget, WorkBuddyError> {
         let uid = uid.trim();
         if uid.is_empty() {
             return Err(WorkBuddyError::Other("账号标识不能为空。".into()));
         }
-        let current = self.auth.lock().await.clone();
-        let target = {
-            let mut cloud = self.cloud.lock().await;
-            if current.is_usable() {
-                let current_key = account_key(&current);
-                cloud.upsert(&current_key, &current, None, None);
-            }
-            let target = cloud
-                .accounts
-                .iter()
-                .find(|entry| entry.uid == uid)
-                .cloned()
-                .ok_or_else(|| WorkBuddyError::Other("找不到该账号，请重新登录后再切换。".into()))?;
-            self.write_cloud(&cloud).map_err(WorkBuddyError::Other)?;
-            target
-        };
-        let mut auth = target.auth;
-        if !auth.is_usable()
-            || auth.refresh_token.trim().is_empty()
-            || auth.refresh_token == "PASTE_REFRESH_TOKEN"
+        let credential = self.state.lock().await.current(uid)
+            .ok_or_else(|| WorkBuddyError::Other("找不到该账号，请重新登录后再切换。".into()))?;
+        let has_refresh = !credential.auth.refresh_token.trim().is_empty()
+            && credential.auth.refresh_token != "PASTE_REFRESH_TOKEN";
+        if !credential.auth.is_usable()
+            || !has_refresh
         {
             let message = "该账号授权不完整，请重新登录。";
-            self.mark_cloud_error(uid, message).await;
+            self.mark_cloud_error_for(uid, &credential, message).await;
             return Err(WorkBuddyError::Other(message.into()));
         }
-        if renew_due(&auth.access_token, chrono::Utc::now().timestamp()) {
-            match self.refresh_auth(&auth).await {
-                Ok(next) => {
-                    auth = next;
-                    let mut cloud = self.cloud.lock().await;
-                    if let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == uid) {
-                        entry.auth = auth.clone();
-                        entry.last_error = None;
-                        entry.retry_after = None;
-                    }
-                    self.write_cloud(&cloud).map_err(WorkBuddyError::Other)?;
-                }
-                Err(error) => {
-                    let message = format!("账号授权已失效，请重新登录：{error}");
-                    self.mark_cloud_error(uid, &message).await;
-                    return Err(WorkBuddyError::Other(message));
-                }
+        Ok(SwitchTarget { uid: uid.to_string(), credential })
+    }
+
+    /// Validate the prepared login separately, then activate that exact session.
+    /// A concurrent rotation either becomes the target or makes this switch wait
+    /// for the user to retry; a freshly signed-in or removed account is not replaced.
+    pub async fn store_switch(&self, target: SwitchTarget) -> Result<(), WorkBuddyError> {
+        let observed = self.credential(Some(&target.uid)).await
+            .filter(|c| c.generation == target.generation())
+            .ok_or_else(|| WorkBuddyError::Other("账号登录已更新，请重新切换。".into()))?;
+        let (verified, response) = self.probe_cloud_auth(&target.uid, &observed).await?;
+        let models = Self::read_catalog(response, verified.auth.global()).await?;
+        let _switch = self.account.write().await;
+        let mut cache = self.models.lock().await;
+        let mut state = self.state.lock().await;
+        let Some(credential) = state.current(&target.uid) else {
+            return Err(WorkBuddyError::Other("账号已移除，请重新切换。".into()));
+        };
+        if !state.matches(&credential, &verified) {
+            return Err(WorkBuddyError::Other("账号登录已更新，请重新切换。".into()));
+        }
+        let previous = state.active.clone();
+        let previous_uid = account_key(&previous.auth);
+        if previous.auth.is_usable() && previous_uid == target.uid {
+            *cache = Some(models);
+            return Ok(());
+        }
+        let previous_cloud = state.cloud.clone();
+        let Some(active) = state.activate(&target.uid, credential.generation) else {
+            return Err(WorkBuddyError::Other("账号状态已更新，请重新切换。".into()));
+        };
+        state.cloud.stale_primary = None;
+        if !self.path.as_os_str().is_empty() {
+            if let Err(error) = wb_session::save(&self.path, &active.auth, self.encrypted) {
+                state.active = previous.clone();
+                state.cloud = previous_cloud;
+                return Err(WorkBuddyError::Other(error));
             }
         }
-        Ok(auth)
+        if let Err(error) = self.write_cloud(&state.cloud) {
+            state.active = previous;
+            state.cloud = previous_cloud;
+            if !self.path.as_os_str().is_empty() {
+                let _ = wb_session::save(&self.path, &state.active.auth, self.encrypted);
+            }
+            return Err(WorkBuddyError::Other(error));
+        }
+        state.warning = None;
+        drop(state);
+        *cache = Some(models);
+        Ok(())
     }
 
     pub async fn mark_cloud_error(&self, uid: &str, message: &str) {
-        let mut cloud = self.cloud.lock().await;
-        if let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == uid.trim()) {
-            entry.last_error = Some(message.to_string());
-            entry.retry_after = Some(chrono::Utc::now().timestamp() + 600);
-            let _ = self.write_cloud(&cloud);
+        let observed = self.state.lock().await.current(uid.trim());
+        if let Some(observed) = observed {
+            self.mark_cloud_error_for(uid.trim(), &observed, message).await;
         }
+    }
+
+    pub async fn mark_cloud_error_if_generation(&self, uid: &str, generation: u64, message: &str) {
+        let uid = uid.trim();
+        let observed = {
+            let state = self.state.lock().await;
+            state.current(uid).filter(|credential| credential.generation == generation)
+        };
+        if let Some(observed) = observed {
+            self.mark_cloud_error_for(uid, &observed, message).await;
+        }
+    }
+
+    async fn mark_cloud_error_for(&self, uid: &str, observed: &Credential, message: &str) {
+        let mut state = self.state.lock().await;
+        state.record_failure(uid, observed, message.to_string(), chrono::Utc::now().timestamp() + 600);
+        let _ = self.write_cloud(&state.cloud);
     }
 
     pub async fn remove_cloud_account(&self, uid: &str) -> Result<CloudAccountsView, WorkBuddyError> {
         let uid = uid.trim();
-        let live = self.auth.lock().await.clone();
-        let live_uid = if live.is_usable() { Some(account_key(&live)) } else { None };
         {
-            let mut cloud = self.cloud.lock().await;
-            if live_uid.as_deref() == Some(uid)
-                || (live_uid.is_none() && cloud.active_uid.as_deref() == Some(uid))
-            {
+            let mut state = self.state.lock().await;
+            let live = &state.active.auth;
+            let live_uid = live.is_usable().then(|| account_key(live));
+            let cloud = &mut state.cloud;
+            if live_uid.as_deref() == Some(uid) {
                 return Err(WorkBuddyError::Other(
                     "当前使用的账号不能删除，请先切换到其他账号。".into(),
                 ));
@@ -1430,7 +1760,7 @@ impl WorkBuddy {
             if cloud.active_uid.as_deref() == Some(uid) {
                 cloud.active_uid = live_uid.clone();
             }
-            self.write_cloud(&cloud).map_err(WorkBuddyError::Other)?;
+            self.write_cloud(cloud).map_err(WorkBuddyError::Other)?;
         }
         self.invalidate_cloud_usage(uid).await;
         self.cloud_accounts().await
@@ -1442,15 +1772,17 @@ impl WorkBuddy {
             return;
         }
         let now = chrono::Utc::now().timestamp();
-        let candidates: Vec<CloudAccount> = {
-            let cloud = self.cloud.lock().await;
+        let candidates: Vec<Credential> = {
+            let state = self.state.lock().await;
+            let cloud = &state.cloud;
             if !cloud.auto_renew {
                 return;
             }
+            let live_uid = state.active.auth.is_usable().then(|| account_key(&state.active.auth));
             cloud
                 .accounts
                 .iter()
-                .filter(|entry| cloud.active_uid.as_deref() != Some(entry.uid.as_str()))
+                .filter(|entry| live_uid.as_deref() != Some(entry.uid.as_str()))
                 .filter(|entry| entry.retry_after.map_or(true, |retry_at| now >= retry_at))
                 .filter(|entry| {
                     entry.auth.is_usable()
@@ -1458,37 +1790,18 @@ impl WorkBuddy {
                         && entry.auth.refresh_token != "PASTE_REFRESH_TOKEN"
                         && renew_due(&entry.auth.access_token, now)
                 })
-                .cloned()
+                .map(|entry| Credential { auth: entry.auth.clone(), generation: entry.generation, revision: entry.revision })
                 .collect()
         };
         for account in candidates {
-            let stale_refresh = account.auth.refresh_token.clone();
-            match self.refresh_auth(&account.auth).await {
-                Ok(next) => {
-                    let mut cloud = self.cloud.lock().await;
-                    if let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == account.uid) {
-                        if entry.auth.refresh_token == stale_refresh {
-                            entry.auth = next;
-                            entry.last_error = None;
-                            entry.retry_after = None;
-                            let _ = self.write_cloud(&cloud);
-                        }
-                    }
-                }
-                Err(error) => {
-                    let mut cloud = self.cloud.lock().await;
-                    if let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == account.uid) {
-                        entry.last_error = Some(format!("自动续期未完成：{error}"));
-                        entry.retry_after = Some(chrono::Utc::now().timestamp() + RENEW_RETRY_SECONDS);
-                        let _ = self.write_cloud(&cloud);
-                    }
-                }
-            }
+            let uid = account_key(&account.auth);
+            let _ = self.rotate_if_needed(&uid, &account).await;
         }
     }
 
     pub async fn session_info(&self) -> (Option<String>, bool) {
-        let auth = self.auth.lock().await;
+        let state = self.state.lock().await;
+        let auth = &state.active.auth;
         let expires_at = wb_session::expiry(&auth.access_token)
             .and_then(|exp| chrono::DateTime::from_timestamp(exp, 0))
             .map(|date| date.to_rfc3339());
@@ -1498,17 +1811,21 @@ impl WorkBuddy {
 
     pub async fn renew_if_due(&self) {
         let _account = self.account.read().await;
-        let auto_renew = self.cloud.lock().await.auto_renew;
-        if !auto_renew {
-            return;
-        }
-        let auth = self.auth.lock().await;
-        if !auth.is_usable() || auth.refresh_token.is_empty()
-            || !renew_due(&auth.access_token, chrono::Utc::now().timestamp()) { return; }
-        let stale = auth.access_token.clone();
-        drop(auth);
-        if let Err(e) = self.refresh(&stale).await {
-            *self.warning.lock().await = Some(format!("自动续期未完成。{e}"));
+        let credential = {
+            let state = self.state.lock().await;
+            let auth = &state.active.auth;
+            if !state.cloud.auto_renew || !auth.is_usable() || auth.refresh_token.is_empty()
+                || !renew_due(&auth.access_token, chrono::Utc::now().timestamp()) {
+                return;
+            }
+            state.active.clone()
+        };
+        let uid = account_key(&credential.auth);
+        if let Err(e) = self.rotate_if_needed(&uid, &credential).await {
+            let mut state = self.state.lock().await;
+            if state.active.generation == credential.generation {
+                state.warning = Some(format!("自动续期未完成。{e}"));
+            }
         }
     }
 
@@ -1530,8 +1847,9 @@ impl WorkBuddy {
         self.store_auth_profile(auth, None, None).await
     }
 
-    /// Same as [`Self::store_auth`], carrying optional profile fields for a new
-    /// active account while preserving existing cloud-account metadata.
+    /// Validate a new login before replacing the current auth files. The verified
+    /// token pair is installed as a new generation, so old in-flight exchanges
+    /// cannot overwrite or revoke it on disk.
     pub async fn store_auth_profile(
         &self,
         auth: WorkBuddyAuth,
@@ -1546,39 +1864,36 @@ impl WorkBuddy {
                 "refreshToken 不能为空，否则 token 过期后无法自动续期。".into(),
             ));
         }
-        // Validate a replacement in isolation so a typo cannot erase the active account.
-        let candidate = Self {
-            account: tokio::sync::RwLock::new(()),
-            auth: Mutex::new(auth), path: PathBuf::new(), encrypted: false,
-            warning: Mutex::new(None), previous: None,
-            cloud_path: PathBuf::new(), cloud: Mutex::new(CloudAccountsFile::default()),
-            cloud_usage_cache: Mutex::new(HashMap::new()),
-            http: self.http.clone(), version: self.version.clone(), models: Mutex::new(None),
-        };
+        // Validate an isolated login, including an expired-access-token recovery,
+        // without spending or replacing the current account's refresh token.
+        let candidate = self.clone_for_validation(auth);
         let verified = candidate.models(true).await?;
-        let auth = candidate.auth.into_inner();
-        let mut models = self.models.lock().await;
-        // Keep retries of an in-flight request on the same account and gateway.
-        let _switch = self.account.write().await;
-        let mut current = self.auth.lock().await;
-        let previous = if current.is_usable() { Some(current.clone()) } else { None };
-        wb_session::save(&self.path, &auth, self.encrypted).map_err(WorkBuddyError::Other)?;
-        *current = auth.clone();
-        *models = Some(verified);
-        *self.warning.lock().await = None;
-        let key = account_key(&auth);
-        {
-            let mut cloud = self.cloud.lock().await;
-            if let Some(previous) = previous {
-                let previous_key = account_key(&previous);
-                cloud.upsert(&previous_key, &previous, None, None);
-            }
-            cloud.upsert(&key, &auth, nickname, avatar_url);
-            cloud.active_uid = Some(key);
-            if let Err(error) = self.write_cloud(&cloud) {
-                *self.warning.lock().await = Some(error);
-            }
+        let validated = candidate.state.lock().await.active.clone();
+        if !validated.auth.is_usable() {
+            return Err(WorkBuddyError::Other("登录验证未产生可用凭据。".into()));
         }
+        let _switch = self.account.write().await;
+        let mut cached_models = self.models.lock().await;
+        let mut state = self.state.lock().await;
+        let key = account_key(&validated.auth);
+        let previous = state.clone();
+        if !self.path.as_os_str().is_empty() {
+            wb_session::save(&self.path, &validated.auth, self.encrypted).map_err(WorkBuddyError::Other)?;
+        }
+        state.install_login(&key, validated.auth.clone(), nickname, avatar_url, true);
+        let cloud_error = self.write_cloud(&state.cloud).err();
+        if let Some(error) = cloud_error {
+            // The vault still holds the previous valid account. Keep the active
+            // profile consistent with it rather than reporting a failed switch.
+            *state = previous;
+            if !self.path.as_os_str().is_empty() {
+                let _ = wb_session::save(&self.path, &state.active.auth, self.encrypted);
+            }
+            return Err(WorkBuddyError::Other(error));
+        }
+        state.warning = None;
+        drop(state);
+        *cached_models = Some(verified);
         Ok(())
     }
 
@@ -1588,7 +1903,7 @@ impl WorkBuddy {
     }
 
     pub async fn configured(&self) -> bool {
-        self.auth.lock().await.is_usable()
+        self.state.lock().await.active.auth.is_usable()
     }
 
     #[cfg(test)]
@@ -1599,7 +1914,9 @@ impl WorkBuddy {
             domain: format!("http://{addr}"),
             ..Default::default()
         };
-        Self { auth: Mutex::new(auth), ..Self::cached_for_test(vec![]) }
+        let mut client = Self::cached_for_test(vec![]);
+        client.state = Arc::new(Mutex::new(CredentialState::seed(auth, CloudAccountsFile::default(), None)));
+        client
     }
 
     fn chat_base_for(&self, auth: &WorkBuddyAuth) -> String {
@@ -1615,8 +1932,8 @@ impl WorkBuddy {
     }
 
     async fn chat_base(&self) -> String {
-        let auth = self.auth.lock().await;
-        self.chat_base_for(&auth)
+        let state = self.state.lock().await;
+        self.chat_base_for(&state.active.auth)
     }
 
     fn user_agent(&self) -> String {
@@ -1659,13 +1976,168 @@ impl WorkBuddy {
         headers
     }
 
-    async fn headers(&self) -> (Vec<(String, String)>, String) {
-        let auth = self.auth.lock().await;
-        (self.headers_for(&auth), auth.access_token.clone())
+    async fn credential(&self, uid: Option<&str>) -> Option<Credential> {
+        let state = self.state.lock().await;
+        match uid {
+            Some(uid) => state.current(uid),
+            None => state.active.auth.is_usable().then(|| state.active.clone()),
+        }
     }
 
-    /// Exchange a refresh token for a new token pair without touching any lock.
-    async fn refresh_auth(&self, auth: &WorkBuddyAuth) -> Result<WorkBuddyAuth, WorkBuddyError> {
+    /// One owner per login session performs the exchange; its task survives request cancellation.
+    /// Mirrored credentials share the result. A successful rotation commits before waiters resume.
+    async fn rotate_if_needed(&self, uid: &str, observed: &Credential) -> Result<Credential, WorkBuddyError> {
+        let uid = uid.to_string();
+        let mut waits = {
+            let mut state = self.state.lock().await;
+            let current = state.current(&uid)
+                .ok_or_else(|| WorkBuddyError::Other("账号已移除。".into()))?;
+            if current.generation != observed.generation
+                || current.revision != observed.revision
+                || !state.matches(&current, observed)
+            {
+                return Ok(current);
+            }
+            let key = RefreshKey {
+                generation: current.generation, revision: current.revision,
+                refresh: current.auth.refresh_token.trim().to_string(),
+            };
+            if let Some(error) = state.failed_refreshes.get(&key) {
+                return Err(error.clone());
+            }
+            if let Some(flow) = state.flows.get(&key) {
+                if flow.result.borrow().is_none() {
+                    flow.result.subscribe()
+                } else {
+                    return Ok(current);
+                }
+            } else {
+        let (tx, rx) = watch::channel(None);
+        let flow = Arc::new(RefreshFlow { result: tx });
+                state.flows.insert(key.clone(), flow.clone());
+                let owner = self.clone_for_rotation();
+                let owner_uid = uid.clone();
+                let flow_result = flow.result.clone();
+                let guard = RefreshGuard { state: self.state.clone(), key: key.clone(), flow: flow.clone(), completed: false };
+                tokio::spawn(async move {
+                    let mut guard = guard;
+                    let result = owner.exchange_rotated(&owner_uid, &current).await;
+                    {
+                        let mut state = owner.state.lock().await;
+                        state.flows.remove(&key);
+                        if let Err(error) = &result {
+                            if error.is_terminal_refresh() && state.same_session(&owner_uid, &current) {
+                                state.failed_refreshes.insert(key.clone(), error.clone());
+                            }
+                        }
+                        guard.completed = true;
+                        drop(state);
+                        flow_result.send_replace(Some(result));
+                    }
+                });
+                rx
+            }
+        };
+        loop {
+            let subscribed = waits.borrow_and_update().clone();
+            let current = {
+                let state = self.state.lock().await;
+                state.current(&uid)
+            };
+            let Some(current) = current else {
+                return Err(WorkBuddyError::Other("账号已移除。".into()));
+            };
+            if current.generation != observed.generation {
+                return Ok(current);
+            }
+            if let Some(result) = subscribed {
+                return match result {
+                    Ok(_) => Ok(current),
+                    Err(error) => Err(error),
+                };
+            }
+            tokio::select! {
+                changed = waits.changed() => {
+                    if changed.is_err() {
+                        return Err(WorkBuddyError::Other("续期任务已停止。".into()));
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+    }
+
+    async fn exchange_rotated(&self, uid: &str, observed: &Credential) -> Result<Credential, WorkBuddyError> {
+        match self.exchange_auth(&observed.auth).await {
+            Ok(auth) => {
+                let committed = {
+                    let mut state = self.state.lock().await;
+                    let previous_id = state.active.auth.session_id();
+                    let Some((next, active)) = state.commit_rotation(uid, observed, auth) else {
+                        // A successful exchange may have completed after this login
+                        // was switched away, replaced, or removed. The newly issued
+                        // pair is still recoverable if its owner still exists.
+                        return Err(WorkBuddyError::Other("续期完成时账号已切换，请重试当前账号。".into()));
+                    };
+                    let mut primary_error = None;
+                    if active && !self.path.as_os_str().is_empty() {
+                        if let Err(error) = wb_session::save(&self.path, &state.active.auth, self.encrypted) {
+                            // Multiple failed writes must still identify the original disk copy.
+                            state.cloud.stale_primary.get_or_insert(previous_id);
+                            primary_error = Some(error);
+                        } else {
+                            state.cloud.stale_primary = None;
+                        }
+                    }
+                    let cloud_error = self.write_cloud(&state.cloud).err();
+                    let errors = match (primary_error, cloud_error) {
+                        (Some(a), Some(b)) => Some(format!("{a}；账号池也未保存：{b}")),
+                        (a, b) => a.or(b),
+                    };
+                    if active || errors.is_some() {
+                        state.warning = errors.clone();
+                    }
+                    errors.map(|error| Err::<Credential, String>(error)).unwrap_or(Ok(next))
+                };
+                committed.map_err(WorkBuddyError::Other)
+            }
+            Err(error) => {
+                self.record_rotation_failure(uid, observed, &error).await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn record_rotation_failure(&self, uid: &str, observed: &Credential, error: &WorkBuddyError) {
+        let mut state = self.state.lock().await;
+        if state.has_lineage(observed) {
+            state.record_failure(uid, observed, error.to_string(), chrono::Utc::now().timestamp() + 600);
+            let _ = self.write_cloud(&state.cloud);
+        }
+    }
+
+    fn clone_for_rotation(&self) -> Self {
+        Self {
+            state: self.state.clone(), account: tokio::sync::RwLock::new(()), path: self.path.clone(),
+            encrypted: self.encrypted, previous: None, cloud_path: self.cloud_path.clone(),
+            cloud_usage_cache: Mutex::new(HashMap::new()), http: self.http.clone(),
+            version: self.version.clone(), models: Mutex::new(None),
+        }
+    }
+
+    fn clone_for_validation(&self, auth: WorkBuddyAuth) -> Self {
+        let mut candidate = self.clone_for_rotation();
+        candidate.encrypted = false;
+        candidate.path = PathBuf::new();
+        candidate.cloud_path = PathBuf::new();
+        candidate.state = Arc::new(Mutex::new(CredentialState::seed(
+            auth, CloudAccountsFile::default(), None,
+        )));
+        candidate
+    }
+
+    /// Exchange only the caller's exact refresh-token generation, with no state lock held.
+    async fn exchange_auth(&self, auth: &WorkBuddyAuth) -> Result<WorkBuddyAuth, WorkBuddyError> {
         if auth.refresh_token.trim().is_empty() || auth.refresh_token == "PASTE_REFRESH_TOKEN" {
             return Err(WorkBuddyError::Other(
                 "WorkBuddy access token 已过期，且没有 refreshToken 可续期。".into(),
@@ -1713,12 +2185,14 @@ impl WorkBuddy {
             .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
         let status = response.status().as_u16();
         let payload: Value = response.json().await.unwrap_or_else(|_| json!({}));
-        let message = payload
-            .get("msg")
-            .and_then(Value::as_str)
-            .filter(|text| !text.trim().is_empty())
-            .unwrap_or("续期失败，请重新验证授权。")
-            .to_string();
+        let details = ["error", "error_description", "msg", "message", "code"]
+            .iter().filter_map(|key| payload[*key].as_str())
+            .filter(|s| !s.trim().is_empty()).collect::<Vec<_>>();
+        let message = if details.is_empty() {
+            "续期失败，请稍后重试。".to_string()
+        } else {
+            details.join("：")
+        };
         let data = payload.get("data").cloned().unwrap_or(Value::Null);
         let data = if data.is_object() { data } else { payload };
         let token = token_value(&data);
@@ -1739,25 +2213,6 @@ impl WorkBuddy {
             next.domain = domain;
         }
         Ok(next)
-    }
-
-    /// Exchange the refresh token for a new access token.
-    ///
-    /// Concurrent 401s must not each burn a refresh, so the whole exchange is
-    /// serialized behind the credential lock and re-checks whether another
-    /// caller already rotated the token.
-    async fn refresh(&self, stale: &str) -> Result<String, WorkBuddyError> {
-        let mut auth = self.auth.lock().await;
-        if auth.access_token != stale {
-            return Ok(auth.access_token.clone());
-        }
-        let next = self.refresh_auth(&auth).await?;
-        *auth = next;
-        if !self.path.as_os_str().is_empty() {
-            // Keep the new token in memory even if the server rotated it and disk is full.
-            *self.warning.lock().await = wb_session::save(&self.path, &auth, self.encrypted).err();
-        }
-        Ok(auth.access_token.clone())
     }
 
     async fn post(&self, path: &str, body: Option<&Value>) -> Result<(reqwest::Response,usize,std::time::Instant), WorkBuddyError> {
@@ -1782,16 +2237,19 @@ impl WorkBuddy {
                 self.http.execute(request).await.map(|response| (response, bytes, sent))
             }
         };
-        let (headers, token) = self.headers().await;
-        let mut response = attempt(headers)
+        let mut credential = self.credential(None).await
+            .ok_or_else(|| WorkBuddyError::NotConfigured(self.auth_path()))?;
+        let mut response = attempt(self.headers_for(&credential.auth))
             .await
             .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
 
         let status = response.0.status().as_u16();
         if status == 401 || status == 403 {
-            self.refresh(&token).await?;
-            let (headers, _) = self.headers().await;
-            response = attempt(headers)
+            let uid = account_key(&credential.auth);
+            let next = self.rotate_if_needed(&uid, &credential).await;
+            credential = self.credential(Some(&uid)).await.unwrap_or(credential);
+            next?;
+            response = attempt(self.headers_for(&credential.auth))
                 .await
                 .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
         }
@@ -1849,32 +2307,25 @@ impl WorkBuddy {
             }
             builder.send()
         };
-        let (headers, token) = self.headers().await;
-        let mut response = attempt(headers)
+        let mut credential = self.credential(None).await
+            .ok_or_else(|| WorkBuddyError::NotConfigured(self.auth_path()))?;
+        let mut response = attempt(self.headers_for(&credential.auth))
             .await
             .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
         let status = response.status().as_u16();
         if status == 401 || status == 403 {
-            self.refresh(&token).await?;
-            let (headers, _) = self.headers().await;
-            response = attempt(headers)
+            let uid = account_key(&credential.auth);
+            let next = self.rotate_if_needed(&uid, &credential).await;
+            credential = self.credential(Some(&uid)).await.unwrap_or(credential);
+            next?;
+            response = attempt(self.headers_for(&credential.auth))
                 .await
                 .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
         }
         Ok(response)
     }
 
-    /// Model ids advertised by the upstream config endpoint.
-    pub async fn models(&self, force: bool) -> Result<Vec<ModelInfo>, WorkBuddyError> {
-        // The desktop and relay can request the directory simultaneously at
-        // startup. Only one of them needs to perform the cold fetch.
-        let mut cache = self.models.lock().await;
-        if !force {
-            if let Some(cached) = cache.as_ref() {
-                return Ok(cached.clone());
-            }
-        }
-        let response = self.get("/v3/config").await?;
+    async fn read_catalog(response: reqwest::Response, global: bool) -> Result<Vec<ModelInfo>, WorkBuddyError> {
         let status = response.status().as_u16();
         let payload: Value = response.json().await.map_err(|_| {
             WorkBuddyError::Catalog(format!("HTTP {status}，模型目录未返回有效 JSON。"))
@@ -1882,13 +2333,34 @@ impl WorkBuddy {
         if status >= 400 {
             return Err(WorkBuddyError::Catalog(format!("模型目录请求失败（HTTP {status}）。")));
         }
-        let global = self.auth.lock().await.global();
         let product = tokio::task::spawn_blocking(move || {
             let Some(home) = std::env::var_os("USERPROFILE") else { return Vec::new() };
             catalog::product_models(&PathBuf::from(home).join(".workbuddy/product-snapshots"), global)
         }).await.map_err(|e| WorkBuddyError::Catalog(e.to_string()))?;
-        let models = catalog::checked_catalog(&payload, &product, global)?;
-        *cache = Some(models.clone());
+        catalog::checked_catalog(&payload, &product, global)
+    }
+
+    /// Model ids advertised by the upstream config endpoint.
+    pub async fn models(&self, force: bool) -> Result<Vec<ModelInfo>, WorkBuddyError> {
+        if !force {
+            if let Some(cached) = self.models.lock().await.as_ref() {
+                return Ok(cached.clone());
+            }
+        }
+        let before = self.credential(None).await;
+        let response = self.get("/v3/config").await?;
+        let Some(responded) = self.credential(None).await else {
+            return Err(WorkBuddyError::Catalog("模型目录返回时凭据已更改。".into()));
+        };
+        let models = Self::read_catalog(response, responded.auth.global()).await?;
+        let mut cache = self.models.lock().await;
+        if let Some(current) = self.credential(None).await {
+            // A refresh in the same login keeps the catalog; installing another
+            // login while the request was in flight must not repopulate its cache.
+            if before.is_none() || before.is_some_and(|old| old.generation == current.generation) {
+                *cache = Some(models.clone());
+            }
+        }
         Ok(models)
     }
 
@@ -1903,7 +2375,7 @@ impl WorkBuddy {
             return None;
         }
         let id = body["model"].as_str().unwrap_or_default();
-        let global = self.auth.lock().await.global();
+        let global = self.state.lock().await.active.auth.global();
         let cache = self.models.try_lock().ok();
         let options = cache.as_deref().and_then(Option::as_ref)
             .and_then(|rows| rows.iter().find(|row| row.config_name == id))
@@ -1947,16 +2419,15 @@ impl WorkBuddy {
         let payload = self.billing("/billing/meter/get-user-resource-summary").await?;
         let summary = credit_summary(&payload)
             .ok_or_else(|| WorkBuddyError::Other("暂时无法读取 WorkBuddy 积分。".into()))?;
-        let live = self.auth.lock().await.clone();
-        if live.is_usable() {
-            self.cloud_usage_cache.lock().await.insert(
-                account_key(&live),
-                CachedCloudUsage {
-                    balance: Some(summary.balance),
-                    quota: summary.quota,
-                    fetched_at: Instant::now(),
-                },
-            );
+        let live = self.state.lock().await.active.clone();
+        if live.auth.is_usable() {
+            let mut cache = self.cloud_usage_cache.lock().await;
+            let entry = cache.entry(account_key(&live.auth)).or_insert_with(|| CachedCloudUsage {
+                balance: None, quota: None, fetched_at: Instant::now(),
+            });
+            entry.balance = Some(summary.balance);
+            entry.quota = summary.quota;
+            entry.fetched_at = Instant::now();
         }
         Ok(summary)
     }
@@ -2162,12 +2633,16 @@ mod tests {
         client.authorize().await.unwrap();
         assert!(client.configured().await);
         client.renew_if_due().await;
-        assert_eq!(client.auth.lock().await.access_token,"renewed");
+        let saved = wb_session::load_json::<CloudAccountsFile>(&client.cloud_path).unwrap().0;
+        assert_eq!(saved.accounts[0].auth.refresh_token, "next");
+        assert_eq!(client.configured().await, true);
+        assert_eq!(client.cloud_targets().await.1[0].1.auth.access_token, "renewed");
         auth.access_token = "invalid".into();
         assert!(client.store_auth(auth).await.is_err());
         let reopened = WorkBuddy::from_path(&dir,path.clone());
         reopened.authorize().await.unwrap();
-        assert_eq!(reopened.auth.lock().await.refresh_token,"next");
+        let reopened_cloud = wb_session::load_json::<CloudAccountsFile>(&reopened.cloud_path).unwrap().0;
+        assert_eq!(reopened_cloud.accounts[0].auth.refresh_token, "next");
         assert_eq!(wb_session::load(&original).unwrap().0.refresh_token,"old");
         assert!(wb_session::load(&path).unwrap().1);
         task.abort();
@@ -2229,8 +2704,8 @@ mod tests {
         let client = reopened;
 
         let target = client.prepare_cloud_switch("acct-b").await.unwrap();
-        assert_eq!(target.access_token, "token-b");
-        client.store_auth(target).await.unwrap();
+        assert_eq!(target.credential.auth.access_token, "token-b");
+        client.store_switch(target).await.unwrap();
         assert_eq!(wb_session::load(&path).unwrap().0.access_token, "token-b");
         let listed = client.cloud_accounts().await.unwrap();
         assert_eq!(listed.active_uid.as_deref(), Some("acct-b"));
@@ -2239,7 +2714,7 @@ mod tests {
         assert!(client.remove_cloud_account("acct-b").await.is_err());
 
         let target = client.prepare_cloud_switch("acct-a").await.unwrap();
-        client.store_auth(target).await.unwrap();
+        client.store_switch(target).await.unwrap();
         assert_eq!(wb_session::load(&path).unwrap().0.access_token, "token-a");
         let listed = client.remove_cloud_account("acct-b").await.unwrap();
         assert_eq!(listed.accounts.len(), 1);
@@ -2373,16 +2848,14 @@ mod tests {
         client.renew_cloud_if_due().await;
         assert_eq!(refreshed.load(Ordering::SeqCst), 1);
         {
-            let cloud = client.cloud.lock().await;
-            let b = cloud.accounts.iter().find(|a| a.uid == "acct-b").unwrap();
+            let b = client.state.lock().await.current("acct-b").unwrap();
             assert_eq!(b.auth.refresh_token, "rotated-b");
             assert_eq!(wb_session::expiry(&b.auth.access_token), Some(9999999999));
         }
         client.renew_cloud_if_due().await;
         assert_eq!(refreshed.load(Ordering::SeqCst), 1);
         let reopened = WorkBuddy::from_path(&dir, path.clone());
-        let cloud = reopened.cloud.lock().await;
-        let b = cloud.accounts.iter().find(|a| a.uid == "acct-b").unwrap();
+        let b = reopened.state.lock().await.current("acct-b").unwrap();
         assert_eq!(b.auth.refresh_token, "rotated-b");
         task.abort();
     }
@@ -2836,3 +3309,198 @@ mod tests {
         }
     }
 
+    #[cfg(all(test, windows))]
+    fn fake_auth(base: &str, uid: &str, tag: &str) -> WorkBuddyAuth {
+        WorkBuddyAuth { access_token: format!("token-{tag}"), refresh_token: format!("refresh-{tag}"), uid: uid.into(), domain: base.into(), ..Default::default() }
+    }
+
+    #[cfg(all(test, windows))]
+    fn fake_login(base: &str, uid: &str, tag: &str) -> LoginResult {
+        LoginResult { auth: fake_auth(base, uid, tag), nickname: uid.into(), avatar_url: String::new() }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn regression_invalid_switch_keeps_active_profile() {
+        use axum::{routing::get, Router, Json};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route("/v3/config", get(|| async {
+            Json(json!({"error": "denied"}))
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(AUTH_FILE_NAME);
+        wb_session::save(&path, &fake_auth(&base, "a", "a"), false).unwrap();
+        let client = WorkBuddy::from_path(dir.path(), path.clone());
+        client.add_cloud_account(&fake_login(&base, "b", "b")).await.unwrap();
+        let target = client.prepare_cloud_switch("b").await.unwrap();
+        assert!(client.store_switch(target).await.is_err());
+        assert_eq!(client.state.lock().await.active.auth.uid, "a");
+        assert_eq!(wb_session::load(&path).unwrap().0.uid, "a");
+        let saved = wb_session::load_json::<CloudAccountsFile>(&client.cloud_path).unwrap().0;
+        assert_eq!(saved.active_uid.as_deref(), Some("a"));
+        server.abort();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn regression_temporary_401_retries_and_failed_switch_rolls_back() {
+        use axum::{http::StatusCode, routing::{get, post}, Router, Json};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let app = Router::new()
+            .route("/v3/config", get(|headers: axum::http::HeaderMap| async move {
+                if headers["authorization"] == "Bearer renewed-b" || headers["authorization"] == "Bearer token-a" {
+                    (StatusCode::OK, Json(json!({"data":{"agents":[{"models":["test-model"]}]}})))
+                } else {
+                    (StatusCode::UNAUTHORIZED, Json(json!({})))
+                }
+            }))
+            .route("/v2/plugin/auth/token/refresh", post(move || {
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        (StatusCode::UNAUTHORIZED, Json(json!({"msg":"temporary failure"})))
+                    } else {
+                        (StatusCode::OK, Json(json!({"accessToken":"renewed-b","refreshToken":"next-b"})))
+                    }
+                }
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(AUTH_FILE_NAME);
+        wb_session::save(&path, &fake_auth(&base, "a", "a"), false).unwrap();
+        let mut client = WorkBuddy::from_path(dir.path(), path.clone());
+        client.add_cloud_account(&fake_login(&base, "b", "b")).await.unwrap();
+        let target = client.prepare_cloud_switch("b").await.unwrap();
+        assert!(client.store_switch(target).await.is_err());
+        assert_eq!(wb_session::load(&path).unwrap().0.uid, "a");
+        let target = client.prepare_cloud_switch("b").await.unwrap();
+        client.store_switch(target).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(wb_session::load(&path).unwrap().0.refresh_token, "next-b");
+        // A valid target passes validation, but the vault cannot be replaced.
+        client.cloud_path = dir.path().to_owned();
+        let target = client.prepare_cloud_switch("a").await.unwrap();
+        assert!(client.store_switch(target).await.is_err());
+        assert_eq!(client.credential(None).await.unwrap().auth.uid, "b");
+        assert_eq!(wb_session::load(&path).unwrap().0.uid, "b");
+        server.abort();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn regression_rotation_survives_primary_write_failure_and_restart() {
+        use axum::{routing::post, Router, Json};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route("/v2/plugin/auth/token/refresh", post(|| async {
+            Json(json!({"accessToken":"new", "refreshToken":"rotated"}))
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(AUTH_FILE_NAME);
+        wb_session::save(&path, &fake_auth(&base, "a", "a"), false).unwrap();
+        let mut client = WorkBuddy::from_path(dir.path(), path.clone());
+        client.path = dir.path().to_owned(); // Replacing a directory with a file must fail.
+        let old = client.credential(None).await.unwrap();
+        assert!(client.rotate_if_needed("a", &old).await.is_err());
+        let saved = wb_session::load_json::<CloudAccountsFile>(&client.cloud_path).unwrap().0;
+        assert_eq!(saved.accounts[0].auth.refresh_token, "rotated");
+        assert_eq!(wb_session::load(&path).unwrap().0.refresh_token, "refresh-a");
+        let reopened = WorkBuddy::from_path(dir.path(), path.clone());
+        assert_eq!(reopened.credential(None).await.unwrap().auth.refresh_token, "rotated");
+        assert_eq!(wb_session::load(&path).unwrap().0.refresh_token, "rotated");
+        server.abort();
+    }
+
+    #[test]
+    fn regression_only_explicit_revocation_is_terminal() {
+        for status in [400, 401, 403, 404, 410, 429, 503] {
+            let error = WorkBuddyError::Http { status, body: "temporary failure".into() };
+            assert!(!error.is_terminal_refresh(), "HTTP {status}");
+        }
+        for reason in ["invalid_grant", "Refresh token revoked", "刷新令牌已过期"] {
+            assert!(WorkBuddyError::Http { status: 401, body: reason.into() }.is_terminal_refresh());
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cloud_probe_and_billing_show_401_share_one_rotation_and_persist_both_files() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use axum::{http::StatusCode, response::IntoResponse, routing::{get, post}, Router, Json};
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rotation_reached = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        let (count, reached, gate) = (calls.clone(), rotation_reached.clone(), released.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/v2/plugin/auth/token/refresh", post(move |_headers: axum::http::HeaderMap| {
+                let (count, reached, released) = (count.clone(), reached.clone(), gate.clone());
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    reached.store(true, Ordering::SeqCst);
+                    while !released.load(Ordering::SeqCst) { tokio::time::sleep(Duration::from_millis(5)).await; }
+                    Json(json!({"accessToken": "next-a", "refreshToken": "fresh-a"}))
+                }
+            }))
+            .route("/v3/config", get(|headers: axum::http::HeaderMap| async move {
+                if headers["authorization"] == "Bearer next-a" || headers["authorization"] == "Bearer token-b" {
+                    Json(json!({"data":{"agents":[{"models":["test-model"]}]}})).into_response()
+                } else {
+                    (StatusCode::UNAUTHORIZED, Json(json!({"error":"expired"}))).into_response()
+                }
+            }))
+            .route("/billing/meter/get-user-resource-summary", post(|headers: axum::http::HeaderMap| async move {
+                if headers["authorization"] == "Bearer next-a" {
+                    Json(json!({"data":{"TotalCredits":"42","Packages":[]}})).into_response()
+                } else if headers["authorization"] == "Bearer token-b" {
+                    Json(json!({"data":{"TotalCredits":"7","Packages":[]}})).into_response()
+                } else {
+                    (StatusCode::UNAUTHORIZED, Json(json!({"error":"expired"}))).into_response()
+                }
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("app");
+        let path = dir.join(AUTH_FILE_NAME);
+        wb_session::save(&path, &fake_auth(&base, "acct-a", "a"), false).unwrap();
+        let client = Arc::new(WorkBuddy::from_path(&dir, path.clone()));
+        client.add_cloud_account(&fake_login(&base, "acct-b", "b")).await.unwrap();
+        let before = client.cloud_targets().await;
+        let a = before.1.iter().find(|(uid, _, _)| uid == "acct-a").unwrap().1.clone();
+        let probe = { let c = client.clone(); tokio::spawn(async move { c.refresh_cloud_status().await }) };
+        let usage = { let c = client.clone(); tokio::spawn(async move { c.cloud_usages(true).await }) };
+        let rotation = { let c = client.clone(); let a = a.clone(); tokio::spawn(async move { c.rotate_if_needed("acct-a", &a).await }) };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !rotation_reached.load(Ordering::SeqCst) { tokio::time::sleep(Duration::from_millis(5)).await; }
+        }).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        released.store(true, Ordering::SeqCst);
+        let extra = tokio::time::timeout(Duration::from_secs(3), client.rotate_if_needed("acct-a", &a)).await.unwrap().unwrap();
+        assert_eq!(extra.revision, 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        rotation.await.unwrap().unwrap();
+        let view = probe.await.unwrap().unwrap();
+        let rows = usage.await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(rows.iter().any(|row| row.uid == "acct-a" && row.balance == Some(42.0)));
+        assert!(rows.iter().any(|row| row.uid == "acct-b" && row.balance == Some(7.0)));
+        assert!(view.accounts.iter().all(|row| row.last_error.is_none()));
+        let state = client.state.lock().await;
+        assert_eq!(state.current("acct-a").unwrap().auth.refresh_token, "fresh-a");
+        assert_eq!(state.current("acct-b").unwrap().auth.refresh_token, "refresh-b");
+        drop(state);
+        assert_eq!(wb_session::load(&path).unwrap().0.refresh_token, "fresh-a");
+        let saved = wb_session::load_json::<CloudAccountsFile>(&client.cloud_path).unwrap().0;
+        assert_eq!(saved.accounts.iter().find(|e| e.uid == "acct-a").unwrap().auth.refresh_token, "fresh-a");
+        let reopened = WorkBuddy::from_path(&dir, path.clone());
+        assert_eq!(reopened.state.lock().await.current("acct-a").unwrap().auth.refresh_token, "fresh-a");
+        server.abort();
+    }
