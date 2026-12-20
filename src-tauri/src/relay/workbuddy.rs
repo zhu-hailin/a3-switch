@@ -73,6 +73,93 @@ impl WorkBuddyError {
     }
 }
 
+/// Details carried by a WorkBuddy HTTP error body. Parsing falls back to a
+/// field scan because the stored body is clipped and may not be valid JSON.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HttpErrorInfo {
+    pub msg: Option<String>,
+    pub reset_at: Option<i64>,
+}
+
+impl HttpErrorInfo {
+    /// Local reset label, e.g. `18:18 重置` or `12-21 08:00 重置`.
+    pub fn reset_label(&self) -> Option<String> {
+        let reset = chrono::DateTime::from_timestamp(self.reset_at?, 0)?
+            .with_timezone(&chrono::Local);
+        let now = chrono::Local::now();
+        Some(if reset.date_naive() == now.date_naive() {
+            format!("{} 重置", reset.format("%H:%M"))
+        } else {
+            format!("{} 重置", reset.format("%m-%d %H:%M"))
+        })
+    }
+
+    /// Reset label plus the upstream's original message when available.
+    pub fn summary(&self) -> Option<String> {
+        let label = self.reset_label();
+        let msg = self.msg.as_deref().map(str::trim).filter(|text| !text.is_empty());
+        match (label, msg) {
+            (Some(label), Some(msg)) => Some(format!("{label}：{msg}")),
+            (Some(label), None) => Some(label),
+            (None, Some(msg)) => Some(msg.to_string()),
+            (None, None) => None,
+        }
+    }
+}
+
+fn scan_string_field(body: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let rest = &body[body.find(&needle)? + needle.len()..];
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in rest.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            break;
+        } else {
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn scan_i64_field(body: &str, key: &str) -> Option<i64> {
+    let needle = format!("\"{key}\":");
+    let rest = body[body.find(&needle)? + needle.len()..].trim_start();
+    let digits: String = rest
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit() || *ch == '-')
+        .collect();
+    digits.parse().ok()
+}
+
+pub fn http_error_info(body: &str) -> HttpErrorInfo {
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    let msg = parsed
+        .as_ref()
+        .and_then(|value| value.get("msg"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .or_else(|| scan_string_field(body, "msg"));
+    let reset_at = parsed
+        .as_ref()
+        .and_then(|value| {
+            value
+                .get("resetAt")
+                .and_then(Value::as_i64)
+                .or_else(|| value.pointer("/extra/resetAt").and_then(Value::as_i64))
+        })
+        .or_else(|| scan_i64_field(body, "resetAt"));
+    HttpErrorInfo { msg, reset_at }
+}
+
 // --- credentials -------------------------------------------------------------
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -2288,7 +2375,7 @@ impl WorkBuddy {
             }
             return Err(WorkBuddyError::Http {
                 status,
-                body: text.chars().take(400).collect(),
+                body: text.chars().take(1200).collect(),
             });
         }
     }
@@ -3183,6 +3270,21 @@ mod tests {
         assert_eq!(ids.iter().filter(|id| **id == "glm-5.4").count(), 1);
 
         assert_eq!(ids.len(), 1 + AGENT_MODEL_SEED.len() - 1);
+    }
+
+    #[test]
+    fn http_error_info_extracts_rate_limit_reset_and_message() {
+        let body = r#"{"code":6004,"msg":"您的使用量已超出频率限制，将在 2026-12-20 18:18:03 UTC+8 重置，您也可以切换其他模型继续使用。","requestId":"x","resetAt":1797761883,"extra":{"resetAt":1797761883},"displayTips":"long"}"#;
+        let info = http_error_info(body);
+        assert_eq!(info.reset_at, Some(1797761883));
+        assert!(info.msg.as_deref().unwrap().contains("切换其他模型"));
+        let cut = body.find("\"displayTips\"").unwrap();
+        let clipped = format!("{}{}", &body[..cut], "\"displayTips\":\"truncated");
+        let scanned = http_error_info(&clipped);
+        assert_eq!(scanned.reset_at, Some(1797761883));
+        let summary = scanned.summary().unwrap();
+        assert!(summary.contains("重置："));
+        assert!(summary.contains("切换其他模型"));
     }
 
     #[test]

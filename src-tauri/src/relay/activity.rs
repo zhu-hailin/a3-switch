@@ -181,30 +181,42 @@ impl Pending {
 
     pub fn fail(&mut self, error: &super::ApiError) {
         // Do not copy upstream bodies, headers or prompts into the desktop feed.
-        let reason = match error.status.as_u16() {
+        // WorkBuddy rate limits are the exception: the reset time and the
+        // upstream's own short notice tell the user when it will recover.
+        let reason: String = match error.status.as_u16() {
             _ if error.message.starts_with("未配置 WorkBuddy 凭据") => {
-                "WorkBuddy 未配置登录凭据"
+                "WorkBuddy 未配置登录凭据".into()
             }
-            _ if error.message.starts_with("WorkBuddy 连接失败") => "WorkBuddy 网关连接失败",
+            _ if error.message.starts_with("WorkBuddy 连接失败") => {
+                "WorkBuddy 网关连接失败".into()
+            }
             _ if error.message.starts_with("WorkBuddy HTTP 401:")
                 || error.message.starts_with("WorkBuddy HTTP 403:") =>
             {
-                "WorkBuddy 登录已过期或权限不足"
+                "WorkBuddy 登录已过期或权限不足".into()
             }
             _ if error.message.starts_with("WorkBuddy HTTP 429:") => {
-                "WorkBuddy 请求过于频繁或额度不足"
+                let body = error
+                    .message
+                    .trim_start_matches("WorkBuddy HTTP 429:")
+                    .trim();
+                let base = "WorkBuddy 请求过于频繁或额度不足";
+                match super::workbuddy::http_error_info(body).summary() {
+                    Some(detail) => format!("{base}（{detail}）"),
+                    None => base.into(),
+                }
             }
             _ if error.message.starts_with("WorkBuddy access token") => {
-                "WorkBuddy 登录已过期，请重新登录"
+                "WorkBuddy 登录已过期，请重新登录".into()
             }
-            400 => "请求参数、模型或上下文不符合要求",
-            401 | 403 => "鉴权或权限检查失败",
-            404 => "上游模型或接口不存在",
-            413 => "请求内容过大",
-            429 => "请求过于频繁或额度不足",
-            503 => "供应商不可用",
-            504 => "上游响应超时",
-            _ => "上游请求或响应解析失败",
+            400 => "请求参数、模型或上下文不符合要求".into(),
+            401 | 403 => "鉴权或权限检查失败".into(),
+            404 => "上游模型或接口不存在".into(),
+            413 => "请求内容过大".into(),
+            429 => "请求过于频繁或额度不足".into(),
+            503 => "供应商不可用".into(),
+            504 => "上游响应超时".into(),
+            _ => "上游请求或响应解析失败".into(),
         };
         self.error = Some(format!("{} · {reason}", error.status.as_u16()));
     }
@@ -274,6 +286,23 @@ mod tests {
         drop(wb);
         assert!(!activity.is_busy());
         assert!(activity.snapshot(None).await.requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn workbuddy_rate_limit_keeps_reset_time_and_upstream_message() {
+        let activity = Activity::default();
+        let mut failed = activity.begin("workbuddy", "m");
+        let error = super::super::ApiError::new(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            "WorkBuddy HTTP 429: {\"code\":6004,\"msg\":\"您的使用量已超出频率限制，将在 2026-12-20 18:18:03 UTC+8 重置，您也可以切换其他模型继续使用。\",\"resetAt\":1797761883}",
+        );
+        failed.fail(&error);
+        drop(failed);
+        let snapshot = activity.snapshot(None).await;
+        let shown = snapshot.stats["workbuddy"].error.as_deref().unwrap();
+        assert!(shown.starts_with("429 · WorkBuddy 请求过于频繁或额度不足"));
+        assert!(shown.contains("重置"));
+        assert!(shown.contains("切换其他模型"));
     }
 
     #[tokio::test]

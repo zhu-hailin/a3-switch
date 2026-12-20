@@ -1783,10 +1783,17 @@ fn log_workbuddy_failure(error: &workbuddy::WorkBuddyError) {
 fn workbuddy_api_error(error: workbuddy::WorkBuddyError) -> ApiError {
     use workbuddy::WorkBuddyError;
     match &error {
+        WorkBuddyError::Http { status: 429, body } => {
+            let info = workbuddy::http_error_info(body);
+            let mut message = error.to_string();
+            if let Some(label) = info.reset_label() {
+                message.push_str(&format!("（{label}）"));
+            }
+            ApiError::new(StatusCode::TOO_MANY_REQUESTS, message)
+        }
         WorkBuddyError::Http { status, .. } if (400..500).contains(status) => {
             let code = match *status {
                 401 | 403 => StatusCode::UNAUTHORIZED,
-                429 => StatusCode::TOO_MANY_REQUESTS,
                 _ => StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_REQUEST),
             };
             ApiError::new(code, error.to_string())
