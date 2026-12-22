@@ -66,6 +66,8 @@ pub struct ProviderConfig {
     pub id: String,
     pub name: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub auto_switch: bool,
     pub last_checkin_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_workbuddy_checkin: Option<super::workbuddy::CheckinOutcome>,
@@ -83,6 +85,7 @@ impl Default for ProviderConfig {
             id: String::new(),
             name: String::new(),
             enabled: false,
+            auto_switch: false,
             last_checkin_at: None,
             last_workbuddy_checkin: None,
             options: serde_json::json!({}),
@@ -311,6 +314,22 @@ pub fn mask_key(key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn auto_switch_defaults_off_and_persists_per_provider() {
+        let old: ProviderConfig = serde_json::from_str(r#"{"id":"trae","enabled":true}"#).unwrap();
+        assert!(!old.auto_switch);
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::load(dir.path());
+        store.update(|cfg| {
+            cfg.providers.iter_mut().find(|p| p.id == "workbuddy").unwrap().auto_switch = true;
+        }).await.unwrap();
+        let saved = ConfigStore::load(dir.path()).get().await;
+        assert!(!saved.providers.iter().find(|p| p.id == "trae").unwrap().auto_switch);
+        let wb = saved.providers.iter().find(|p| p.id == "workbuddy").unwrap();
+        assert_eq!(serde_json::to_value(wb).unwrap()["autoSwitch"], true);
+        assert!(!wb.enabled);
+    }
 
     #[tokio::test]
     async fn legacy_doubao_provider_is_removed_from_config() {

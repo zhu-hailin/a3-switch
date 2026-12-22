@@ -39,6 +39,7 @@ import { ProviderPage } from "./components/ProviderPage";
 import { SettingsPage, type Theme } from "./components/SettingsPage";
 import { AutoPage } from "./components/AutoPage";
 import { Sidebar, isSettingsPage } from "./components/Sidebar";
+import { useAccountSwitches } from "./components/ProviderActivity";
 import { CloudAccounts } from "./components/CloudAccounts";
 import { prefetchCloudUsage, refreshCloudUsage } from "./cloudUsageCache";
 import { UpdatePage, useUpdates } from "./components/UpdatePage";
@@ -378,6 +379,18 @@ export default function App() {
     }
   };
 
+  const switches = useAccountSwitches();
+  const lastSwitches = useRef(switches);
+  useEffect(() => {
+    const previous = lastSwitches.current;
+    lastSwitches.current = switches;
+    if (switches.trae > previous.trae) void refreshAfterTraeChange().catch(e => setError(message(e)));
+    if (switches.workbuddy > previous.workbuddy) {
+      wbCredits.reset();
+      void Promise.all([loadWorkbuddy(true), refresh()]).catch(e => setError(message(e)));
+    }
+  }, [switches]);
+
   const setProviderEnabled = async (id: string, enabled: boolean) => {
     setBusy("provider");
     setError(null);
@@ -638,6 +651,11 @@ export default function App() {
               onRefresh={demo ? undefined : () => void refreshModels()} />
           ) : page === "cloud" ? (
             <CloudAccounts
+              providers={providers}
+              onToggleSwitch={async (id, autoSwitch) => {
+                await providerUpdate(id, { autoSwitch });
+                await refresh();
+              }}
               onWorkbuddyChanged={async () => {
                 wbCredits.reset();
                 await Promise.all([loadWorkbuddy(true), refresh()]);

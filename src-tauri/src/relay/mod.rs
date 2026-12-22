@@ -1,5 +1,6 @@
 mod access;
 pub mod history;
+pub mod pool;
 pub mod trajectory;
 pub mod activity;
 pub mod auth;

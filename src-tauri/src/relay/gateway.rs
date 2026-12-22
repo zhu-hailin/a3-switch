@@ -259,9 +259,12 @@ impl Gateway {
         user_id: &str,
         body: Option<Value>,
     ) -> Result<Value, GatewayError> {
+        let base = CHECKIN_BASE;
+        #[cfg(test)]
+        let base = if self.config.base_url.starts_with("http://127.0.0.1:") { &self.config.base_url } else { base };
         let mut request = self
             .http
-            .post(format!("{CHECKIN_BASE}{path}"))
+            .post(format!("{base}{path}"))
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
             .header("Authorization", format!("Cloud-IDE-JWT {token}"))

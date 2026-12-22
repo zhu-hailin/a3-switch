@@ -82,7 +82,12 @@ export type Settings = {
   silentStart: boolean;
 };
 
+export type PoolHealth = "ready" | "empty" | "invalid" | "unauthorized" | "limited" | "network" | "unknown" | "removed";
+export const poolCheck = (provider: string, remove?: string[]) =>
+  call<{ states: Record<string, PoolHealth>; errors: string[] }>("pool_check", { provider, remove });
+
 export type ProviderConfig = {
+  autoSwitch?: boolean;
   id: string;
   name: string;
   enabled: boolean;
@@ -134,6 +139,7 @@ export const relayStart = (opts?: { port?: number; bind?: string; key?: string }
 export const relayStop = () => call<void>("relay_stop");
 
 export type RelayStats = {
+  switches: number;
   success: number;
   failed: number;
   last: ActiveRequest | null;
@@ -252,6 +258,7 @@ export const traeCloudUsages = (force = false) =>
   call<TraeCloudUsage[]>("trae_cloud_usages", { force });
 
 export type WorkBuddyCloudAccount = {
+  renewalRevoked: boolean;
   uid: string;
   nickname: string;
   avatarUrl: string;
@@ -277,8 +284,8 @@ export type WorkBuddyCloudUsage = {
 
 export const workbuddyCloudAccounts = (refresh = false) =>
   call<WorkBuddyCloudAccounts>("workbuddy_cloud_accounts", { refresh });
-export const workbuddyCloudLogin = () =>
-  call<WorkBuddyCloudAccounts>("workbuddy_cloud_login");
+export const workbuddyCloudLogin = (expectedUid?: string) =>
+  call<WorkBuddyCloudAccounts>("workbuddy_cloud_login", { expectedUid });
 export const workbuddyCloudSwitch = (uid: string) =>
   call<WorkBuddyCloudAccounts>("workbuddy_cloud_switch", { uid });
 export const workbuddyCloudRemove = (uid: string) =>

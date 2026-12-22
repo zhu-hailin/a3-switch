@@ -1798,6 +1798,7 @@ fn workbuddy_api_error(error: workbuddy::WorkBuddyError) -> ApiError {
             };
             ApiError::new(code, error.to_string())
         }
+        WorkBuddyError::RenewalRevoked => ApiError::new(StatusCode::UNAUTHORIZED, error.to_string()),
         WorkBuddyError::Other(message) if message.starts_with("WorkBuddy access token") => {
             ApiError::new(StatusCode::UNAUTHORIZED, error.to_string())
         }

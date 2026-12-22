@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod update;
+mod account_pool;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -168,6 +169,7 @@ pub struct SettingsPatch {
 pub struct ProviderPatch {
     name: Option<String>,
     enabled: Option<bool>,
+    auto_switch: Option<bool>,
     options: Option<serde_json::Value>,
     selected_models: Option<Vec<String>>,
     models_hidden: Option<bool>,
@@ -947,6 +949,7 @@ async fn workbuddy_cloud_accounts(
 #[tauri::command]
 async fn workbuddy_cloud_login(
     state: State<'_, AppState>,
+    expected_uid: Option<String>,
 ) -> Result<relay::workbuddy::CloudAccountsView, String> {
     let session = state.workbuddy.begin_login().await.map_err(|e| e.to_string())?;
     open::that_detached(&session.auth_url)
@@ -956,6 +959,14 @@ async fn workbuddy_cloud_login(
         .complete_login(&session.state)
         .await
         .map_err(|e| e.to_string())?;
+    if let Some(uid) = expected_uid {
+        if uid != login.auth.uid.trim() {
+            return Err("浏览器登录的账号与所选账号不同，未更改账号池。请切换到原账号再授权。".into());
+        }
+        if matches!(login.auth.refresh_token.trim(), "" | "PASTE_REFRESH_TOKEN") {
+            return Err("未收到新的续期凭据，原登录已保留。".into());
+        }
+    }
     state
         .workbuddy
         .add_cloud_account(&login)
@@ -1324,6 +1335,9 @@ async fn provider_update(
             if let Some(enabled) = patch.enabled {
                 provider.enabled = enabled;
             }
+            if let Some(enabled) = patch.auto_switch {
+                provider.auto_switch = enabled;
+            }
             if let Some(options) = patch.options {
                 provider.options = options;
             }
@@ -1477,6 +1491,20 @@ pub fn run() {
                     }
                 });
             }
+            // A slow account pool must not block the other provider or scheduled renewals.
+            for provider in ["trae", "workbuddy"] {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = handle.state::<AppState>();
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    loop {
+                        if let Err(error) = account_pool::monitor(&state, provider).await {
+                            relay::log::write(&format!("{provider} automatic account switch failed: {error}"));
+                        }
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                });
+            }
             // WorkBuddy keeps checking while the app is in the tray, including after sleep.
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -1496,6 +1524,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            account_pool::pool_check,
             update::check_update,
             update::download_update,
             update::install_update,

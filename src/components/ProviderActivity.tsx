@@ -10,6 +10,11 @@ const Feed = createContext<FeedState | null>(empty);
 
 // Keep balance consumers independent of per-fragment activity updates.
 type Completions = { trae: number; workbuddy: number };
+const Switches = createContext<Completions>({ trae: 0, workbuddy: 0 });
+export function useAccountSwitches() {
+  return useContext(Switches);
+}
+
 const Completed = createContext<Completions | null>(null);
 
 export function useCompletedRequests(provider: keyof Completions) {
@@ -43,10 +48,15 @@ export function ActivityFeed({ children }: { children: ReactNode }) {
   }, []);
   const trae = requests?.stats.trae?.success ?? 0;
   const workbuddy = requests?.stats.workbuddy?.success ?? 0;
+  const traeSwitches = requests?.stats.trae?.switches ?? 0;
+  const wbSwitches = requests?.stats.workbuddy?.switches ?? 0;
+  const switches = useMemo(() => ({ trae: traeSwitches, workbuddy: wbSwitches }), [traeSwitches, wbSwitches]);
   const counts = useMemo(() => ({ trae, workbuddy }), [trae, workbuddy]);
   return (
     <Completed.Provider value={ready && requests ? counts : null}>
-      <Feed.Provider value={requests}>{children}</Feed.Provider>
+      <Switches.Provider value={switches}>
+        <Feed.Provider value={requests}>{children}</Feed.Provider>
+      </Switches.Provider>
     </Completed.Provider>
   );
 }

@@ -1473,6 +1473,10 @@ impl CredentialStore {
     }
 
     pub async fn switch_cloud_account(&self, uid: &str) -> Result<TraeCloudAccountsView, AuthError> {
+        self.switch_if_current(uid, None).await
+    }
+
+    pub async fn switch_if_current(&self, uid: &str, expected: Option<&str>) -> Result<TraeCloudAccountsView, AuthError> {
         let uid = uid.trim();
         if uid.is_empty() {
             return Err(AuthError::Other("账号标识不能为空。".into()));
@@ -1578,6 +1582,10 @@ impl CredentialStore {
         let Some(target) = cloud.accounts.iter().find(|entry| entry.uid == uid).cloned() else {
             return Err(AuthError::Other("找不到该账号，请先在 Trae 客户端登录后导入。".into()));
         };
+        if expected.is_some_and(|id| cloud.active_uid.as_deref() != Some(id)
+            || inner.as_ref().is_some_and(|c| credential_uid(c) != id)) {
+            return Err(AuthError::Other("当前账号已变更，取消自动切换。".into()));
+        }
         let previous_active = cloud.active_uid.clone();
         cloud.active_uid = Some(uid.to_string());
         if let Err(error) = self.write_cloud(&cloud) {
@@ -1611,9 +1619,80 @@ impl CredentialStore {
         Ok(cloud_view(&cloud))
     }
 
+    pub async fn check_pool_account(&self, gateway: &super::gateway::Gateway, uid: &str, cleanup: bool)
+        -> Result<super::pool::Health, String>
+    {
+        use super::{gateway::GatewayError, pool::Health};
+        let Some(mut credential) = self.cloud_credential_for(uid).await else {
+            return Ok(Health::Unknown);
+        };
+        for attempt in 0..2 {
+            let result = gateway.usage(&credential.token, &credential.user_id).await;
+            let health = match result {
+                Ok(payload) => {
+                    let code = payload["code"].as_u64()
+                        .or_else(|| payload["code"].as_str()?.parse().ok()).unwrap_or(0);
+                    match code {
+                        401 | 403 | 429 => Health::http(code as u16),
+                        4011 => Health::Unauthorized,
+                        0 | 200 => Health::balance(payload["balance_summary"][0]["total_balance"].as_f64()),
+                        _ => Health::Unknown,
+                    }
+                }
+                Err(GatewayError::Http { status, .. }) => Health::http(status),
+                Err(GatewayError::Transport(_)) => Health::Network,
+                Err(_) => Health::Unknown,
+            };
+            let _renew = self.renew_lock.lock().await;
+            let Some(current) = self.cloud_credential_for(uid).await else {
+                return Ok(Health::Unknown);
+            };
+            if current.token != credential.token || current.refresh_token != credential.refresh_token {
+                credential = current;
+                continue;
+            }
+            if health != Health::Unauthorized || attempt != 0 || credential.refresh_token.trim().is_empty() {
+                if matches!(health, Health::Ready | Health::Empty) {
+                    self.clear_cloud_error(uid).await;
+                }
+                return Ok(health);
+            }
+            let local = self.read_local_login_opt();
+            let owns = local.as_ref().is_some_and(|s| credential_uid(&s.credential) == uid);
+            if let Some(snap) = local.as_ref().filter(|s| owns && credential_is_newer(&s.credential, &credential)) {
+                self.apply_local_sync(snap).await;
+                credential = snap.credential.clone();
+                continue;
+            }
+            let running = self.is_trae_running_for();
+            if owns && running {
+                return Ok(Health::Unauthorized);
+            }
+            match self.exchange_refresh_meta(&credential).await {
+                Ok(outcome) => {
+                    self.commit_refreshed_locked(uid, &credential, &outcome, local.as_ref(), owns, running).await;
+                    credential = outcome.credential;
+                }
+                Err(error @ AuthError::RefreshInvalid(_)) => {
+                    self.mark_cloud_refresh_error(uid, &credential, &error).await;
+                    if cleanup {
+                        self.remove_locked(uid).await.map_err(|e| e.to_string())?;
+                        return Ok(Health::Removed);
+                    }
+                    return Ok(Health::Invalid);
+                }
+                Err(_) => return Ok(Health::Unknown),
+            }
+        }
+        Ok(Health::Unknown)
+    }
+
     pub async fn remove_cloud_account(&self, uid: &str) -> Result<TraeCloudAccountsView, AuthError> {
-        let uid = uid.trim();
         let _renew = self.renew_lock.lock().await;
+        self.remove_locked(uid.trim()).await
+    }
+
+    async fn remove_locked(&self, uid: &str) -> Result<TraeCloudAccountsView, AuthError> {
         let inner = self.inner.lock().await;
         let current_uid = inner.as_ref().map(credential_uid);
         let mut cloud = self.cloud.lock().await;
@@ -2436,6 +2515,9 @@ impl CredentialStore {
             .send()
             .await
             .map_err(|e| AuthError::Refresh(e.to_string()))?;
+        if resp.status().is_server_error() || matches!(resp.status().as_u16(), 408 | 429) {
+            return Err(AuthError::Refresh(format!("ExchangeToken HTTP {}", resp.status())));
+        }
         resp.json::<serde_json::Value>()
             .await
             .map_err(|e| AuthError::Refresh(e.to_string()))
@@ -2463,6 +2545,51 @@ mod tests {
             client_id: DEFAULT_CLIENT_ID.into(),
             exchange_host: DEFAULT_EXCHANGE_HOST.into(),
         }
+    }
+
+    #[tokio::test]
+    async fn pool_trae_detects_and_rechecks_before_cleanup() {
+        use super::super::{gateway::{Gateway, GatewayConfig}, pool::Health};
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/trae/api/v2/pay/ide_user_ent_usage", post(|headers: axum::http::HeaderMap| async move {
+                match headers["x-uid"].to_str().unwrap() {
+                    "empty" => (StatusCode::OK, Json(json!({"balance_summary":[{"total_balance":0}]}))),
+                    "good" => (StatusCode::OK, Json(json!({"balance_summary":[{"total_balance":3}]}))),
+                    "limited" => (StatusCode::TOO_MANY_REQUESTS, Json(json!({}))),
+                    _ => (StatusCode::UNAUTHORIZED, Json(json!({}))),
+                }
+            }))
+            .route("/cloudide/api/v3/trae/oauth/ExchangeToken", post(|| async {
+                (StatusCode::UNAUTHORIZED, Json(json!({"ResponseMetadata":{"Error":{"Code":"20101"}}})))
+            }));
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut config = GatewayConfig::from_env();
+        config.base_url = base.clone();
+        let gateway = Gateway::new(config);
+        let dir = tempfile::tempdir().unwrap();
+        let mut cloud = TraeCloudAccountsFile::default();
+        for uid in ["empty","limited","bad","good"] {
+            let mut c = sample_credential(uid, &format!("token-{uid}"));
+            c.exchange_host = base.clone();
+            c.refresh_token = format!("rt-{uid}");
+            cloud.upsert(uid, &c, None, None);
+        }
+        cloud.active_uid = Some("empty".into());
+        wb_session::save_json(&dir.path().join(CLOUD_ACCOUNTS_FILE), &cloud, false).unwrap();
+        let store = test_store(dir.path(), None, false);
+        for (uid, expected) in [("empty",Health::Empty), ("limited",Health::Limited), ("good",Health::Ready)] {
+            assert_eq!(store.check_pool_account(&gateway, uid, true).await.unwrap(), expected);
+        }
+        assert_eq!(store.check_pool_account(&gateway, "bad", false).await.unwrap(), Health::Invalid);
+        assert_eq!(store.check_pool_account(&gateway, "bad", true).await.unwrap(), Health::Removed);
+        assert_eq!(store.cloud_accounts().await.accounts.len(), 3);
+        store.switch_if_current("good", Some("empty")).await.unwrap();
+        assert!(store.switch_if_current("limited", Some("empty")).await.is_err());
+        assert_eq!(store.cloud_accounts().await.active_uid.as_deref(), Some("good"));
+        task.abort();
     }
 
     #[tokio::test]

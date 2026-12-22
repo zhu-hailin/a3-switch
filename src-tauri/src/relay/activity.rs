@@ -7,6 +7,7 @@ use tokio::sync::watch;
 
 #[derive(Clone, Default, Serialize)]
 struct Stats {
+    switches: u64,
     success: u64,
     failed: u64,
     last: Option<Request>,
@@ -47,6 +48,15 @@ impl Activity {
             feed: watch::Sender::default(),
             history: History::with_dir(dir),
         }
+    }
+
+    pub fn account_switched(&self, provider: &'static str) {
+        self.feed.send_modify(|s| {
+            let stats = s.stats.entry(provider).or_default();
+            stats.switches += 1;
+            stats.error = None;
+            s.revision += 1;
+        });
     }
 
     pub fn is_busy(&self) -> bool {

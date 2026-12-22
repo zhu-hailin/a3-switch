@@ -631,6 +631,18 @@ code {
   font-size: 12px;
 }
 
+.pool-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 10px 0 14px;
+}
+.pool-controls .cloud-renew { margin-left: auto; }
+.pool-health { font-size: 12px; color: var(--secondary); }
+.pool-health[data-health="ready"] { color: var(--online); }
+.pool-health:is([data-health="invalid"], [data-health="empty"]) { color: var(--error-text); }
+
 .cloud-badge {
   flex: none;
   padding: 1px 7px;

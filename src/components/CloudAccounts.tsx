@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   inTauri,
+  poolCheck,
+  type PoolHealth,
+  type ProviderConfig,
   traeCloudAccounts,
   traeCloudCancelAdd,
   traeCloudCheckin,
@@ -35,7 +38,11 @@ import {
 } from "../cloudUsageCache";
 import { ProviderMark } from "./icons";
 
+import { useAccountSwitches } from "./ProviderActivity";
+
 type Props = {
+  providers: ProviderConfig[];
+  onToggleSwitch: (id: string, enabled: boolean) => Promise<void>;
   onWorkbuddyChanged: () => Promise<void> | void;
   onTraeChanged: () => Promise<void> | void;
 };
@@ -126,7 +133,98 @@ function QuotaBar({ usage, loading }: { usage?: CloudQuotaUsage; loading: boolea
   );
 }
 
-export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
+const healthLabels: Record<PoolHealth, string> = {
+  ready: "当前可用", empty: "额度耗尽", invalid: "登录失效", unauthorized: "授权待确认",
+  limited: "限流中", network: "网络异常", unknown: "暂无法确认", removed: "已清理",
+};
+
+function usePool(
+  id: "trae" | "workbuddy",
+  accounts: { uid: string; nickname: string; active: boolean }[],
+  props: Pick<Props, "providers" | "onToggleSwitch">,
+  busy: string | null, setBusy: (v: string | null) => void,
+  setError: (v: string | null) => void, reload: () => Promise<void>, disabled: boolean,
+) {
+  const [states, setStates] = useState<Record<string, PoolHealth>>({});
+  const [notice, setNotice] = useState("");
+  const switches = useAccountSwitches()[id];
+  const last = useRef(switches);
+  const enabled = props.providers.find(p => p.id === id)?.autoSwitch ?? false;
+  const invalid = accounts.filter(a => !a.active && states[a.uid] === "invalid");
+  const activeInvalid = accounts.some(a => a.active && states[a.uid] === "invalid");
+  const reset = () => { setStates({}); setNotice(""); };
+  useEffect(() => {
+    if (last.current === switches) return;
+    last.current = switches;
+    reset();
+    setNotice("已自动切换账号");
+    void reload();
+  }, [switches]);
+  useEffect(() => {
+    if (busy && !busy.startsWith("pool-") && busy !== "rename") reset();
+  }, [busy]);
+
+  const run = async (action: "check" | "clean" | "switch") => {
+    const clean = action === "clean";
+    if (clean) {
+      const names = invalid.map(a => a.nickname + " · " + maskUid(a.uid)).join("\n");
+      if (!invalid.length || !window.confirm(`清理以下 ${invalid.length} 个失效账号？\n${names}\n\n将复检后删除本机保存的凭据。当前账号和已恢复的账号会保留。`)) return;
+    }
+    setBusy("pool-" + action);
+    setError(null);
+    setNotice("");
+    try {
+      if (action === "switch") {
+        await props.onToggleSwitch(id, !enabled);
+        return;
+      }
+      if (!clean) setStates({});
+      const result = await poolCheck(id, clean ? invalid.map(a => a.uid) : undefined);
+      const values = Object.values(result.states);
+      setStates(previous => clean ? { ...previous, ...result.states } : result.states);
+      const removed = values.filter(s => s === "removed").length;
+      const ready = values.filter(s => s === "ready").length;
+      setNotice(clean ? `已清理 ${removed} 个，保留 ${invalid.length - removed} 个`
+        : `正常 ${ready} / ${accounts.length}`);
+      await reload();
+      if (result.errors.length) setError(result.errors.join("；"));
+    } catch (e) {
+      setError(reason(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const locked = !!busy || disabled || !inTauri();
+  return {
+    reset,
+    badge(uid: string) {
+      const value = states[uid];
+      return value && <span className="pool-health" data-health={value}>{healthLabels[value]}</span>;
+    },
+    controls: (
+      <div className="pool-controls">
+        <button className="button" disabled={locked || !accounts.length} onClick={() => void run("check")}>
+          {busy === "pool-check" ? "检测中…" : "一键检测"}
+        </button>
+        <button className="button" disabled={locked || !invalid.length} onClick={() => void run("clean")}
+          title="只清理已确认登录失效的非当前账号">
+          {busy === "pool-clean" ? "复检中…" : `清理失效账号${invalid.length ? " (" + invalid.length + ")" : ""}`}
+        </button>
+        <span className="cloud-account-meta" role="status">
+          {notice}{activeInvalid && " · 当前账号失效，切换后可清理"}
+        </span>
+        <button className="button cloud-renew" aria-pressed={enabled} aria-label={(id === "trae" ? "Trae" : "WorkBuddy") + " 自动切号"}
+          disabled={locked} onClick={() => void run("switch")}
+          title="当前账号登录失效或额度为零时，自动切换到本供应商内有余额的可用账号">
+          自动切号：{enabled ? "开" : "关"}
+        </button>
+      </div>
+    ),
+  };
+}
+
+export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps }: Props) {
   const usages = useSyncExternalStore(
     subscribeCloudUsage,
     () => getCloudUsage("workbuddy")
@@ -239,8 +337,34 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
     };
   }, [load, loadTrae, loadUsages, loadTraeUsages]);
 
+  // Read only the local vault while this page is open; no upstream calls.
+  useEffect(() => {
+    if (!inTauri() || busy || refreshing || loading) return;
+    let live = true;
+    const read = () => {
+      if (document.hidden) return;
+      void workbuddyCloudAccounts().then(next => {
+        if (live) setData(next);
+      }).catch(e => { if (live) setError(reason(e)); });
+    };
+    const timer = window.setInterval(read, 60000);
+    document.addEventListener("visibilitychange", read);
+    return () => {
+      live = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", read);
+    };
+  }, [busy, refreshing, loading]);
+
+  const wbPool = usePool("workbuddy", data?.accounts ?? [], poolProps, busy, setBusy, setError,
+    async () => { await load(); await loadUsages(true); }, refreshing || loading || usageLoading);
+  const traePool = usePool("trae", traeData?.accounts ?? [], poolProps, traeBusy, setTraeBusy, setTraeError,
+    async () => { await loadTrae(); await loadTraeUsages(true); }, refreshing || traeLoading || traeUsageLoading);
+
   const refreshAll = async () => {
     if (!inTauri() || refreshing || busy !== null || traeBusy !== null) return;
+    wbPool.reset();
+    traePool.reset();
     setRefreshing(true);
     try {
       // Re-check availability (including token renewal) before fetching quotas,
@@ -253,14 +377,19 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
     }
   };
 
-  const addAccount = async () => {
+  const addAccount = async (account?: WorkBuddyCloudAccount) => {
     if (!inTauri() || busy !== null) return;
-    setBusy("login");
+    setBusy(account ? "reauth:" + account.uid : "login");
     setError(null);
     try {
-      const next = await workbuddyCloudLogin();
-      if (alive.current) setData(next);
+      const next = await workbuddyCloudLogin(account?.uid);
+      if (!alive.current) return;
+      setData(next);
+      setRenews({});
       void loadUsages(true);
+      const updated = next.accounts.find(a => a.uid === (account?.uid ?? next.activeUid));
+      if (account && !updated?.refreshable) setError("未获得新的续期授权，请重新登录原账号。");
+      if (updated?.active) await onWorkbuddyChanged();
     } catch (cause) {
       if (alive.current) setError(reason(cause));
     } finally {
@@ -662,6 +791,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
           </div>
         </div>
 
+        {wbPool.controls}
         {error && <p className="cloud-error" role="alert">{error}</p>}
 
         {loading && !data ? (
@@ -725,6 +855,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
                     ) : (
                       <>
                         <strong>{account.nickname || "WorkBuddy"}</strong>
+                        {wbPool.badge(account.uid)}
                         {account.active && <span className="cloud-badge">当前使用</span>}
                         <button
                           type="button"
@@ -740,9 +871,9 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
                   </div>
                   <div className="cloud-account-meta">
                     <span title={account.uid}>UID {maskUid(account.uid)}</span>
-                    <span>{formatExpiry(account.expiresAt)}</span>
-                    <span>
-                      {account.refreshable
+                    <span>访问凭据{formatExpiry(account.expiresAt)}</span>
+                    <span className={account.renewalRevoked ? "cloud-account-error" : undefined}>
+                      {account.renewalRevoked ? "续期授权已失效" : account.refreshable
                         ? data.autoRenew ? "提前 10 天自动续期" : "自动续期已关闭"
                         : "自动续期不可用"}
                     </span>
@@ -751,7 +882,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
                         {checkins[account.uid].error ?? checkinText(checkins[account.uid].outcome)}
                       </span>
                     )}
-                    {renews[account.uid] && (
+                    {!account.renewalRevoked && renews[account.uid] && (
                       <span className={renews[account.uid].error ? "cloud-checkin is-bad" : "cloud-checkin"}>
                         {renews[account.uid].error ?? `已续期 · ${formatExpiry(renews[account.uid].expiresAt)}`}
                       </span>
@@ -761,11 +892,20 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
                     <span className="cloud-quota-label">剩余额度</span>
                     <QuotaBar usage={usages[account.uid]} loading={usageLoading} />
                   </div>
-                  {account.lastError && (
+                  {account.renewalRevoked && (
+                    <p className="cloud-account-error" role="alert">请用原账号重新授权。仅续期失效不会清理账号。</p>
+                  )}
+                  {!account.renewalRevoked && account.lastError && (
                     <p className="cloud-account-error" role="alert">{account.lastError}</p>
                   )}
                 </div>
                 <div className="cloud-account-actions">
+                  {account.renewalRevoked && account.uid !== "local" && (
+                    <button type="button" className="button" disabled={busy !== null}
+                      onClick={() => void addAccount(account)}>
+                      {busy === "reauth:" + account.uid ? "等待授权…" : "重新授权"}
+                    </button>
+                  )}
                   {!account.active && (
                     <button
                       type="button"
@@ -837,6 +977,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
           </div>
         </div>
 
+        {traePool.controls}
         {traeError && <p className="cloud-error" role="alert">{traeError}</p>}
         {traeBusy === "add-wait" && traeAddBackup && (
           <p className="cloud-add-hint" role="status">
@@ -909,6 +1050,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
                       ) : (
                         <>
                           <strong>{account.nickname || "Trae"}</strong>
+                          {traePool.badge(account.uid)}
                           {account.active && <span className="cloud-badge">当前使用</span>}
                           <button
                             type="button"
