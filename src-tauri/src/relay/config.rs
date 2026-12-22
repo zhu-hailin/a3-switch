@@ -66,7 +66,6 @@ pub struct ProviderConfig {
     pub id: String,
     pub name: String,
     pub enabled: bool,
-    pub auto_checkin: bool,
     pub last_checkin_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_workbuddy_checkin: Option<super::workbuddy::CheckinOutcome>,
@@ -84,7 +83,6 @@ impl Default for ProviderConfig {
             id: String::new(),
             name: String::new(),
             enabled: false,
-            auto_checkin: false,
             last_checkin_at: None,
             last_workbuddy_checkin: None,
             options: serde_json::json!({}),

@@ -86,7 +86,6 @@ export type ProviderConfig = {
   id: string;
   name: string;
   enabled: boolean;
-  autoCheckin: boolean;
   lastCheckinAt: string | null;
   /** Adapter settings: baseUrl, port, workDir, timeoutSeconds, ... */
   options: Record<string, unknown>;
@@ -240,6 +239,8 @@ export const traeCloudRemove = (uid: string) =>
   call<TraeCloudAccounts>("trae_cloud_remove", { uid });
 export const traeCloudRename = (uid: string, name: string) =>
   call<TraeCloudAccounts>("trae_cloud_rename", { uid, name });
+export const traeCloudCheckin = (uid: string) =>
+  call<Record<string, unknown>>("trae_cloud_checkin", { uid });
 
 export type TraeCloudUsage = {
   uid: string;
@@ -264,6 +265,7 @@ export type WorkBuddyCloudAccount = {
 export type WorkBuddyCloudAccounts = {
   activeUid: string | null;
   autoRenew: boolean;
+  autoCheckin: boolean;
   accounts: WorkBuddyCloudAccount[];
 };
 
@@ -285,6 +287,8 @@ export const workbuddyCloudRename = (uid: string, name: string) =>
   call<WorkBuddyCloudAccounts>("workbuddy_cloud_rename", { uid, name });
 export const workbuddyCloudSetAutoRenew = (enabled: boolean) =>
   call<WorkBuddyCloudAccounts>("workbuddy_cloud_set_auto_renew", { enabled });
+export const workbuddyCloudSetAutoCheckin = (enabled: boolean) =>
+  call<WorkBuddyCloudAccounts>("workbuddy_cloud_set_auto_checkin", { enabled });
 export const workbuddyCloudUsages = (force = false) =>
   call<WorkBuddyCloudUsage[]>("workbuddy_cloud_usages", { force });
 
@@ -317,6 +321,17 @@ export type WorkBuddyCloudCheckinReport = {
 };
 export const workbuddyCloudCheckin = () =>
   call<WorkBuddyCloudCheckinReport>("workbuddy_cloud_checkin");
+
+export type WorkBuddyCloudRenewResult = {
+  uid: string;
+  expiresAt: string | null;
+  error: string | null;
+};
+export type WorkBuddyCloudRenewReport = {
+  results: WorkBuddyCloudRenewResult[];
+};
+export const workbuddyCloudRenew = () =>
+  call<WorkBuddyCloudRenewReport>("workbuddy_cloud_renew");
 
 export const workbuddySetAuth = (input: {
   accessToken: string;

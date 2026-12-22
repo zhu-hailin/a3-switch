@@ -536,6 +536,7 @@ struct CloudAccountsFile {
     stale_primary: Option<String>,
     #[serde(default = "default_auto_renew")]
     auto_renew: bool,
+    auto_checkin: bool,
     accounts: Vec<CloudAccount>,
 }
 
@@ -546,6 +547,7 @@ impl Default for CloudAccountsFile {
             active_uid: None,
             stale_primary: None,
             auto_renew: true,
+            auto_checkin: false,
             accounts: Vec::new(),
         }
     }
@@ -609,6 +611,7 @@ pub struct CloudAccountView {
 pub struct CloudAccountsView {
     pub active_uid: Option<String>,
     pub auto_renew: bool,
+    pub auto_checkin: bool,
     pub accounts: Vec<CloudAccountView>,
 }
 
@@ -640,6 +643,20 @@ pub struct CloudCheckinResult {
 pub struct CloudCheckinReport {
     pub active_uid: Option<String>,
     pub results: Vec<CloudCheckinResult>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudRenewResult {
+    pub uid: String,
+    pub expires_at: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudRenewReport {
+    pub results: Vec<CloudRenewResult>,
 }
 
 fn renew_due(token: &str, now: i64) -> bool {
@@ -1402,7 +1419,12 @@ impl WorkBuddy {
             }
         }
         accounts.sort_by_key(|account| !account.active);
-        Ok(CloudAccountsView { active_uid, auto_renew: cloud.auto_renew, accounts })
+        Ok(CloudAccountsView {
+            active_uid,
+            auto_renew: cloud.auto_renew,
+            auto_checkin: cloud.auto_checkin,
+            accounts,
+        })
     }
 
     async fn probe_cloud_auth(&self, uid: &str, observed: &Credential) -> Result<(Credential, reqwest::Response), WorkBuddyError> {
@@ -1534,6 +1556,19 @@ impl WorkBuddy {
         self.cloud_accounts().await
     }
 
+    pub async fn set_cloud_auto_checkin(&self, enabled: bool) -> Result<CloudAccountsView, WorkBuddyError> {
+        {
+            let mut state = self.state.lock().await;
+            state.cloud.auto_checkin = enabled;
+            self.write_cloud(&state.cloud).map_err(WorkBuddyError::Other)?;
+        }
+        self.cloud_accounts().await
+    }
+
+    pub async fn cloud_auto_checkin_enabled(&self) -> bool {
+        self.state.lock().await.cloud.auto_checkin
+    }
+
     async fn cloud_targets(&self) -> (Option<String>, Vec<(String, Credential, bool)>) {
         let state = self.state.lock().await;
         let live = state.active.clone();
@@ -1661,6 +1696,37 @@ impl WorkBuddy {
             }
         }
         CloudCheckinReport { active_uid, results }
+    }
+
+    /// Force a token refresh for every saved account, ignoring the usual
+    /// near-expiry window. A successful rotation persists both the primary
+    /// credential and the vault so the new refresh tokens survive a restart.
+    pub async fn cloud_renew_all(&self) -> CloudRenewReport {
+        let (_, targets) = self.cloud_targets().await;
+        let work = targets.into_iter().map(|(uid, credential, _)| async move {
+            let result = tokio::time::timeout(Duration::from_secs(25), async {
+                self.rotate_if_needed(&uid, &credential).await
+            })
+            .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(_) => Err(WorkBuddyError::Other("续期超时".into())),
+            };
+            match result {
+                Ok(next) => CloudRenewResult {
+                    uid,
+                    expires_at: expiry_iso(&next.auth.access_token),
+                    error: None,
+                },
+                Err(error) => CloudRenewResult {
+                    uid,
+                    expires_at: None,
+                    error: Some(Self::status_message(&error)),
+                },
+            }
+        });
+        let results = futures_util::future::join_all(work).await;
+        CloudRenewReport { results }
     }
 
     async fn cloud_checkin_for(
@@ -3011,6 +3077,63 @@ mod tests {
         assert!(!view.auto_renew);
         let reopened = WorkBuddy::from_path(&dir, path.clone());
         assert!(!reopened.cloud_accounts().await.unwrap().auto_renew);
+        task.abort();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn manual_cloud_renew_rotates_every_account_and_auto_checkin_persists() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use axum::{routing::post, Router, Json};
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let refreshed = Arc::new(AtomicUsize::new(0));
+        let counter = refreshed.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let domain = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/v2/plugin/auth/token/refresh",
+            post(move |headers: axum::http::HeaderMap| {
+                let counter = counter.clone();
+                async move {
+                    let refresh = headers["x-refresh-token"].to_str().unwrap_or("");
+                    let uid_tag = headers["x-user-id"].to_str().unwrap_or("");
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "accessToken": format!("test.{}.sig", URL_SAFE_NO_PAD.encode(br#"{"exp":9999999999}"#)),
+                        "refreshToken": format!("rotated-{uid_tag}-{refresh}"),
+                    }))
+                }
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("test-app");
+        let path = dir.join(AUTH_FILE_NAME);
+        wb_session::save(&path, &fake_auth(&domain, "acct-a", "a"), false).unwrap();
+        let client = WorkBuddy::from_path(&dir, path.clone());
+        client.add_cloud_account(&fake_login(&domain, "acct-b", "b")).await.unwrap();
+
+        let report = client.cloud_renew_all().await;
+        assert_eq!(report.results.len(), 2);
+        assert!(report.results.iter().all(|row| row.error.is_none()));
+        assert!(report.results.iter().all(|row| row.expires_at.is_some()));
+        assert_eq!(refreshed.load(Ordering::SeqCst), 2);
+        {
+            let state = client.state.lock().await;
+            assert_eq!(state.current("acct-a").unwrap().auth.refresh_token, "rotated-acct-a-refresh-a");
+            assert_eq!(state.current("acct-b").unwrap().auth.refresh_token, "rotated-acct-b-refresh-b");
+        }
+        let reopened = WorkBuddy::from_path(&dir, path.clone());
+        assert_eq!(reopened.state.lock().await.current("acct-b").unwrap().auth.refresh_token, "rotated-acct-b-refresh-b");
+        // A second manual renew uses the rotated refresh tokens.
+        client.cloud_renew_all().await;
+        assert_eq!(refreshed.load(Ordering::SeqCst), 4);
+
+        assert!(!reopened.cloud_auto_checkin_enabled().await);
+        let view = client.set_cloud_auto_checkin(true).await.unwrap();
+        assert!(view.auto_checkin);
+        let reopened = WorkBuddy::from_path(&dir, path.clone());
+        assert!(reopened.cloud_auto_checkin_enabled().await);
         task.abort();
     }
 

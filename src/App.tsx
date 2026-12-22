@@ -406,33 +406,6 @@ export default function App() {
     }
   };
 
-  const setProviderCheckin = async (id: string, autoCheckin: boolean) => {
-    setBusy("provider");
-    setError(null);
-    try {
-      await providerUpdate(id, { autoCheckin });
-      // WorkBuddy's background task reads the current settings on each tick.
-      if (id === "trae" && autoCheckin) {
-        try {
-          await checkinNow();
-          void refreshCloudUsage("trae");
-          void traeBalance.refresh();
-        } catch (e) {
-          const detail = message(e);
-          if (!detail.includes("已经签到")) {
-            setError("自动签到开启，但本次签到失败：" + detail);
-          }
-        }
-        await loadTraeCheckin();
-      }
-      await refresh();
-    } catch (e) {
-      setError(message(e));
-    } finally {
-      setBusy(null);
-    }
-  };
-
   async function createAccessKey(name: string) {
     const created = demo ? createPreviewKey(name) : await keyCreate(name);
     setConfig((previous) => previous
@@ -724,9 +697,6 @@ export default function App() {
               busy={busy}
               onDetails={() => open(provider.id + "/interactions")}
               onToggleEnabled={(enabled) => void setProviderEnabled(provider.id, enabled)}
-              onToggleCheckin={(autoCheckin) =>
-                void setProviderCheckin(provider.id, autoCheckin)
-              }
               onReconnect={loadWorkbuddy}
               onSaveAuth={saveWorkbuddyAuth}
               onLogin={loginWorkbuddy}
@@ -740,9 +710,6 @@ export default function App() {
               busy={busy}
               onDetails={() => open(provider.id + "/interactions")}
               onToggleEnabled={(enabled) => void setProviderEnabled(provider.id, enabled)}
-              onToggleCheckin={(autoCheckin) =>
-                void setProviderCheckin(provider.id, autoCheckin)
-              }
               checkin={checkin}
               usage={traeBalance.usage}
               checkinBusy={busy === "checkin" || busy === "provider"}

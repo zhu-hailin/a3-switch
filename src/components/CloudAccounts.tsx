@@ -3,6 +3,7 @@ import {
   inTauri,
   traeCloudAccounts,
   traeCloudCancelAdd,
+  traeCloudCheckin,
   traeCloudImport,
   traeCloudPollAdd,
   traeCloudPrepareAdd,
@@ -14,6 +15,8 @@ import {
   workbuddyCloudLogin,
   workbuddyCloudRemove,
   workbuddyCloudRename,
+  workbuddyCloudRenew,
+  workbuddyCloudSetAutoCheckin,
   workbuddyCloudSetAutoRenew,
   workbuddyCloudSwitch,
   type TraeCloudAccount,
@@ -22,6 +25,7 @@ import {
   type WorkBuddyCloudAccount,
   type WorkBuddyCloudAccounts,
   type WorkBuddyCloudCheckinResult,
+  type WorkBuddyCloudRenewResult,
 } from "../bindings";
 import {
   getCloudUsage,
@@ -133,6 +137,8 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
   );
   const [data, setData] = useState<WorkBuddyCloudAccounts | null>(null);
   const [checkins, setCheckins] = useState<Record<string, WorkBuddyCloudCheckinResult>>({});
+  const [renews, setRenews] = useState<Record<string, WorkBuddyCloudRenewResult>>({});
+  const [traeCheckins, setTraeCheckins] = useState<Record<string, { ok: boolean; message: string }>>({});
   const [loading, setLoading] = useState(true);
   const [usageLoading, setUsageLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -458,6 +464,40 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
     }
   };
 
+  const checkinTrae = async (account: TraeCloudAccount) => {
+    if (!inTauri() || traeBusy !== null || !account.active) return;
+    setTraeBusy(`checkin:${account.uid}`);
+    setTraeError(null);
+    setTraeCheckins((previous) => {
+      const next = { ...previous };
+      delete next[account.uid];
+      return next;
+    });
+    try {
+      await traeCloudCheckin(account.uid);
+      if (alive.current) {
+        setTraeCheckins((previous) => ({
+          ...previous,
+          [account.uid]: { ok: true, message: "今日签到成功" },
+        }));
+      }
+      void loadTraeUsages(true);
+      await onTraeChanged();
+    } catch (cause) {
+      if (alive.current) {
+        setTraeCheckins((previous) => ({
+          ...previous,
+          [account.uid]: { ok: false, message: reason(cause) },
+        }));
+      }
+    } finally {
+      if (alive.current) {
+        setTraeData(await traeCloudAccounts().catch(() => traeData));
+        setTraeBusy(null);
+      }
+    }
+  };
+
   const removeTrae = async (account: TraeCloudAccount) => {
     if (!inTauri() || traeBusy !== null || account.active) return;
     if (!window.confirm(`确定删除账号「${account.nickname}」吗？将移除本机保存的该账号凭据。`)) {
@@ -520,6 +560,38 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
     }
   };
 
+  const toggleAutoCheckin = async () => {
+    if (!inTauri() || busy !== null || !data) return;
+    setBusy("auto-checkin");
+    setError(null);
+    try {
+      const next = await workbuddyCloudSetAutoCheckin(!data.autoCheckin);
+      if (alive.current) setData(next);
+    } catch (cause) {
+      if (alive.current) setError(reason(cause));
+    } finally {
+      if (alive.current) setBusy(null);
+    }
+  };
+
+  const renewAll = async () => {
+    if (!inTauri() || busy !== null || !data?.accounts.length) return;
+    setBusy("renew-all");
+    setError(null);
+    try {
+      const report = await workbuddyCloudRenew();
+      if (!alive.current) return;
+      setRenews(Object.fromEntries(report.results.map((item) => [item.uid, item])));
+      await load();
+      void loadUsages(true);
+      await onWorkbuddyChanged();
+    } catch (cause) {
+      if (alive.current) setError(reason(cause));
+    } finally {
+      if (alive.current) setBusy(null);
+    }
+  };
+
   return (
     <div className="page-content">
       <header className="page-heading">
@@ -549,6 +621,25 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
               onClick={() => void checkinAll()}
             >
               {busy === "checkin" ? "签到中…" : "一键签到"}
+            </button>
+            <button
+              type="button"
+              className="button cloud-renew"
+              aria-pressed={data?.autoCheckin ?? false}
+              title="每天首次检查时自动为账号池中的所有账号签到"
+              disabled={!inTauri() || loading || busy !== null || !data}
+              onClick={() => void toggleAutoCheckin()}
+            >
+              {busy === "auto-checkin" ? "保存中…" : `自动一键签到：${data?.autoCheckin ? "开" : "关"}`}
+            </button>
+            <button
+              type="button"
+              className="button"
+              title="立即为账号池中的所有账号续期 token"
+              disabled={!inTauri() || loading || busy !== null || !data?.accounts.length}
+              onClick={() => void renewAll()}
+            >
+              {busy === "renew-all" ? "续期中…" : "手动续期"}
             </button>
             <button
               type="button"
@@ -660,6 +751,11 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
                         {checkins[account.uid].error ?? checkinText(checkins[account.uid].outcome)}
                       </span>
                     )}
+                    {renews[account.uid] && (
+                      <span className={renews[account.uid].error ? "cloud-checkin is-bad" : "cloud-checkin"}>
+                        {renews[account.uid].error ?? `已续期 · ${formatExpiry(renews[account.uid].expiresAt)}`}
+                      </span>
+                    )}
                   </div>
                   <div className="cloud-account-quota">
                     <span className="cloud-quota-label">剩余额度</span>
@@ -704,6 +800,18 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
             Trae
           </h2>
           <div className="section-actions">
+            <button
+              type="button"
+              className="button"
+              title="为当前使用（选中）的账号领取今日积分；Trae 只能一台设备签到"
+              disabled={!inTauri() || traeLoading || traeBusy !== null || busy !== null || !traeData?.accounts.some((account) => account.active)}
+              onClick={() => {
+                const active = traeData?.accounts.find((account) => account.active);
+                if (active) void checkinTrae(active);
+              }}
+            >
+              {traeBusy?.startsWith("checkin:") ? "签到中…" : "签到"}
+            </button>
             <button
               type="button"
               className="button button-primary"
@@ -818,6 +926,11 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged }: Props) {
                       <span title={account.uid}>UID {maskUid(account.uid)}</span>
                       <span>{formatExpiry(account.expiresAt)}</span>
                       <span>{account.refreshable ? "临近过期自动续期" : "自动续期不可用"}</span>
+                      {traeCheckins[account.uid] && (
+                        <span className={traeCheckins[account.uid].ok ? "cloud-checkin" : "cloud-checkin is-bad"}>
+                          {traeCheckins[account.uid].message}
+                        </span>
+                      )}
                     </div>
                     <div className="cloud-account-quota">
                       <span className="cloud-quota-label">剩余额度</span>

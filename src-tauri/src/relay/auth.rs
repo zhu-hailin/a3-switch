@@ -1310,6 +1310,25 @@ impl CredentialStore {
         targets
     }
 
+    /// Credential for one saved pool account, preferring the live login when
+    /// it belongs to that account. Used by the per-account check-in so the
+    /// claim always runs with the selected account's own token.
+    pub async fn cloud_credential_for(&self, uid: &str) -> Option<Credential> {
+        let uid = uid.trim();
+        let inner = self.inner.lock().await.clone();
+        let inner_matches = inner
+            .as_ref()
+            .is_some_and(|credential| credential_uid(credential) == uid);
+        let cloud = self.cloud.lock().await;
+        let account = cloud.accounts.iter().find(|account| account.uid == uid)?;
+        let credential = if inner_matches {
+            inner.unwrap_or_else(|| account.credential.clone())
+        } else {
+            account.credential.clone()
+        };
+        (!credential.token.trim().is_empty()).then_some(credential)
+    }
+
     pub async fn import_cloud_credential(
         &self,
         credential: Credential,
@@ -2493,6 +2512,27 @@ mod tests {
         let view = reopened.cloud_accounts().await;
         assert_eq!(view.accounts.len(), 1);
         assert!(view.accounts.iter().all(|item| item.uid != "uid-b"));
+    }
+
+    #[tokio::test]
+    async fn cloud_credential_for_returns_only_the_requested_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLOUD_ACCOUNTS_FILE);
+        let a = sample_credential("uid-a", "token-a");
+        let b = sample_credential("uid-b", "token-b");
+        let mut cloud = TraeCloudAccountsFile::default();
+        cloud.upsert("uid-a", &a, None, None);
+        cloud.upsert("uid-b", &b, None, None);
+        cloud.active_uid = Some("uid-a".into());
+        wb_session::save_json(&path, &cloud, false).unwrap();
+
+        let mut store = CredentialStore::with_config_dir(dir.path());
+        store.local_storage_override = Some(dir.path().join("missing-storage.json"));
+        store.trae_running_override = Some(false);
+        assert_eq!(store.cloud_credential_for("uid-a").await.unwrap().token, "token-a");
+        assert_eq!(store.cloud_credential_for("uid-b").await.unwrap().token, "token-b");
+        assert!(store.cloud_credential_for("missing").await.is_none());
+        assert_eq!(store.cloud_credential_for(" uid-b ").await.unwrap().user_id, "uid-b");
     }
 
     #[tokio::test]

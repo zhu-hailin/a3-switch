@@ -24,7 +24,6 @@ type Props = {
   modelList: ReactNode;
   busy: string | null;
   onToggleEnabled: (enabled: boolean) => void;
-  onToggleCheckin: (enabled: boolean) => void;
   onReconnect: (force?: boolean) => Promise<void>;
   onSaveAuth: (input: null | {
     accessToken: string;
@@ -53,7 +52,6 @@ export function WorkBuddyPage({
   busy,
   onDetails,
   onToggleEnabled,
-  onToggleCheckin,
   onSaveAuth,
   onReconnect,
   onLogin,
@@ -140,17 +138,6 @@ export function WorkBuddyPage({
           <h1>{providerName(provider)}</h1>
         </div>
         <div className="page-switches">
-          <label className="switch-field">
-            <span>自动每日签到</span>
-            <input
-              type="checkbox"
-              role="switch"
-              className="switch"
-              checked={provider.autoCheckin}
-              onChange={(event) => onToggleCheckin(event.target.checked)}
-              disabled={busy === "provider"}
-            />
-          </label>
           <label className="switch-field">
             <span>启用供应商</span>
             <input

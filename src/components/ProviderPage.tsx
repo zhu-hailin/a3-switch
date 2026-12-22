@@ -20,7 +20,6 @@ type Props = {
   usage: UsageView | null;
   checkinBusy: boolean;
   onToggleEnabled: (enabled: boolean) => void;
-  onToggleCheckin: (enabled: boolean) => void;
   onCheckinNow: () => void;
 };
 
@@ -38,7 +37,6 @@ export function ProviderPage({
   checkinBusy,
   onDetails,
   onToggleEnabled,
-  onToggleCheckin,
   onCheckinNow,
 }: Props) {
   const providerTitle = (
@@ -54,17 +52,6 @@ export function ProviderPage({
       <header className="page-heading">
         {providerTitle}
         <div className="page-switches">
-          <label className="switch-field">
-            <span>自动每日签到</span>
-            <input
-              type="checkbox"
-              role="switch"
-              className="switch"
-              checked={provider.autoCheckin}
-              onChange={(event) => onToggleCheckin(event.target.checked)}
-              disabled={busy === "provider"}
-            />
-          </label>
           <label className="switch-field">
             <span>启用供应商</span>
             <input

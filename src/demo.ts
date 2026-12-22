@@ -48,7 +48,6 @@ export const demoConfig: AppConfig = {
       id: "trae",
       name: "Trae",
       enabled: true,
-      autoCheckin: false,
       lastCheckinAt: null,
       options: {
         baseUrl: "api.example.com",
@@ -59,7 +58,7 @@ export const demoConfig: AppConfig = {
       modelsHidden: false,
     },
     {
-      id: "workbuddy", name: "WorkBuddy", enabled: true, autoCheckin: false,
+      id: "workbuddy", name: "WorkBuddy", enabled: true,
       lastCheckinAt: null, options: {}, selectedModels: [], modelsHidden: false,
     },
   ],
