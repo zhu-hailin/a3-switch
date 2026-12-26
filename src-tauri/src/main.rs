@@ -3,6 +3,8 @@
 
 mod update;
 mod account_pool;
+mod checkin;
+mod doubao_checkin;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -42,11 +44,10 @@ pub struct AppState {
     catalog: Arc<server::Catalog>,
     /// The relay checks the current provider setting for each request.
     workbuddy: Arc<WorkBuddy>,
-    /// Serializes claims and remembers the day of this process's auto attempt.
+    /// Serializes WorkBuddy claims and account switches.
     workbuddy_auto_attempt: Mutex<Option<NaiveDate>>,
-    /// Remembers the day the whole cloud pool was checked in, so the
-    /// automatic pool claim runs once per day alongside the active account.
-    workbuddy_cloud_auto_attempt: Mutex<Option<NaiveDate>>,
+    /// Centralized check-in preferences, captured results and scheduler state.
+    checkin: checkin::CheckinManager,
     workbuddy_resume_error: Mutex<Option<String>>,
 }
 
@@ -518,6 +519,7 @@ async fn trae_cloud_rename(
         .map_err(|e| e.to_string())
 }
 
+#[cfg(test)]
 fn trae_checkin_error(result: &serde_json::Value) -> Option<String> {
     let code = result.get("code").and_then(|value| value.as_i64())?;
     if code == 0 {
@@ -533,48 +535,6 @@ fn trae_checkin_error(result: &serde_json::Value) -> Option<String> {
         .filter(|text| !text.trim().is_empty())
         .unwrap_or("签到未成功，请稍后再试。");
     Some(message.to_string())
-}
-
-/// Check in one selected Trae pool account. Trae only allows one device to
-/// check in per day, so the caller must pass the account currently in use;
-/// other pool accounts are never claimed.
-#[tauri::command]
-async fn trae_cloud_checkin(
-    state: State<'_, AppState>,
-    uid: String,
-) -> Result<serde_json::Value, String> {
-    let uid = uid.trim().to_string();
-    if uid.is_empty() {
-        return Err("账号标识不能为空。".into());
-    }
-    let active = state.store.cloud_accounts().await.active_uid;
-    if active.as_deref() != Some(uid.as_str()) {
-        return Err("只能为当前使用的账号签到。".into());
-    }
-    let credential = state
-        .store
-        .cloud_credential_for(&uid)
-        .await
-        .ok_or_else(|| "该账号缺少可用凭据，请重新登录后再试。".to_string())?;
-    let result = state
-        .gateway
-        .checkin_claim(&credential.token, &credential.user_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    if let Some(message) = trae_checkin_error(&result) {
-        return Err(message);
-    }
-    state.trae_usage_cache.lock().await.remove(uid.as_str());
-    let stamp = chrono::Utc::now().to_rfc3339();
-    let _ = state
-        .config
-        .update(|cfg| {
-            if let Some(provider) = cfg.providers.iter_mut().find(|p| p.id == "trae") {
-                provider.last_checkin_at = Some(stamp);
-            }
-        })
-        .await;
-    Ok(result)
 }
 
 fn trae_usage_summary(payload: &serde_json::Value) -> (Option<f64>, Option<f64>) {
@@ -692,46 +652,6 @@ async fn credential_info(state: State<'_, AppState>) -> Result<CredentialInfo, S
 }
 
 #[tauri::command]
-async fn checkin_status(state: State<'_, AppState>) -> Result<serde_json::Value, String> {    let cred = state.store.get().await.map_err(|e| e.to_string())?;
-    state
-        .gateway
-        .checkin_status(&cred.token, &cred.user_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn checkin_now(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let cred = state.store.get().await.map_err(|e| e.to_string())?;
-    let result = state
-        .gateway
-        .checkin_claim(&cred.token, &cred.user_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    if let Some(code) = result.get("code").and_then(|value| value.as_i64()) {
-        if code != 0 {
-            let message = result
-                .get("message")
-                .and_then(|value| value.as_str())
-                .filter(|text| !text.trim().is_empty())
-                .unwrap_or("签到未成功，请稍后再试。");
-            return Err(message.to_string());
-        }
-    }
-    state.trae_usage_cache.lock().await.remove(cred.user_id.trim());
-    let stamp = chrono::Utc::now().to_rfc3339();
-    let _ = state
-        .config
-        .update(|cfg| {
-            if let Some(provider) = cfg.providers.first_mut() {
-                provider.last_checkin_at = Some(stamp);
-            }
-        })
-        .await;
-    Ok(result)
-}
-
-#[tauri::command]
 async fn provider_usage(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     let cred = state.store.get().await.map_err(|e| e.to_string())?;
     state
@@ -747,60 +667,6 @@ fn checked_in_on<Tz: TimeZone>(provider: &ProviderConfig, now: &DateTime<Tz>) ->
         .as_deref()
         .and_then(|stamp| DateTime::parse_from_rfc3339(stamp).ok())
         .is_some_and(|stamp| stamp.with_timezone(&now.timezone()).date_naive() == now.date_naive())
-}
-
-/// Regular UI polls read only local state. An explicit sync can recover a
-/// missing amount without issuing another claim.
-#[tauri::command]
-async fn workbuddy_checkin_status(
-    state: State<'_, AppState>,
-    sync: Option<bool>,
-) -> Result<serde_json::Value, String> {
-    // Serialize remote recovery with claims and account changes before taking
-    // the snapshot. The ordinary local poll does not wait for the network.
-    let _guard = if sync == Some(true) {
-        Some(state.workbuddy_auto_attempt.lock().await)
-    } else { None };
-    let config = state.config.get().await;
-    let today = Local::now();
-    let provider = config
-        .providers
-        .iter()
-        .find(|p| p.id == "workbuddy" && checked_in_on(p, &today));
-    let saved = provider.and_then(|p| p.last_workbuddy_checkin.as_ref());
-    if sync == Some(true) && !saved.is_some_and(|s| s.credit > 0)
-        && state.workbuddy.configured().await
-    {
-        if let Some(recovered) = state.workbuddy.checkin_status().await {
-            if today.date_naive() == Local::now().date_naive() {
-                let _ = remember_checkin(&state, today, &recovered).await;
-                return Ok(serde_json::json!({"checkedIn":true,"outcome":recovered}));
-            }
-        }
-    }
-    Ok(serde_json::json!({
-        "checkedIn": provider.is_some(),
-        "outcome": saved,
-    }))
-}
-
-/// Claim WorkBuddy's daily credits and remember the attempt.
-#[tauri::command]
-async fn workbuddy_checkin_now(
-    state: State<'_, AppState>,
-) -> Result<CheckinOutcome, String> {
-    let _guard = state.workbuddy_auto_attempt.lock().await;
-    claim_workbuddy(&state, Local::now()).await
-}
-
-async fn claim_workbuddy(state: &AppState, now: DateTime<Local>) -> Result<CheckinOutcome, String> {
-    let outcome = state
-        .workbuddy
-        .claim_checkin()
-        .await
-        .map_err(|e| e.to_string())?;
-    remember_checkin(state, now, &outcome).await?;
-    Ok(outcome)
 }
 
 async fn remember_checkin(state: &AppState, now: DateTime<Local>, outcome: &CheckinOutcome) -> Result<(), String> {
@@ -820,32 +686,6 @@ async fn remember_checkin(state: &AppState, now: DateTime<Local>, outcome: &Chec
         })
         .await
         .map_err(|e| format!("WorkBuddy 已签到，本机记录保存失败：{e}"))
-}
-
-/// Claim every saved cloud account once per day when the pool switch is on.
-/// A process-level date guard keeps the 60-second loop from repeating the
-/// request; the upstream answers repeated claims as already-done anyway.
-async fn auto_checkin_cloud(state: &AppState) {
-    let mut last_attempt = state.workbuddy_cloud_auto_attempt.lock().await;
-    let now = Local::now();
-    if *last_attempt == Some(now.date_naive()) || !state.workbuddy.cloud_auto_checkin_enabled().await {
-        return;
-    }
-    *last_attempt = Some(now.date_naive());
-    let report = state.workbuddy.cloud_checkin_all().await;
-    let claimed = report.results.iter().filter(|item| item.outcome.is_some() && !item.outcome.as_ref().is_some_and(|o| o.already)).count();
-    let already = report.results.iter().filter(|item| item.outcome.as_ref().is_some_and(|o| o.already)).count();
-    let failed = report.results.iter().filter(|item| item.error.is_some()).count();
-    relay::log::write(&format!(
-        "workbuddy cloud auto checkin: claimed={claimed} already={already} failed={failed}"
-    ));
-    if let Some(active_uid) = &report.active_uid {
-        if let Some(item) = report.results.iter().find(|item| &item.uid == active_uid) {
-            if let Some(outcome) = &item.outcome {
-                let _ = remember_checkin(state, now, outcome).await;
-            }
-        }
-    }
 }
 
 /// Credential status for the second upstream, shaped like `CredentialInfo`.
@@ -1040,34 +880,6 @@ async fn workbuddy_cloud_usages(
     force: Option<bool>,
 ) -> Result<Vec<relay::workbuddy::CloudAccountUsage>, String> {
     Ok(state.workbuddy.cloud_usages(force.unwrap_or(false)).await)
-}
-
-#[tauri::command]
-async fn workbuddy_cloud_checkin(
-    state: State<'_, AppState>,
-) -> Result<relay::workbuddy::CloudCheckinReport, String> {
-    let _guard = state.workbuddy_auto_attempt.lock().await;
-    let report = state.workbuddy.cloud_checkin_all().await;
-    if let Some(active_uid) = &report.active_uid {
-        if let Some(item) = report.results.iter().find(|item| &item.uid == active_uid) {
-            if let Some(outcome) = &item.outcome {
-                let _ = remember_checkin(&state, Local::now(), outcome).await;
-            }
-        }
-    }
-    Ok(report)
-}
-
-#[tauri::command]
-async fn workbuddy_cloud_set_auto_checkin(
-    state: State<'_, AppState>,
-    enabled: bool,
-) -> Result<relay::workbuddy::CloudAccountsView, String> {
-    state
-        .workbuddy
-        .set_cloud_auto_checkin(enabled)
-        .await
-        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1431,6 +1243,9 @@ pub fn run() {
             let store = Arc::new(CredentialStore::with_config_dir(&config_dir));
             let gateway = Arc::new(Gateway::new(GatewayConfig::from_env()));
             let catalog = server::Catalog::new(gateway.clone(), store.clone());
+            let workbuddy = Arc::new(WorkBuddy::new(&config_dir));
+            let legacy_auto = tauri::async_runtime::block_on(workbuddy.cloud_auto_checkin_enabled());
+            let checkin = checkin::CheckinManager::load(&config_dir, legacy_auto);
             app.manage(AppState {
                 config,
                 activity: relay::activity::Activity::with_dir(&config_dir),
@@ -1440,11 +1255,14 @@ pub fn run() {
                 gateway,
                 trae_usage_cache: Mutex::new(HashMap::new()),
                 catalog,
-                workbuddy: Arc::new(WorkBuddy::new(&config_dir)),
+                workbuddy,
                 workbuddy_auto_attempt: Mutex::new(None),
-                workbuddy_cloud_auto_attempt: Mutex::new(None),
+                checkin,
                 workbuddy_resume_error: Mutex::new(None),
             });
+            // Dedicated scheduler: startup detection plus a tick aligned to
+            // every local midnight (and 60-second fallback for sleep/clock jumps).
+            checkin::spawn_auto_scheduler(app.handle().clone());
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_title("A3Switch");
                 sync_window_theme(&window, &theme);
@@ -1516,7 +1334,6 @@ pub fn run() {
                     }
                     state.workbuddy.renew_cloud_if_due().await;
                     state.store.renew_cloud_if_due().await;
-                    auto_checkin_cloud(&state).await;
                     tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 }
             });
@@ -1525,6 +1342,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             account_pool::pool_check,
+            checkin::checkin_overview,
+            checkin::checkin_set_auto,
+            checkin::checkin_run,
             update::check_update,
             update::download_update,
             update::install_update,
@@ -1549,7 +1369,6 @@ pub fn run() {
             trae_cloud_switch,
             trae_cloud_remove,
             trae_cloud_rename,
-            trae_cloud_checkin,
             trae_cloud_usages,
             credential_info,
             config_get,
@@ -1557,11 +1376,7 @@ pub fn run() {
             settings_update,
             startup_status,
             startup_set,
-            checkin_status,
-            checkin_now,
             provider_usage,
-            workbuddy_checkin_status,
-            workbuddy_checkin_now,
             workbuddy_status,
             workbuddy_usage,
             workbuddy_authorize,
@@ -1572,9 +1387,7 @@ pub fn run() {
             workbuddy_cloud_remove,
             workbuddy_cloud_rename,
             workbuddy_cloud_set_auto_renew,
-            workbuddy_cloud_set_auto_checkin,
             workbuddy_cloud_usages,
-            workbuddy_cloud_checkin,
             workbuddy_cloud_renew,
             workbuddy_models,
             workbuddy_set_auth,

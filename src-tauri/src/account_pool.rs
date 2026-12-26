@@ -100,6 +100,14 @@ pub async fn pool_check(
     Ok(report)
 }
 
+async fn has_active_limit(state: &AppState, provider: &str, uid: &str) -> bool {
+    match provider {
+        "workbuddy" => state.workbuddy.has_active_limit(uid, None).await,
+        "trae" => state.store.has_active_limit(uid, None).await,
+        _ => false,
+    }
+}
+
 async fn enabled(state: &AppState, provider: &str) -> bool {
     state
         .config
@@ -119,11 +127,17 @@ pub async fn monitor(state: &AppState, provider: &'static str) -> Result<(), Str
     let Some((current, _)) = pool.iter().find(|(_, active)| *active) else {
         return Ok(());
     };
-    if pool.len() < 2 || !check(state, provider, current, false).await?.needs_switch() {
+    if pool.len() < 2
+        || !(has_active_limit(state, provider, current).await
+            || check(state, provider, current, false).await?.needs_switch())
+    {
         return Ok(());
     }
     for (uid, active) in &pool {
-        if *active || check(state, provider, uid, false).await? != Health::Ready {
+        if *active
+            || has_active_limit(state, provider, uid).await
+            || check(state, provider, uid, false).await? != Health::Ready
+        {
             continue;
         }
         if !enabled(state, provider).await || state.activity.is_busy() {

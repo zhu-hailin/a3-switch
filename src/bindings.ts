@@ -176,9 +176,48 @@ export const listModels = (force = false) => call<ModelInfo[]>("list_models", { 
 export const credentialInfo = () => call<CredentialInfo | null>("credential_info");
 
 /** Raw commercial responses; the shape is Trae's, so callers read defensively. */
-export const checkinStatus = () => call<Record<string, unknown>>("checkin_status");
-export const checkinNow = () => call<Record<string, unknown>>("checkin_now");
 export const providerUsage = () => call<Record<string, unknown>>("provider_usage");
+
+export type CheckinAccountRow = {
+  uid: string;
+  nickname: string;
+  status: string;
+  reward: number | null;
+  streak: number | null;
+  message: string;
+};
+
+export type CheckinLastRun = {
+  date: string;
+  updatedAt: string;
+  status: string;
+  message: string;
+  reward: number | null;
+  streak: number | null;
+  accounts: CheckinAccountRow[];
+};
+
+export type CheckinProviderView = {
+  id: string;
+  name: string;
+  connected: boolean;
+  accountCount: number;
+  connectionNote: string;
+  auto: boolean;
+  attemptedToday: boolean;
+  last: CheckinLastRun | null;
+};
+
+export type CheckinOverview = {
+  today: string;
+  running: boolean;
+  providers: CheckinProviderView[];
+};
+
+export const checkinOverview = () => call<CheckinOverview>("checkin_overview");
+export const checkinSetAuto = (provider: string, enabled: boolean) =>
+  call<CheckinOverview>("checkin_set_auto", { provider, enabled });
+export const checkinRun = () => call<CheckinOverview>("checkin_run");
 
 export type WorkBuddyStatus = {
   encrypted?: boolean;
@@ -201,6 +240,12 @@ export const workbuddyAuthorize = () => call<{ models: number }>("workbuddy_auth
 export const workbuddyLogin = () => call<{ models: number }>("workbuddy_login");
 export const workbuddyModels = (force = false) => call<ModelInfo[]>("workbuddy_models", { force });
 
+export type AccountLimit = {
+  model: string | null;
+  until: number;
+  reason: string;
+};
+
 export type TraeCloudAccount = {
   uid: string;
   nickname: string;
@@ -209,6 +254,7 @@ export type TraeCloudAccount = {
   refreshable: boolean;
   active: boolean;
   lastError: string | null;
+  limits: AccountLimit[];
 };
 
 export type TraeCloudAccounts = {
@@ -245,8 +291,6 @@ export const traeCloudRemove = (uid: string) =>
   call<TraeCloudAccounts>("trae_cloud_remove", { uid });
 export const traeCloudRename = (uid: string, name: string) =>
   call<TraeCloudAccounts>("trae_cloud_rename", { uid, name });
-export const traeCloudCheckin = (uid: string) =>
-  call<Record<string, unknown>>("trae_cloud_checkin", { uid });
 
 export type TraeCloudUsage = {
   uid: string;
@@ -267,6 +311,7 @@ export type WorkBuddyCloudAccount = {
   refreshable: boolean;
   active: boolean;
   lastError: string | null;
+  limits: AccountLimit[];
 };
 
 export type WorkBuddyCloudAccounts = {
@@ -294,40 +339,8 @@ export const workbuddyCloudRename = (uid: string, name: string) =>
   call<WorkBuddyCloudAccounts>("workbuddy_cloud_rename", { uid, name });
 export const workbuddyCloudSetAutoRenew = (enabled: boolean) =>
   call<WorkBuddyCloudAccounts>("workbuddy_cloud_set_auto_renew", { enabled });
-export const workbuddyCloudSetAutoCheckin = (enabled: boolean) =>
-  call<WorkBuddyCloudAccounts>("workbuddy_cloud_set_auto_checkin", { enabled });
 export const workbuddyCloudUsages = (force = false) =>
   call<WorkBuddyCloudUsage[]>("workbuddy_cloud_usages", { force });
-
-export type WorkBuddyCheckin = {
-  credit: number;
-  streakDays: number;
-  cumulativeDays: number;
-  tomorrowCredit: number;
-  already: boolean;
-  message: string;
-};
-
-export const workbuddyCheckinNow = () =>
-  call<WorkBuddyCheckin>("workbuddy_checkin_now");
-export type WorkBuddyCheckinStatus = {
-  checkedIn: boolean;
-  outcome: WorkBuddyCheckin | null;
-};
-export const workbuddyCheckinStatus = (sync = false) =>
-  call<WorkBuddyCheckinStatus>("workbuddy_checkin_status", { sync });
-
-export type WorkBuddyCloudCheckinResult = {
-  uid: string;
-  outcome: WorkBuddyCheckin | null;
-  error: string | null;
-};
-export type WorkBuddyCloudCheckinReport = {
-  activeUid: string | null;
-  results: WorkBuddyCloudCheckinResult[];
-};
-export const workbuddyCloudCheckin = () =>
-  call<WorkBuddyCloudCheckinReport>("workbuddy_cloud_checkin");
 
 export type WorkBuddyCloudRenewResult = {
   uid: string;

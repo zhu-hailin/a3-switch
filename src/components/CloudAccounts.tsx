@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   inTauri,
   poolCheck,
@@ -6,7 +6,6 @@ import {
   type ProviderConfig,
   traeCloudAccounts,
   traeCloudCancelAdd,
-  traeCloudCheckin,
   traeCloudImport,
   traeCloudPollAdd,
   traeCloudPrepareAdd,
@@ -14,20 +13,17 @@ import {
   traeCloudRename,
   traeCloudSwitch,
   workbuddyCloudAccounts,
-  workbuddyCloudCheckin,
   workbuddyCloudLogin,
   workbuddyCloudRemove,
   workbuddyCloudRename,
   workbuddyCloudRenew,
-  workbuddyCloudSetAutoCheckin,
   workbuddyCloudSetAutoRenew,
   workbuddyCloudSwitch,
+  type AccountLimit,
   type TraeCloudAccount,
   type TraeCloudAccounts,
-  type WorkBuddyCheckin,
   type WorkBuddyCloudAccount,
   type WorkBuddyCloudAccounts,
-  type WorkBuddyCloudCheckinResult,
   type WorkBuddyCloudRenewResult,
 } from "../bindings";
 import {
@@ -36,7 +32,9 @@ import {
   subscribeCloudUsage,
   type CloudQuotaUsage,
 } from "../cloudUsageCache";
+import { quotaSortValue } from "../quota";
 import { ProviderMark } from "./icons";
+import { QuotaMeter } from "./QuotaMeter";
 
 import { useAccountSwitches } from "./ProviderActivity";
 
@@ -82,55 +80,34 @@ function avatarLabel(account: { nickname: string; uid: string }) {
   return Array.from(text)[0]?.toUpperCase() ?? "W";
 }
 
-function money(value: number) {
-  return value.toLocaleString("zh-CN", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
-}
-
-function checkinText(outcome: WorkBuddyCheckin | null) {
-  if (!outcome) return "";
-  if (outcome.already) {
-    return outcome.credit > 0 ? `今日已签到 +${outcome.credit}` : "今日已签到";
-  }
-  const reward = outcome.credit > 0 ? ` +${outcome.credit}` : "";
-  const streak = outcome.streakDays > 0 ? ` · 连续 ${outcome.streakDays} 天` : "";
-  return `今日签到${reward}${streak}`;
+function LimitBadges({ limits }: { limits?: AccountLimit[] }) {
+  const now = Date.now() / 1000;
+  const active = (limits ?? [])
+    .filter((limit) => limit.until > now)
+    .sort((a, b) => a.until - b.until);
+  if (!active.length) return null;
+  return (
+    <>
+      {active.map((limit) => {
+        const date = new Date(limit.until * 1000);
+        const time = date.toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit" });
+        const day = date.toDateString() === new Date().toDateString() ? "" : `${date.getMonth() + 1}-${date.getDate()} `;
+        return (
+          <span key={(limit.model ?? "*") + ":" + limit.until} className="cloud-limit" title={limit.reason || undefined}>
+            {limit.model ? limit.model + " " : ""}限流至 {day}{time}
+          </span>
+        );
+      })}
+    </>
+  );
 }
 
 function QuotaBar({ usage, loading }: { usage?: CloudQuotaUsage; loading: boolean }) {
   const balance = usage?.balance;
-  const quota = usage?.quota;
   if (balance == null || !Number.isFinite(balance)) {
     return <span className="cloud-quota-empty">{loading ? "读取额度…" : "额度 —"}</span>;
   }
-  const known = quota != null && Number.isFinite(quota) && quota > 0 && balance <= quota;
-  const percent = known ? Math.max(0, (balance / quota!) * 100) : null;
-  return (
-    <div className="credit-balance cloud-quota">
-      <span className="credit-amount">
-        <strong>{money(balance)}</strong>
-        <span className="muted">{known ? " / " + money(quota!) : " 积分"}</span>
-      </span>
-      {percent !== null && (
-        <div className="credit-meter" data-low={percent <= 15}>
-          <div
-            className="credit-track"
-            role="progressbar"
-            aria-label="剩余额度"
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={Number(percent.toFixed(2))}
-            aria-valuetext={money(balance) + " / " + money(quota!) + " 积分"}
-          >
-            <div className="credit-fill" style={{ width: percent + "%" }} />
-          </div>
-          <span className="credit-ratio">{Number(percent.toFixed(1))}%</span>
-        </div>
-      )}
-    </div>
-  );
+  return <QuotaMeter balance={balance} className="cloud-quota" />;
 }
 
 const healthLabels: Record<PoolHealth, string> = {
@@ -138,12 +115,61 @@ const healthLabels: Record<PoolHealth, string> = {
   limited: "限流中", network: "网络异常", unknown: "暂无法确认", removed: "已清理",
 };
 
+type AccountSort = "default" | "quota-desc" | "quota-asc" | "name-asc" | "name-desc";
+
+const accountSorts: { value: AccountSort; label: string }[] = [
+  { value: "default", label: "默认排序" },
+  { value: "quota-desc", label: "额度从高到低" },
+  { value: "quota-asc", label: "额度从低到高" },
+  { value: "name-asc", label: "名称 A→Z" },
+  { value: "name-desc", label: "名称 Z→A" },
+];
+
+function readAccountSort(provider: string): AccountSort {
+  try {
+    const value = window.localStorage.getItem(`a3switch.cloud-sort.${provider}`);
+    if (accountSorts.some((option) => option.value === value)) return value as AccountSort;
+  } catch {
+    // Storage may be unavailable; fall back to the default order.
+  }
+  return "default";
+}
+
+function sortAccounts<T extends { uid: string; nickname: string; active: boolean }>(
+  accounts: T[],
+  sort: AccountSort,
+  usages: Record<string, CloudQuotaUsage>,
+): T[] {
+  if (sort === "default") return accounts;
+  const next = [...accounts];
+  if (sort === "name-asc" || sort === "name-desc") {
+    const sign = sort === "name-asc" ? 1 : -1;
+    next.sort((a, b) =>
+      a.nickname.localeCompare(b.nickname, "zh-CN") * sign || a.uid.localeCompare(b.uid)
+    );
+    return next;
+  }
+  const balance = (account: T) => quotaSortValue(usages[account.uid]?.balance);
+  const sign = sort === "quota-desc" ? -1 : 1;
+  next.sort((a, b) => {
+    const av = balance(a);
+    const bv = balance(b);
+    if (av == null && bv == null) return a.nickname.localeCompare(b.nickname, "zh-CN");
+    if (av == null) return 1;
+    if (bv == null) return -1;
+    if (av === bv) return a.nickname.localeCompare(b.nickname, "zh-CN");
+    return (av - bv) * sign;
+  });
+  return next;
+}
+
 function usePool(
   id: "trae" | "workbuddy",
   accounts: { uid: string; nickname: string; active: boolean }[],
   props: Pick<Props, "providers" | "onToggleSwitch">,
   busy: string | null, setBusy: (v: string | null) => void,
   setError: (v: string | null) => void, reload: () => Promise<void>, disabled: boolean,
+  sort: AccountSort, onSortChange: (sort: AccountSort) => void,
 ) {
   const [states, setStates] = useState<Record<string, PoolHealth>>({});
   const [notice, setNotice] = useState("");
@@ -211,12 +237,25 @@ function usePool(
           title="只清理已确认登录失效的非当前账号">
           {busy === "pool-clean" ? "复检中…" : `清理失效账号${invalid.length ? " (" + invalid.length + ")" : ""}`}
         </button>
+        <label className="account-sort">
+          <span>排序</span>
+          <select
+            aria-label={(id === "trae" ? "Trae" : "WorkBuddy") + " 账号排序"}
+            title="按统一刻度排序：2,000 为满，超过部分计入溢出"
+            value={sort}
+            onChange={(event) => onSortChange(event.target.value as AccountSort)}
+          >
+            {accountSorts.map((option) => (
+              <option key={option.value} value={option.value}>{option.label}</option>
+            ))}
+          </select>
+        </label>
         <span className="cloud-account-meta" role="status">
           {notice}{activeInvalid && " · 当前账号失效，切换后可清理"}
         </span>
         <button className="button cloud-renew" aria-pressed={enabled} aria-label={(id === "trae" ? "Trae" : "WorkBuddy") + " 自动切号"}
           disabled={locked} onClick={() => void run("switch")}
-          title="当前账号登录失效或额度为零时，自动切换到本供应商内有余额的可用账号">
+          title="当前账号登录失效、额度耗尽或被限流时，自动切换到本供应商内可用的账号，并重试一次当前请求">
           自动切号：{enabled ? "开" : "关"}
         </button>
       </div>
@@ -234,9 +273,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
     () => getCloudUsage("trae")
   );
   const [data, setData] = useState<WorkBuddyCloudAccounts | null>(null);
-  const [checkins, setCheckins] = useState<Record<string, WorkBuddyCloudCheckinResult>>({});
   const [renews, setRenews] = useState<Record<string, WorkBuddyCloudRenewResult>>({});
-  const [traeCheckins, setTraeCheckins] = useState<Record<string, { ok: boolean; message: string }>>({});
   const [loading, setLoading] = useState(true);
   const [usageLoading, setUsageLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -244,7 +281,9 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
   const [error, setError] = useState<string | null>(null);
   const [editingUid, setEditingUid] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
+  const [workbuddySort, setWorkbuddySort] = useState<AccountSort>(() => readAccountSort("workbuddy"));
   const [traeData, setTraeData] = useState<TraeCloudAccounts | null>(null);
+  const [traeSort, setTraeSort] = useState<AccountSort>(() => readAccountSort("trae"));
   const [traeLoading, setTraeLoading] = useState(true);
   const [traeUsageLoading, setTraeUsageLoading] = useState(true);
   const [traeBusy, setTraeBusy] = useState<string | null>(null);
@@ -356,10 +395,29 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
     };
   }, [busy, refreshing, loading]);
 
+  const sortedWorkbuddyAccounts = useMemo(
+    () => sortAccounts(data?.accounts ?? [], workbuddySort, usages),
+    [data?.accounts, workbuddySort, usages]
+  );
+  const sortedTraeAccounts = useMemo(
+    () => sortAccounts(traeData?.accounts ?? [], traeSort, traeUsages),
+    [traeData?.accounts, traeSort, traeUsages]
+  );
+  const changeWorkbuddySort = useCallback((next: AccountSort) => {
+    setWorkbuddySort(next);
+    try { window.localStorage.setItem("a3switch.cloud-sort.workbuddy", next); } catch { /* ignore */ }
+  }, []);
+  const changeTraeSort = useCallback((next: AccountSort) => {
+    setTraeSort(next);
+    try { window.localStorage.setItem("a3switch.cloud-sort.trae", next); } catch { /* ignore */ }
+  }, []);
+
   const wbPool = usePool("workbuddy", data?.accounts ?? [], poolProps, busy, setBusy, setError,
-    async () => { await load(); await loadUsages(true); }, refreshing || loading || usageLoading);
+    async () => { await load(); await loadUsages(true); }, refreshing || loading || usageLoading,
+    workbuddySort, changeWorkbuddySort);
   const traePool = usePool("trae", traeData?.accounts ?? [], poolProps, traeBusy, setTraeBusy, setTraeError,
-    async () => { await loadTrae(); await loadTraeUsages(true); }, refreshing || traeLoading || traeUsageLoading);
+    async () => { await loadTrae(); await loadTraeUsages(true); }, refreshing || traeLoading || traeUsageLoading,
+    traeSort, changeTraeSort);
 
   const refreshAll = async () => {
     if (!inTauri() || refreshing || busy !== null || traeBusy !== null) return;
@@ -430,23 +488,6 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
       const next = await workbuddyCloudRemove(account.uid);
       if (alive.current) setData(next);
       void loadUsages();
-    } catch (cause) {
-      if (alive.current) setError(reason(cause));
-    } finally {
-      if (alive.current) setBusy(null);
-    }
-  };
-
-  const checkinAll = async () => {
-    if (!inTauri() || busy !== null || !data?.accounts.length) return;
-    setBusy("checkin");
-    setError(null);
-    try {
-      const report = await workbuddyCloudCheckin();
-      if (!alive.current) return;
-      setCheckins(Object.fromEntries(report.results.map((item) => [item.uid, item])));
-      void loadUsages();
-      await onWorkbuddyChanged();
     } catch (cause) {
       if (alive.current) setError(reason(cause));
     } finally {
@@ -593,40 +634,6 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
     }
   };
 
-  const checkinTrae = async (account: TraeCloudAccount) => {
-    if (!inTauri() || traeBusy !== null || !account.active) return;
-    setTraeBusy(`checkin:${account.uid}`);
-    setTraeError(null);
-    setTraeCheckins((previous) => {
-      const next = { ...previous };
-      delete next[account.uid];
-      return next;
-    });
-    try {
-      await traeCloudCheckin(account.uid);
-      if (alive.current) {
-        setTraeCheckins((previous) => ({
-          ...previous,
-          [account.uid]: { ok: true, message: "今日签到成功" },
-        }));
-      }
-      void loadTraeUsages(true);
-      await onTraeChanged();
-    } catch (cause) {
-      if (alive.current) {
-        setTraeCheckins((previous) => ({
-          ...previous,
-          [account.uid]: { ok: false, message: reason(cause) },
-        }));
-      }
-    } finally {
-      if (alive.current) {
-        setTraeData(await traeCloudAccounts().catch(() => traeData));
-        setTraeBusy(null);
-      }
-    }
-  };
-
   const removeTrae = async (account: TraeCloudAccount) => {
     if (!inTauri() || traeBusy !== null || account.active) return;
     if (!window.confirm(`确定删除账号「${account.nickname}」吗？将移除本机保存的该账号凭据。`)) {
@@ -689,20 +696,6 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
     }
   };
 
-  const toggleAutoCheckin = async () => {
-    if (!inTauri() || busy !== null || !data) return;
-    setBusy("auto-checkin");
-    setError(null);
-    try {
-      const next = await workbuddyCloudSetAutoCheckin(!data.autoCheckin);
-      if (alive.current) setData(next);
-    } catch (cause) {
-      if (alive.current) setError(reason(cause));
-    } finally {
-      if (alive.current) setBusy(null);
-    }
-  };
-
   const renewAll = async () => {
     if (!inTauri() || busy !== null || !data?.accounts.length) return;
     setBusy("renew-all");
@@ -745,25 +738,6 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
             <button
               type="button"
               className="button"
-              title="为账号池中的所有账号领取今日积分"
-              disabled={!inTauri() || busy !== null || !data?.accounts.length}
-              onClick={() => void checkinAll()}
-            >
-              {busy === "checkin" ? "签到中…" : "一键签到"}
-            </button>
-            <button
-              type="button"
-              className="button cloud-renew"
-              aria-pressed={data?.autoCheckin ?? false}
-              title="每天首次检查时自动为账号池中的所有账号签到"
-              disabled={!inTauri() || loading || busy !== null || !data}
-              onClick={() => void toggleAutoCheckin()}
-            >
-              {busy === "auto-checkin" ? "保存中…" : `自动一键签到：${data?.autoCheckin ? "开" : "关"}`}
-            </button>
-            <button
-              type="button"
-              className="button"
               title="立即为账号池中的所有账号续期 token"
               disabled={!inTauri() || loading || busy !== null || !data?.accounts.length}
               onClick={() => void renewAll()}
@@ -802,7 +776,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
           <p className="empty">暂无账号</p>
         ) : (
           <div className="cloud-account-list">
-            {data.accounts.map((account) => {
+            {sortedWorkbuddyAccounts.map((account) => {
               const avatar = avatarLabel(account);
               return (
               <div
@@ -872,16 +846,12 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
                   <div className="cloud-account-meta">
                     <span title={account.uid}>UID {maskUid(account.uid)}</span>
                     <span>访问凭据{formatExpiry(account.expiresAt)}</span>
+                    <LimitBadges limits={account.limits} />
                     <span className={account.renewalRevoked ? "cloud-account-error" : undefined}>
                       {account.renewalRevoked ? "续期授权已失效" : account.refreshable
                         ? data.autoRenew ? "提前 10 天自动续期" : "自动续期已关闭"
                         : "自动续期不可用"}
                     </span>
-                    {checkins[account.uid] && (
-                      <span className={checkins[account.uid].error ? "cloud-checkin is-bad" : "cloud-checkin"}>
-                        {checkins[account.uid].error ?? checkinText(checkins[account.uid].outcome)}
-                      </span>
-                    )}
                     {!account.renewalRevoked && renews[account.uid] && (
                       <span className={renews[account.uid].error ? "cloud-checkin is-bad" : "cloud-checkin"}>
                         {renews[account.uid].error ?? `已续期 · ${formatExpiry(renews[account.uid].expiresAt)}`}
@@ -942,18 +912,6 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
           <div className="section-actions">
             <button
               type="button"
-              className="button"
-              title="为当前使用（选中）的账号领取今日积分；Trae 只能一台设备签到"
-              disabled={!inTauri() || traeLoading || traeBusy !== null || busy !== null || !traeData?.accounts.some((account) => account.active)}
-              onClick={() => {
-                const active = traeData?.accounts.find((account) => account.active);
-                if (active) void checkinTrae(active);
-              }}
-            >
-              {traeBusy?.startsWith("checkin:") ? "签到中…" : "签到"}
-            </button>
-            <button
-              type="button"
               className="button button-primary"
               title="备份并清空 Trae 登录状态后在 Trae 中登录新账号；已保存的账号不会失效，当前使用账号不变"
               disabled={!inTauri() || traeLoading || traeBusy !== null || busy !== null}
@@ -997,7 +955,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
           <p className="empty">暂无账号</p>
         ) : (
           <div className="cloud-account-list">
-            {traeData.accounts.map((account) => {
+            {sortedTraeAccounts.map((account) => {
               const avatar = avatarLabel(account);
               return (
                 <div
@@ -1068,11 +1026,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
                       <span title={account.uid}>UID {maskUid(account.uid)}</span>
                       <span>{formatExpiry(account.expiresAt)}</span>
                       <span>{account.refreshable ? "临近过期自动续期" : "自动续期不可用"}</span>
-                      {traeCheckins[account.uid] && (
-                        <span className={traeCheckins[account.uid].ok ? "cloud-checkin" : "cloud-checkin is-bad"}>
-                          {traeCheckins[account.uid].message}
-                        </span>
-                      )}
+                      <LimitBadges limits={account.limits} />
                     </div>
                     <div className="cloud-account-quota">
                       <span className="cloud-quota-label">剩余额度</span>

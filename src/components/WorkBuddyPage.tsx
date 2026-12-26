@@ -1,15 +1,12 @@
 import { useEffect, useState, type ReactNode } from "react";
 import {
   inTauri,
-  workbuddyCheckinNow,
   type ProviderConfig,
   type RelayStatus,
-  type WorkBuddyCheckinStatus,
   type WorkBuddyStatus,
 } from "../bindings";
 import { ProviderActivity } from "./ProviderActivity";
-import { AccountPanel, CreditsPanel } from "./AccountCredits";
-import { demoCheckin } from "../demo";
+import { AccountPanel, QuotaPanel } from "./AccountCredits";
 import type { UsageView } from "../App";
 import { ProviderMark, providerName } from "./icons";
 
@@ -19,8 +16,6 @@ type Props = {
   status: RelayStatus | null;
   wb: WorkBuddyStatus | null;
   usage: UsageView | null;
-  checkin: WorkBuddyCheckinStatus | null;
-  onClaimed: () => Promise<void>;
   modelList: ReactNode;
   busy: string | null;
   onToggleEnabled: (enabled: boolean) => void;
@@ -46,8 +41,6 @@ export function WorkBuddyPage({
   status,
   wb,
   usage,
-  checkin,
-  onClaimed,
   modelList,
   busy,
   onDetails,
@@ -65,10 +58,6 @@ export function WorkBuddyPage({
   const [domain, setDomain] = useState("");
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState("");
-  const [checkinBusy, setCheckinBusy] = useState(false);
-  const [checkinNote, setCheckinNote] = useState("");
-  const lastCheckin = checkin?.outcome;
-  const checked = checkin?.checkedIn;
   const [mode, setMode] = useState<"authorize" | "login" | "manual" | null>(null);
   const expired = /HTTP (401|403)|已过期/.test(wb?.failure ?? "");
   const canAuthorize = !!(configured || wb?.savedAuth);
@@ -113,19 +102,6 @@ export function WorkBuddyPage({
     } finally {
       setSaving(false);
       setMode(null);
-    }
-  };
-
-  const claim = async () => {
-    setCheckinBusy(true);
-    setCheckinNote("");
-    try {
-      await workbuddyCheckinNow();
-      await onClaimed();
-    } catch (error) {
-      setCheckinNote(String(error instanceof Error ? error.message : error));
-    } finally {
-      setCheckinBusy(false);
     }
   };
 
@@ -182,18 +158,7 @@ export function WorkBuddyPage({
         {wb?.failure && <p className="notice is-bad" role="alert">{wb.failure}</p>}
       </AccountPanel>
 
-      <CreditsPanel
-        provider={provider.id}
-        usage={usage}
-        checked={inTauri() ? (configured ? checked : undefined) : demoCheckin.checkedIn}
-        credits={inTauri() ? lastCheckin?.credit : demoCheckin.credits}
-        streak={inTauri() ? lastCheckin?.streakDays : 7}
-        busy={checkinBusy}
-        disabled={!configured || saving}
-        onClaim={() => void claim()}
-      >
-        {checkinNote && <p className="notice">{checkinNote}</p>}
-      </CreditsPanel>
+      <QuotaPanel provider={provider.id} usage={usage} />
 
       {wb && (!configured || expired) && (
         <details className="section wb-credentials" open={!canAuthorize || expired || !!failure}>

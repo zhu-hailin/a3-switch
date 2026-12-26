@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,32 +30,135 @@ impl Health {
         }
     }
 
+    /// States that make the active account unsuitable for the next request.
+    /// Limited is included so an account pool can move away from a rate-limited
+    /// account, but it is never a reason to remove or clean up a login.
     pub fn needs_switch(self) -> bool {
-        matches!(self, Self::Empty | Self::Invalid)
+        matches!(self, Self::Empty | Self::Invalid | Self::Limited)
     }
+}
+
+/// A temporary per-account (optionally per-model) rate limit or empty quota.
+/// Stored inside the encrypted account vault so a restart does not forget a
+/// limit whose reset time is still in the future.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountLimit {
+    /// `None` means the whole account is blocked; `Some(model)` is scoped to
+    /// that upstream model id.
+    pub model: Option<String>,
+    /// Unix seconds when the account/model becomes available again.
+    pub until: i64,
+    pub reason: String,
+}
+
+impl AccountLimit {
+    pub fn is_active_for(&self, model: Option<&str>, now: i64) -> bool {
+        if self.until <= now {
+            return false;
+        }
+        match (self.model.as_deref(), model) {
+            (None, _) => true,
+            (Some(limited), Some(wanted)) => limited.eq_ignore_ascii_case(wanted),
+            // With no requested model, any active limit is relevant.
+            (Some(_), None) => true,
+        }
+    }
+}
+
+pub fn prune_limits(limits: &mut Vec<AccountLimit>, now: i64) {
+    limits.retain(|limit| limit.until > now);
+}
+
+pub fn active_limits(limits: &[AccountLimit], now: i64) -> Vec<AccountLimit> {
+    limits.iter().filter(|limit| limit.until > now).cloned().collect()
+}
+
+pub fn is_limited(limits: &[AccountLimit], model: Option<&str>, now: i64) -> bool {
+    limits.iter().any(|limit| limit.is_active_for(model, now))
+}
+
+pub fn record_limit(
+    limits: &mut Vec<AccountLimit>,
+    model: Option<&str>,
+    until: i64,
+    reason: &str,
+    now: i64,
+) {
+    prune_limits(limits, now);
+    let model = model.map(str::trim).filter(|value| !value.is_empty());
+    let reason = reason.trim().chars().take(600).collect::<String>();
+    if let Some(existing) = limits.iter_mut().find(|limit| {
+        match (limit.model.as_deref(), model) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => false,
+        }
+    }) {
+        existing.until = existing.until.max(until);
+        if !reason.is_empty() {
+            existing.reason = reason;
+        }
+    } else {
+        limits.push(AccountLimit {
+            model: model.map(str::to_string),
+            until,
+            reason,
+        });
+    }
+}
+
+pub fn clear_limit(limits: &mut Vec<AccountLimit>, model: &str, now: i64) {
+    prune_limits(limits, now);
+    // A chat success for one model also proves the account itself is usable,
+    // so drop an account-wide limit as well as the matching model entry.
+    limits.retain(|limit| {
+        limit.model.as_deref().is_some_and(|value| !value.eq_ignore_ascii_case(model))
+    });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Health;
+    use super::{clear_limit, is_limited, record_limit, AccountLimit, Health};
 
     #[test]
-    fn ambiguous_failures_never_trigger_switch_or_cleanup() {
+    fn ambiguous_failures_never_trigger_cleanup_but_limits_can_switch() {
         for state in [
             Health::balance(None),
             Health::balance(Some(-1.0)),
             Health::Network,
             Health::http(401),
             Health::http(403),
-            Health::http(429),
             Health::http(503),
+            Health::Unknown,
         ] {
             assert!(!state.needs_switch());
             assert_ne!(state, Health::Ready);
         }
         assert_eq!(Health::http(429), Health::Limited);
+        assert!(Health::Limited.needs_switch());
         assert_eq!(Health::balance(Some(0.5)), Health::Ready);
         assert!(Health::balance(Some(0.0)).needs_switch());
         assert!(Health::Invalid.needs_switch());
+    }
+
+    #[test]
+    fn model_limits_are_scoped_and_expire() {
+        let mut limits = Vec::new();
+        record_limit(&mut limits, Some("model-a"), 200, "rate limited", 100);
+        assert!(is_limited(&limits, Some("model-a"), 150));
+        assert!(!is_limited(&limits, Some("model-b"), 150));
+        assert!(is_limited(&limits, None, 150));
+        assert!(!is_limited(&limits, Some("model-a"), 200));
+        clear_limit(&mut limits, "model-b", 150);
+        assert!(is_limited(&limits, Some("model-a"), 150));
+        clear_limit(&mut limits, "model-a", 150);
+        assert!(!is_limited(&limits, None, 150));
+
+        record_limit(&mut limits, None, 300, "empty", 100);
+        assert!(is_limited(&limits, Some("anything"), 150));
+        clear_limit(&mut limits, "anything", 150);
+        assert!(!is_limited(&limits, Some("anything"), 150));
+        assert!(limits.iter().all(|limit: &AccountLimit| limit.until > 150 || limit.until == 300));
     }
 }

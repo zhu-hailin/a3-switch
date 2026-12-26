@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 
 use super::access::authorized;
 use super::activity::{Activity, Pending};
-use super::auth::{CredentialStore, SharedStore};
+use super::auth::{Credential, CredentialStore, SharedStore};
 use super::config::SharedConfig;
 use super::convert::{self, ToolFragment};
 use super::effort::Effort;
@@ -1031,6 +1031,42 @@ fn failed(activity: &mut Pending, error: ApiError) -> Response {
     error.into_response()
 }
 
+async fn auto_switch_enabled(state: &RelayState, provider: &str) -> bool {
+    let Some(config) = &state.managed_keys else {
+        return false;
+    };
+    config
+        .get()
+        .await
+        .providers
+        .iter()
+        .any(|entry| entry.id == provider && entry.enabled && entry.auto_switch)
+}
+
+async fn note_account_switch(state: &RelayState, provider: &'static str) {
+    state.activity.account_switched(provider);
+    if let Some(config) = &state.managed_keys {
+        let _ = config
+            .update(|cfg| {
+                if let Some(entry) = cfg.providers.iter_mut().find(|entry| entry.id == provider) {
+                    entry.last_checkin_at = None;
+                    entry.last_workbuddy_checkin = None;
+                }
+            })
+            .await;
+    }
+}
+
+/// A reset timestamp in the past (clock skew) must not disable an account
+/// forever; use a short fallback window when upstream provides none.
+fn limit_until(reset_at: Option<i64>, now: i64) -> i64 {
+    match reset_at {
+        Some(until) if until > now && until <= now + 14 * 24 * 3600 => until,
+        Some(until) if until > now + 14 * 24 * 3600 => now + 14 * 24 * 3600,
+        _ => now + 300,
+    }
+}
+
 /// Whether reasoning is forwarded as an Anthropic thinking block.
 ///
 /// A reasoning model spends most of a turn in `reasoning_content`. Dropping it
@@ -1107,6 +1143,128 @@ fn record_effort(
     }
 }
 
+fn trae_limit_detail(error: &gateway::GatewayError) -> Option<(Option<i64>, String)> {
+    let gateway::GatewayError::Http { status, body } = error else {
+        return None;
+    };
+    let limited = *status == 429
+        || body.contains("\"code\":429")
+        || body.contains("\"code\": 429")
+        || body.contains("频率限制")
+        || body.contains("额度不足")
+        || body.contains("rate limit");
+    if !limited {
+        return None;
+    }
+    let payload = serde_json::from_str::<Value>(body).ok();
+    let mut reset_at = payload
+        .as_ref()
+        .and_then(|value| {
+            value
+                .get("resetAt")
+                .or_else(|| value.get("reset_at"))
+                .and_then(Value::as_i64)
+        })
+        .or_else(|| workbuddy::http_error_info(body).reset_at);
+    if reset_at.is_none() {
+        if let Some(index) = body.find("\"reset_at\":") {
+            let digits: String = body[index + "\"reset_at\":".len()..]
+                .trim_start()
+                .chars()
+                .take_while(|ch| ch.is_ascii_digit() || *ch == '-')
+                .collect();
+            reset_at = digits.parse().ok();
+        }
+    }
+    let message = payload
+        .as_ref()
+        .and_then(|value| {
+            ["msg", "message"]
+                .iter()
+                .find_map(|key| value.get(*key).and_then(Value::as_str))
+        })
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .or_else(|| workbuddy::http_error_info(body).msg)
+        .unwrap_or_else(|| format!("HTTP {status}"));
+    Some((reset_at, message))
+}
+
+/// Trae counterpart of `send_workbuddy_with_failover`: record a 429 cooldown,
+/// switch to a healthy backup when enabled, and retry once.
+async fn send_trae_with_failover(
+    state: &RelayState,
+    upstream: &Value,
+    model: &str,
+    mut cred: Credential,
+) -> Result<(reqwest::Response, gateway::ChatTiming), ApiError> {
+    let auto = auto_switch_enabled(state, "trae").await;
+    let mut retried = false;
+    loop {
+        let failed_uid = state.store.active_uid().await;
+        match state
+            .gateway
+            .stream_chat(upstream.clone(), &cred.token, &cred.user_id)
+            .await
+        {
+            Ok(ok) => {
+                if let Some(uid) = failed_uid.as_deref() {
+                    state.store.clear_account_limit(uid, model).await;
+                }
+                return Ok(ok);
+            }
+            Err(error) => {
+                if let Some((reset_at, reason)) = trae_limit_detail(&error) {
+                    let now = chrono::Utc::now().timestamp();
+                    let until = limit_until(reset_at, now);
+                    if let Some(uid) = failed_uid.as_deref() {
+                        let scope = (!model.is_empty()).then_some(model);
+                        state
+                            .store
+                            .record_account_limit(uid, scope, until, &reason)
+                            .await;
+                        if auto {
+                            if !retried {
+                                match state
+                                    .store
+                                    .failover_after_limit(&state.gateway, uid, model)
+                                    .await
+                                {
+                                    Ok(Some(_)) => {
+                                        if let Ok(next) = state.store.get().await {
+                                            cred = next;
+                                            retried = true;
+                                            note_account_switch(state, "trae").await;
+                                            super::log::write(
+                                                "trae rate limited; switched account and retrying once",
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                    Ok(None) => super::log::write(
+                                        "trae rate limited; no available backup account",
+                                    ),
+                                    Err(e) => super::log::write(&format!(
+                                        "trae rate limited; switch failed: {e}"
+                                    )),
+                                }
+                            } else if let Ok(Some(_)) = state
+                                .store
+                                .failover_after_limit(&state.gateway, uid, model)
+                                .await
+                            {
+                                note_account_switch(state, "trae").await;
+                            }
+                        }
+                    }
+                }
+                return Err(ApiError::from(error));
+            }
+        }
+    }
+}
+
 async fn openai_handler(
     State(state): State<RelayState>,
     Extension(RequestStarted(started)): Extension<RequestStarted>,
@@ -1120,7 +1278,7 @@ async fn openai_handler(
         Err(e) => return e.into_response(),
     };
     if let Some(wb) = workbuddy {
-        return wb_openai_response(wb, body, reply_id, activity, effort).await;
+        return wb_openai_response(&state, wb, body, reply_id, activity, effort).await;
     }
     let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
     let model = body["model"].as_str().unwrap().to_owned();
@@ -1166,13 +1324,16 @@ async fn openai_handler(
     timing.credential_wait = credential_started.elapsed();
     activity.trace.sending();
     activity.publish();
-    let (response, upstream_timing) = match state
-        .gateway
-        .stream_chat(upstream, &cred.token, &cred.user_id)
-        .await
+    let (response, upstream_timing) = match send_trae_with_failover(
+        &state,
+        &upstream,
+        &config_name,
+        cred,
+    )
+    .await
     {
         Ok(r) => r,
-        Err(e) => return failed(&mut activity, ApiError::from(e)),
+        Err(e) => return failed(&mut activity, e),
     };
     activity.trace.headers(upstream_timing.request_bytes, upstream_timing.sent_at);
     activity.publish();
@@ -1332,7 +1493,7 @@ async fn anthropic_handler(
         Err(e) => return e.into_response(),
     };
     if let Some(wb) = workbuddy {
-        return wb_anthropic_response(wb, body, reply_id, activity, effort).await;
+        return wb_anthropic_response(&state, wb, body, reply_id, activity, effort).await;
     }
     // Record the shape of every turn. Without this a failure only reaches the
     // user as "disconnected", and the cause (size, tool count, model) is lost.
@@ -1400,17 +1561,21 @@ async fn anthropic_handler(
     timing.credential_wait = credential_started.elapsed();
     activity.trace.sending();
     activity.publish();
-    let (response, upstream_timing) = match state
-        .gateway
-        .stream_chat(upstream, &cred.token, &cred.user_id)
-        .await
+    let (response, upstream_timing) = match send_trae_with_failover(
+        &state,
+        &upstream,
+        &config_name,
+        cred,
+    )
+    .await
     {
         Ok(r) => r,
         Err(e) => {
             super::log::write(&format!(
-                "anthropic/trae upstream rejected: {e} (model={config_name} tools={tool_count} msgs={message_count}) request_id={request_id}",
+                "anthropic/trae upstream rejected: {} (model={config_name} tools={tool_count} msgs={message_count}) request_id={request_id}",
+                e.message,
             ));
-            return failed(&mut activity, ApiError::from(e));
+            return failed(&mut activity, e);
         }
     };
     activity.trace.headers(upstream_timing.request_bytes, upstream_timing.sent_at);
@@ -1806,19 +1971,97 @@ fn workbuddy_api_error(error: workbuddy::WorkBuddyError) -> ApiError {
     }
 }
 
+fn workbuddy_limit_info(error: &workbuddy::WorkBuddyError) -> Option<workbuddy::HttpErrorInfo> {
+    match error {
+        workbuddy::WorkBuddyError::Http { status, body } => {
+            let limited = *status == 429
+                || body.contains("\"code\":6004")
+                || body.contains("\"code\": 6004")
+                || body.contains("频率限制")
+                || body.contains("额度不足")
+                || body.contains("quota exceeded")
+                || body.contains("rate limit");
+            limited.then(|| workbuddy::http_error_info(body))
+        }
+        _ => None,
+    }
+}
+
+/// Send a WorkBuddy chat request. A recognized rate-limit error records a
+/// cooldown on the failed account, switches to a healthy backup when the
+/// provider's auto-switch setting is on, and retries the same request once.
+async fn send_workbuddy_with_failover(
+    state: &RelayState,
+    wb: &WorkBuddy,
+    body: &Value,
+    model: &str,
+) -> Result<(reqwest::Response, usize, std::time::Instant), workbuddy::WorkBuddyError> {
+    let auto = auto_switch_enabled(state, "workbuddy").await;
+    let mut retried = false;
+    loop {
+        let failed_uid = wb.active_uid().await;
+        match wb.stream_chat(body).await {
+            Ok(ok) => return Ok(ok),
+            Err(error) => {
+                if let Some(info) = workbuddy_limit_info(&error) {
+                    let now = chrono::Utc::now().timestamp();
+                    let until = limit_until(info.reset_at, now);
+                    let reason = info
+                        .msg
+                        .clone()
+                        .unwrap_or_else(|| "请求频率受限".to_string());
+                    if let Some(uid) = failed_uid.as_deref() {
+                        let scope = (!model.is_empty()).then_some(model);
+                        wb.record_account_limit(uid, scope, until, &reason).await;
+                        if auto {
+                            if !retried {
+                                match wb.failover_after_limit(uid, model).await {
+                                    Ok(Some(_)) => {
+                                        retried = true;
+                                        note_account_switch(state, "workbuddy").await;
+                                        super::log::write(&format!(
+                                            "workbuddy rate limited model={model}; switched account and retrying once"
+                                        ));
+                                        continue;
+                                    }
+                                    Ok(None) => super::log::write(
+                                        "workbuddy rate limited; no available backup account",
+                                    ),
+                                    Err(e) => super::log::write(&format!(
+                                        "workbuddy rate limited; switch failed: {e}"
+                                    )),
+                                }
+                            } else if let Ok(Some(_)) = wb.failover_after_limit(uid, model).await {
+                                note_account_switch(state, "workbuddy").await;
+                            }
+                        }
+                    }
+                }
+                return Err(error);
+            }
+        }
+    }
+}
+
 async fn wb_openai_response(
-    wb: &WorkBuddy, mut body: Value, reply_id: Option<String>, mut activity: Pending, effort: Effort,
+    state: &RelayState,
+    wb: &WorkBuddy,
+    mut body: Value,
+    reply_id: Option<String>,
+    mut activity: Pending,
+    effort: Effort,
 ) -> Response {
     let model = reply_id.unwrap_or_else(|| body["model"].as_str().unwrap().to_owned());
     let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
 
     let level = wb.apply_effort(&mut body, effort).await;
-    record_effort(&mut activity, "workbuddy", body["model"].as_str().unwrap(), effort, level);
+    let wire_model = body["model"].as_str().unwrap_or("").to_string();
+    record_effort(&mut activity, "workbuddy", &wire_model, effort, level);
     activity.trace.converted();
     activity.trace.sending();
     activity.publish();
-    let (response, bytes, sent) = match wb.stream_chat(body).await {
+    let (response, bytes, sent) = match send_workbuddy_with_failover(state, wb, &body, &wire_model).await {
         Ok(r) => r,
         Err(e) => {
             log_workbuddy_failure(&e);
@@ -1917,7 +2160,12 @@ async fn wb_openai_response(
 }
 
 async fn wb_anthropic_response(
-    wb: &WorkBuddy, body: Value, reply_id: Option<String>, mut activity: Pending, effort: Effort,
+    state: &RelayState,
+    wb: &WorkBuddy,
+    body: Value,
+    reply_id: Option<String>,
+    mut activity: Pending,
+    effort: Effort,
 ) -> Response {
     // A literal WorkBuddy model id can go straight to chat, just as it does
     // on the OpenAI route. Only Claude family aliases need the directory.
@@ -1947,13 +2195,14 @@ async fn wb_anthropic_response(
             extra.insert("tool_choice".into(), Value::String(choice));
         }
     }
+    let model_scope = req.model.clone();
     let mut upstream = workbuddy::chat_body(&req.model, req.messages, extra);
     let level = wb.apply_effort(&mut upstream, effort).await;
     record_effort(&mut activity, "workbuddy", &req.model, effort, level);
     activity.trace.converted();
     activity.trace.sending();
     activity.publish();
-    let (response, bytes, sent) = match wb.stream_chat(upstream).await {
+    let (response, bytes, sent) = match send_workbuddy_with_failover(state, wb, &upstream, &model_scope).await {
         Ok(r) => r,
         Err(e) => {
             log_workbuddy_failure(&e);
@@ -3022,6 +3271,188 @@ mod tests {
         assert!(is_cjk('あ'), "kana counts as CJK");
         assert!(!is_cjk('a'), "latin does not");
         assert!(!is_cjk('1'), "digits do not");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn workbuddy_rate_limit_switches_backup_and_retries_once() {
+        use axum::{http::StatusCode, response::IntoResponse, routing::{get, post}, Router, Json};
+        use std::sync::Mutex as StdMutex;
+        let seen = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let recorder = seen.clone();
+        let reset_at = chrono::Utc::now().timestamp() + 3600;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/v3/config", get(|| async {
+                Json(json!({"data":{"agents":[{"models":["deepseek-v4.1-flash"]}]}}))
+            }))
+            .route("/billing/meter/get-user-resource-summary", post(|| async {
+                Json(json!({"data":{"TotalCredits":10}}))
+            }))
+            .route("/v2/chat/completions", post(move |headers: axum::http::HeaderMap| {
+                let recorder = recorder.clone();
+                async move {
+                    let token = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    recorder.lock().unwrap().push(token.clone());
+                    if token == "Bearer token-a" {
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            Json(json!({"code":6004,"msg":"频率限制","resetAt":reset_at})),
+                        )
+                            .into_response();
+                    }
+                    (StatusCode::OK, "data: done\n\n").into_response()
+                }
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workbuddy-auth.json");
+        let auth_a = workbuddy::WorkBuddyAuth {
+            access_token: "token-a".into(),
+            refresh_token: "refresh-a".into(),
+            uid: "a".into(),
+            domain: base.clone(),
+            ..Default::default()
+        };
+        super::super::wb_session::save(&path, &auth_a, false).unwrap();
+        let wb = Arc::new(WorkBuddy::from_path(dir.path(), path));
+        wb.add_cloud_account(&workbuddy::LoginResult {
+            auth: workbuddy::WorkBuddyAuth {
+                access_token: "token-b".into(),
+                refresh_token: "refresh-b".into(),
+                uid: "b".into(),
+                domain: base,
+                ..Default::default()
+            },
+            nickname: "b".into(),
+            avatar_url: String::new(),
+        })
+        .await
+        .unwrap();
+        let config = Arc::new(crate::relay::config::ConfigStore::load(dir.path()));
+        config
+            .update(|cfg| {
+                if let Some(provider) = cfg.providers.iter_mut().find(|p| p.id == "workbuddy") {
+                    provider.enabled = true;
+                    provider.auto_switch = true;
+                }
+            })
+            .await
+            .unwrap();
+        let base_gateway = Arc::new(test_gateway("http://127.0.0.1:1".into()));
+        let store = Arc::new(CredentialStore::test_store());
+        let state = RelayState {
+            key: Arc::new("local-test".into()),
+            activity: Activity::default(),
+            managed_keys: Some(config),
+            catalog: Catalog::new(base_gateway.clone(), store.clone()),
+            gateway: base_gateway,
+            store,
+            workbuddy: Some(wb.clone()),
+        };
+        let body = json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true
+        });
+        let result = send_workbuddy_with_failover(&state, &wb, &body, "deepseek-v4.1-flash").await;
+        assert!(result.is_ok(), "retry on backup account should succeed: {:?}", result.err());
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen, vec!["Bearer token-a", "Bearer token-b"]);
+        assert_eq!(wb.active_uid().await.as_deref(), Some("b"));
+        assert!(wb.has_active_limit("a", Some("deepseek-v4.1-flash")).await);
+        let snapshot = json!(state.activity.snapshot(None).await);
+        assert_eq!(snapshot["stats"]["workbuddy"]["switches"], 1);
+        server.abort();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn trae_rate_limit_switches_backup_and_retries_once() {
+        use axum::{http::StatusCode, response::IntoResponse, routing::post, Router, Json};
+        use std::sync::Mutex as StdMutex;
+        let seen = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let recorder = seen.clone();
+        let reset_at = chrono::Utc::now().timestamp() + 3600;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/trae/api/v2/pay/ide_user_ent_usage", post(|| async {
+                Json(json!({"balance_summary":[{"total_balance":5}]}))
+            }))
+            .route("/api/ide/v2/llm_raw_chat", post(move |headers: axum::http::HeaderMap| {
+                let recorder = recorder.clone();
+                async move {
+                    let uid = headers
+                        .get("x-uid")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    recorder.lock().unwrap().push(uid.clone());
+                    if uid == "uid-a" {
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            Json(json!({"code":429,"message":"频率限制","resetAt":reset_at})),
+                        )
+                            .into_response();
+                    }
+                    (StatusCode::OK, "data: done\n\n").into_response()
+                }
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let cloud = json!({
+            "version": 1,
+            "activeUid": "uid-a",
+            "accounts": [
+                {"uid":"uid-a","nickname":"A","alias":"","addedAt":"","retryAfter":null,
+                 "credential":{"token":"token-a","user_id":"uid-a","refresh_token":"rt-a","client_id":"test","exchange_host":base}},
+                {"uid":"uid-b","nickname":"B","alias":"","addedAt":"","retryAfter":null,
+                 "credential":{"token":"token-b","user_id":"uid-b","refresh_token":"rt-b","client_id":"test","exchange_host":base}}
+            ]
+        });
+        super::super::wb_session::save_json(&dir.path().join("trae-cloud-accounts.json"), &cloud, false).unwrap();
+        let store = Arc::new(CredentialStore::with_config_dir(dir.path()));
+        let config = Arc::new(crate::relay::config::ConfigStore::load(dir.path()));
+        config
+            .update(|cfg| {
+                if let Some(provider) = cfg.providers.iter_mut().find(|p| p.id == "trae") {
+                    provider.enabled = true;
+                    provider.auto_switch = true;
+                }
+            })
+            .await
+            .unwrap();
+        let gateway = Arc::new(test_gateway(base));
+        let state = RelayState {
+            key: Arc::new("local-test".into()),
+            activity: Activity::default(),
+            managed_keys: Some(config),
+            catalog: Catalog::new(gateway.clone(), store.clone()),
+            gateway,
+            store: store.clone(),
+            workbuddy: None,
+        };
+        let cred = store.get().await.unwrap();
+        let result = send_trae_with_failover(
+            &state,
+            &json!({"model":"deepseek-v4.1-flash","messages":[]}),
+            "deepseek-v4.1-flash",
+            cred,
+        )
+        .await;
+        assert!(result.is_ok(), "retry on backup account should succeed: {:?}", result.err());
+        assert_eq!(seen.lock().unwrap().clone(), vec!["uid-a", "uid-b"]);
+        assert_eq!(store.active_uid().await.as_deref(), Some("uid-b"));
+        assert!(store.has_active_limit("uid-a", Some("deepseek-v4.1-flash")).await);
+        let snapshot = json!(state.activity.snapshot(None).await);
+        assert_eq!(snapshot["stats"]["trae"]["switches"], 1);
+        server.abort();
     }
 
     /// The two scripts must not collapse to the same divisor.

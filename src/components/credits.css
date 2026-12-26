@@ -66,6 +66,16 @@
 .checkin-points svg { margin-right: 2px; }
 .checkin-points strong { font-size: 14px; color: #935600; }
 [data-theme="dark"] .checkin-points strong { color: #ffce66; }
-.checkin-streak, .credit-cached { color: var(--secondary); font-size: 12px; }
+.credit-overflow {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--selected);
+  color: var(--selected-ink);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+.credit-cached { color: var(--secondary); font-size: 12px; margin-right: 6px; }
 .checkin-streak { margin-left: auto; }
-.credit-cached { margin-right: 6px; }

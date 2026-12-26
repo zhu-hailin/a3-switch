@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowLeftRight, Boxes, Cable, CircleArrowDown, Shuffle, LayoutGrid, PanelLeftClose, PanelLeftOpen, Settings, SlidersHorizontal } from "lucide-react";
+import { ArrowLeft, ArrowLeftRight, Boxes, Cable, CalendarCheck, CircleArrowDown, Shuffle, LayoutGrid, PanelLeftClose, PanelLeftOpen, Settings, SlidersHorizontal } from "lucide-react";
 import type { ProviderConfig } from "../bindings";
 import { ProviderMark, providerName } from "./icons";
 import { ActivitySignal } from "./ProviderActivity";
@@ -96,6 +96,14 @@ export function Sidebar({
           title={collapsed ? "Auto 模式" : undefined}>
           <Shuffle size={16} aria-hidden="true" />
           <span className="nav-text">Auto 模式</span>
+        </button>
+
+        <button type="button" className="nav-item" onClick={() => onSelect("checkin")}
+          aria-current={current === "checkin" ? "page" : undefined}
+          aria-label={collapsed ? "账号签到" : undefined}
+          title={collapsed ? "账号签到" : undefined}>
+          <CalendarCheck size={16} aria-hidden="true" />
+          <span className="nav-text">账号签到</span>
         </button>
 
         {providers.length > 0 && (

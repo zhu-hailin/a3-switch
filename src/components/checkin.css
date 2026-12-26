@@ -1,0 +1,204 @@
+.checkin-page .page-heading {
+  align-items: flex-start;
+  gap: 18px;
+}
+
+.checkin-lead {
+  margin: 4px 0 0;
+  color: var(--secondary);
+  font-size: 12px;
+}
+
+.checkin-run {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  margin-top: 2px;
+}
+
+.checkin-run .spin {
+  animation: checkin-spin 0.9s linear infinite;
+}
+
+@keyframes checkin-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .checkin-run .spin { animation: none; }
+}
+
+.checkin-grid {
+  display: grid;
+  gap: 14px;
+}
+
+.checkin-card {
+  margin: 0;
+}
+
+.checkin-card-head {
+  align-items: center;
+  gap: 16px;
+}
+
+.checkin-provider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.checkin-provider-mark {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--subtle);
+}
+
+.checkin-provider h2 {
+  margin: 0;
+}
+
+.checkin-connection {
+  margin: 2px 0 0;
+  color: var(--secondary);
+  font-size: 12px;
+}
+
+.checkin-connection[data-connected="true"] {
+  color: var(--online);
+}
+
+.checkin-auto {
+  flex: none;
+  margin-left: auto;
+}
+
+.checkin-status-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-top: 2px;
+}
+
+.checkin-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--secondary);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.checkin-status-line[data-state="claimed"] .checkin-status-pill,
+.checkin-status-line[data-state="already"] .checkin-status-pill {
+  border-color: color-mix(in srgb, var(--online) 45%, var(--line));
+  color: var(--online);
+}
+
+.checkin-status-line[data-state="error"] .checkin-status-pill,
+.checkin-status-line[data-state="partial"] .checkin-status-pill {
+  border-color: var(--error-line);
+  background: var(--error-bg);
+  color: var(--error-text);
+}
+
+.checkin-time,
+.checkin-reward-chip,
+.checkin-streak-chip {
+  color: var(--secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.checkin-reward-chip {
+  color: var(--online);
+}
+
+.checkin-message {
+  margin: 2px 0 0;
+  color: var(--secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.checkin-message.is-bad {
+  color: var(--error-text);
+}
+
+.checkin-accounts {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.checkin-account {
+  display: grid;
+  grid-template-columns: minmax(80px, 150px) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 6px 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--subtle);
+  font-size: 12px;
+}
+
+.checkin-account-name {
+  overflow: hidden;
+  color: var(--ink);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.checkin-account-status {
+  color: var(--secondary);
+  white-space: nowrap;
+}
+
+.checkin-account[data-status="claimed"] .checkin-account-status,
+.checkin-account[data-status="already"] .checkin-account-status {
+  color: var(--online);
+}
+
+.checkin-account[data-status="error"] .checkin-account-status {
+  color: var(--error-text);
+}
+
+.checkin-account-message {
+  min-width: 0;
+  color: var(--secondary);
+  overflow-wrap: anywhere;
+}
+
+.checkin-account[data-status="error"] .checkin-account-message {
+  color: var(--error-text);
+}
+
+.checkin-muted {
+  margin: 0;
+  color: var(--secondary);
+  font-size: 12px;
+}
+
+@media (max-width: 720px) {
+  .checkin-account {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .checkin-account-message {
+    grid-column: 1 / -1;
+  }
+}

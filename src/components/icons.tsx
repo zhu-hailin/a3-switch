@@ -2,12 +2,13 @@ import { Box } from "lucide-react";
 
 const traeLogo = new URL("../assets/trae-mark.svg", import.meta.url).href;
 const workbuddyLogo = new URL("../assets/workbuddy.png", import.meta.url).href;
+const doubaoLogo = new URL("../assets/doubao.png", import.meta.url).href;
 
 export function ProviderMark({ id, size = 22 }: { id: string; size?: number }) {
-  if (id === "workbuddy") {
+  if (id === "workbuddy" || id === "doubao") {
     return (
       <img
-        src={workbuddyLogo}
+        src={id === "doubao" ? doubaoLogo : workbuddyLogo}
         width={size}
         height={size}
         alt=""
@@ -37,6 +38,7 @@ export function ProviderMark({ id, size = 22 }: { id: string; size?: number }) {
 export function providerLabel(id: string) {
   if (id === "trae") return "Trae";
   if (id === "workbuddy") return "WorkBuddy";
+  if (id === "doubao") return "豆包";
   return id;
 }
 

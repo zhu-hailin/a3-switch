@@ -24,7 +24,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::sync::{watch, Mutex};
 
-use super::pool::Health;
+use super::pool::{
+    active_limits, clear_limit, is_limited, record_limit, AccountLimit, Health,
+};
 use super::{effort::Effort, gateway::ModelInfo, wb_session};
 
 const CN_CHAT: &str = "https://copilot.tencent.com";
@@ -514,6 +516,8 @@ struct CloudAccount {
     last_error: Option<String>,
     renewal_revoked: bool,
     retry_after: Option<i64>,
+    #[serde(default)]
+    limits: Vec<AccountLimit>,
     #[serde(skip)]
     generation: u64,
     #[serde(skip)]
@@ -553,6 +557,7 @@ impl Default for CloudAccount {
             last_error: None,
             renewal_revoked: false,
             retry_after: None,
+            limits: Vec::new(),
             generation: 0,
             revision: 0,
         }
@@ -623,6 +628,7 @@ impl CloudAccountsFile {
                 last_error: None,
                 renewal_revoked: false,
                 retry_after: None,
+                limits: Vec::new(),
                 generation: 0,
                 revision: 0,
             });
@@ -642,6 +648,7 @@ pub struct CloudAccountView {
     pub renewal_revoked: bool,
     pub active: bool,
     pub last_error: Option<String>,
+    pub limits: Vec<AccountLimit>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -976,6 +983,7 @@ pub struct WorkBuddy {
     http: reqwest::Client,
     version: String,
     models: Mutex<Option<Vec<ModelInfo>>>,
+    pool_switch: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl WorkBuddy {
@@ -994,6 +1002,7 @@ impl WorkBuddy {
             http: reqwest::Client::new(),
             version: DEFAULT_VERSION.into(),
             models: Mutex::new(None),
+            pool_switch: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -1006,7 +1015,7 @@ impl WorkBuddy {
         Self::from_path(config_dir, auth_path(config_dir))
     }
 
-    fn from_path(config_dir: &Path, path: PathBuf) -> Self {
+    pub(super) fn from_path(config_dir: &Path, path: PathBuf) -> Self {
         let managed = path == config_dir.join(AUTH_FILE_NAME);
         let previous = config_dir.parent().map(|p| p.join("com.a3switch.desktop.local").join(AUTH_FILE_NAME))
             .filter(|p| managed && p != &path);
@@ -1076,6 +1085,7 @@ impl WorkBuddy {
                 .unwrap_or_default(),
             version,
             models: Mutex::new(None),
+            pool_switch: Arc::new(tokio::sync::Mutex::new(())),
         };
         if cloud_loaded {
             client.sync_active_cloud_account_on_startup();
@@ -1416,6 +1426,7 @@ impl WorkBuddy {
         let live = &state.active.auth;
         let live_uid = if live.is_usable() { Some(account_key(live)) } else { None };
         let cloud = &state.cloud;
+        let now = chrono::Utc::now().timestamp();
         let active_uid = live_uid.clone().or_else(|| cloud.active_uid.clone());
         let mut accounts = Vec::with_capacity(cloud.accounts.len() + 1);
         let mut saw_live = false;
@@ -1446,6 +1457,7 @@ impl WorkBuddy {
                     && auth.refresh_token != "PASTE_REFRESH_TOKEN",
                 active: is_active,
                 last_error: entry.last_error.clone(),
+                limits: active_limits(&entry.limits, now),
             });
         }
         if let Some(uid) = &live_uid {
@@ -1462,6 +1474,7 @@ impl WorkBuddy {
                         && live.refresh_token != "PASTE_REFRESH_TOKEN",
                     active: true,
                     last_error: None,
+                    limits: Vec::new(),
                 });
             }
         }
@@ -1472,6 +1485,106 @@ impl WorkBuddy {
             auto_checkin: cloud.auto_checkin,
             accounts,
         })
+    }
+
+    pub async fn active_uid(&self) -> Option<String> {
+        let state = self.state.lock().await;
+        state
+            .active
+            .auth
+            .is_usable()
+            .then(|| account_key(&state.active.auth))
+    }
+
+    /// Persist a temporary rate-limit/empty-quota marker for one account.
+    /// `model` scopes the limit to one upstream model; `None` blocks the whole
+    /// account. The marker expires on its own at `until`.
+    pub async fn record_account_limit(&self, uid: &str, model: Option<&str>, until: i64, reason: &str) {
+        let uid = uid.trim();
+        let now = chrono::Utc::now().timestamp();
+        let mut state = self.state.lock().await;
+        let Some(entry) = state.cloud.accounts.iter_mut().find(|entry| entry.uid == uid) else {
+            return;
+        };
+        record_limit(&mut entry.limits, model, until, reason, now);
+        let _ = self.write_cloud(&state.cloud);
+    }
+
+    /// Clear a model (or account-wide) limit after a successful chat request.
+    pub async fn clear_account_limit(&self, uid: &str, model: &str) {
+        let uid = uid.trim();
+        let now = chrono::Utc::now().timestamp();
+        let mut state = self.state.lock().await;
+        let Some(entry) = state.cloud.accounts.iter_mut().find(|entry| entry.uid == uid) else {
+            return;
+        };
+        let before = entry.limits.len();
+        clear_limit(&mut entry.limits, model, now);
+        if entry.limits.len() != before || !entry.limits.is_empty() {
+            let _ = self.write_cloud(&state.cloud);
+        }
+    }
+
+    /// True when the account has a non-expired limit relevant to `model`.
+    /// With `model == None`, any active limit counts.
+    pub async fn has_active_limit(&self, uid: &str, model: Option<&str>) -> bool {
+        let now = chrono::Utc::now().timestamp();
+        let state = self.state.lock().await;
+        state
+            .cloud
+            .accounts
+            .iter()
+            .find(|entry| entry.uid == uid.trim())
+            .is_some_and(|entry| is_limited(&entry.limits, model, now))
+    }
+
+    /// Switch away from a just-limited account to the first verified healthy
+    /// backup. Serialized per provider and guarded by the expected active UID.
+    pub async fn failover_after_limit(
+        &self,
+        failed_uid: &str,
+        model: &str,
+    ) -> Result<Option<String>, WorkBuddyError> {
+        let _guard = self.pool_switch.lock().await;
+        if let Some(current) = self.active_uid().await {
+            if current != failed_uid {
+                return Ok((!self.has_active_limit(&current, Some(model)).await).then_some(current));
+            }
+        } else {
+            return Ok(None);
+        }
+        let now = chrono::Utc::now().timestamp();
+        let view = self.cloud_accounts().await?;
+        let mut candidates: Vec<CloudAccountView> = view
+            .accounts
+            .into_iter()
+            .filter(|account| {
+                account.uid != failed_uid
+                    && !account.renewal_revoked
+                    && !account.limits.iter().any(|limit| limit.is_active_for(Some(model), now))
+            })
+            .collect();
+        candidates.sort_by_key(|account| !account.refreshable);
+        for account in candidates {
+            if self.has_active_limit(&account.uid, Some(model)).await {
+                continue;
+            }
+            if !matches!(self.check_pool_account(&account.uid, false).await, Ok(Health::Ready)) {
+                continue;
+            }
+            let Ok(target) = self.prepare_cloud_switch(&account.uid).await else {
+                continue;
+            };
+            if self.switch_if_current(target, Some(failed_uid)).await.is_ok() {
+                return Ok(Some(account.uid));
+            }
+            if let Some(current) = self.active_uid().await {
+                if current != failed_uid {
+                    return Ok((!self.has_active_limit(&current, Some(model)).await).then_some(current));
+                }
+            }
+        }
+        Ok(None)
     }
 
     async fn probe_cloud_auth(&self, uid: &str, observed: &Credential) -> Result<(Credential, reqwest::Response), WorkBuddyError> {
@@ -2400,6 +2513,7 @@ impl WorkBuddy {
             encrypted: self.encrypted, previous: None, cloud_path: self.cloud_path.clone(),
             cloud_usage_cache: Mutex::new(HashMap::new()), http: self.http.clone(),
             version: self.version.clone(), models: Mutex::new(None),
+            pool_switch: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -2535,14 +2649,18 @@ impl WorkBuddy {
     }
 
     /// Open the raw chat SSE stream (always streaming upstream).
-    pub async fn stream_chat(&self, body: Value) -> Result<(reqwest::Response,usize,std::time::Instant), WorkBuddyError> {
-        let mut normalized = normalize(body);
+    pub async fn stream_chat(&self, body: &Value) -> Result<(reqwest::Response,usize,std::time::Instant), WorkBuddyError> {
+        let mut normalized = normalize(body.clone());
+        let model = normalized["model"].as_str().unwrap_or("").to_string();
         let mut effort_retried = false;
         let mut transient_retries = 0u8;
         loop {
             let response = self.post("/v2/chat/completions", Some(&normalized)).await?;
             let status = response.0.status().as_u16();
             if status < 400 {
+                if let Some(uid) = self.active_uid().await {
+                    self.clear_account_limit(&uid, &model).await;
+                }
                 return Ok(response);
             }
             let text = response.0.text().await.unwrap_or_default();
@@ -3775,6 +3893,46 @@ mod tests {
         assert!(client.switch_if_current(target, Some("a")).await.is_err());
         assert_eq!(wb_session::load(&path).unwrap().0.uid, "good");
         assert_eq!(client.cloud_accounts().await.unwrap().accounts.len(), 3);
+        server.abort();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn rate_limit_cooldown_is_scoped_and_failover_switches_to_healthy_backup() {
+        use axum::{routing::{get, post}, Router, Json};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/v3/config", get(|| async {
+                Json(json!({"data":{"agents":[{"models":["test-model"]}]}}))
+            }))
+            .route("/billing/meter/get-user-resource-summary", post(|| async {
+                Json(json!({"data":{"TotalCredits":10}}))
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(AUTH_FILE_NAME);
+        wb_session::save(&path, &fake_auth(&base, "a", "a"), false).unwrap();
+        let client = WorkBuddy::from_path(dir.path(), path);
+        client.add_cloud_account(&fake_login(&base, "b", "b")).await.unwrap();
+        let until = chrono::Utc::now().timestamp() + 3600;
+        client.record_account_limit("a", Some("model-a"), until, "频率限制").await;
+        assert!(client.has_active_limit("a", Some("model-a")).await);
+        assert!(!client.has_active_limit("a", Some("model-b")).await);
+        let view = client.cloud_accounts().await.unwrap();
+        let a = view.accounts.iter().find(|account| account.uid == "a").unwrap();
+        assert_eq!(a.limits.len(), 1);
+        assert_eq!(a.limits[0].until, until);
+
+        let switched = client.failover_after_limit("a", "model-a").await.unwrap();
+        assert_eq!(switched.as_deref(), Some("b"));
+        assert_eq!(client.active_uid().await.as_deref(), Some("b"));
+        let reopened = WorkBuddy::from_path(dir.path(), dir.path().join(AUTH_FILE_NAME));
+        let a = reopened.cloud_accounts().await.unwrap().accounts.into_iter().find(|a| a.uid == "a").unwrap();
+        assert_eq!(a.limits[0].model.as_deref(), Some("model-a"));
+        client.record_account_limit("b", Some("model-a"), until, "频率限制").await;
+        client.clear_account_limit("b", "model-a").await;
+        assert!(!client.has_active_limit("b", Some("model-a")).await);
         server.abort();
     }
 

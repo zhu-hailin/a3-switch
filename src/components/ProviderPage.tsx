@@ -4,9 +4,9 @@ import type {
   ProviderConfig,
   RelayStatus,
 } from "../bindings";
-import type { CheckinView, UsageView } from "../App";
+import type { UsageView } from "../App";
 import { ProviderActivity } from "./ProviderActivity";
-import { AccountPanel, CreditsPanel } from "./AccountCredits";
+import { AccountPanel, QuotaPanel } from "./AccountCredits";
 import { ProviderMark, providerName } from "./icons";
 
 type Props = {
@@ -16,15 +16,12 @@ type Props = {
   modelList: ReactNode;
   status: RelayStatus | null;
   busy: string | null;
-  checkin: CheckinView | null;
   usage: UsageView | null;
-  checkinBusy: boolean;
   onToggleEnabled: (enabled: boolean) => void;
-  onCheckinNow: () => void;
 };
 
 /**
- * Provider detail: account state, quota, check-in and the model picker.
+ * Provider detail: account state, quota, and the model picker.
  */
 export function ProviderPage({
   provider,
@@ -32,12 +29,9 @@ export function ProviderPage({
   modelList,
   status,
   busy,
-  checkin,
   usage,
-  checkinBusy,
   onDetails,
   onToggleEnabled,
-  onCheckinNow,
 }: Props) {
   const providerTitle = (
     <div className="page-title">
@@ -77,10 +71,7 @@ export function ProviderPage({
         gateway={String(provider.options?.baseUrl ?? "—")}
         status={status}
       />
-      <CreditsPanel provider={provider.id} usage={usage} checked={checkin?.checkedIn}
-        deviceChecked={checkin?.didCheckedIn === true}
-        credits={checkin?.credits} streak={checkin?.streakDays} busy={checkinBusy} disabled={!credential || checkin?.enable === false}
-        unavailable={checkin?.enable === false} onClaim={onCheckinNow} />
+      <QuotaPanel provider={provider.id} usage={usage} />
 
       {modelList}
     </div>

@@ -25,6 +25,9 @@ use sha2::{Digest, Sha512};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+use super::pool::{
+    active_limits, clear_limit, is_limited, record_limit, AccountLimit, Health,
+};
 use super::wb_session;
 
 const SALT_A: [u8; 64] = [
@@ -136,6 +139,8 @@ struct TraeCloudAccount {
     login: Option<TraeLoginSnapshot>,
     last_error: Option<String>,
     retry_after: Option<i64>,
+    #[serde(default)]
+    limits: Vec<AccountLimit>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -188,6 +193,7 @@ impl TraeCloudAccountsFile {
                 login: login.cloned(),
                 last_error: None,
                 retry_after: None,
+                limits: Vec::new(),
             });
         }
     }
@@ -203,6 +209,7 @@ pub struct TraeCloudAccountView {
     pub refreshable: bool,
     pub active: bool,
     pub last_error: Option<String>,
+    pub limits: Vec<AccountLimit>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -268,6 +275,7 @@ fn expires_at(credential: &Credential) -> Option<String> {
 
 fn cloud_view(cloud: &TraeCloudAccountsFile) -> TraeCloudAccountsView {
     let active_uid = cloud.active_uid.clone();
+    let now = chrono::Utc::now().timestamp();
     let mut accounts: Vec<TraeCloudAccountView> = cloud
         .accounts
         .iter()
@@ -290,6 +298,7 @@ fn cloud_view(cloud: &TraeCloudAccountsFile) -> TraeCloudAccountsView {
                 refreshable: !entry.credential.refresh_token.trim().is_empty(),
                 active,
                 last_error: entry.last_error.clone(),
+                limits: active_limits(&entry.limits, now),
             }
         })
         .collect();
@@ -1061,6 +1070,7 @@ pub struct CredentialStore {
     config_dir: PathBuf,
     cloud: Mutex<TraeCloudAccountsFile>,
     renew_lock: Mutex<()>,
+    pool_switch: Mutex<()>,
     add_flow: Mutex<Option<TraeAddFlow>>,
     add_flow_seq: AtomicU64,
     add_cancel_epoch: AtomicU64,
@@ -1100,6 +1110,7 @@ impl CredentialStore {
             config_dir: PathBuf::new(),
             cloud: Mutex::new(TraeCloudAccountsFile::default()),
             renew_lock: Mutex::new(()),
+            pool_switch: Mutex::new(()),
             add_flow: Mutex::new(None),
             add_flow_seq: AtomicU64::new(1),
             add_cancel_epoch: AtomicU64::new(0),
@@ -1168,6 +1179,7 @@ impl CredentialStore {
             config_dir: config_dir.to_path_buf(),
             cloud: Mutex::new(cloud),
             renew_lock: Mutex::new(()),
+            pool_switch: Mutex::new(()),
             add_flow: Mutex::new(None),
             add_flow_seq: AtomicU64::new(1),
             add_cancel_epoch: AtomicU64::new(0),
@@ -1203,6 +1215,92 @@ impl CredentialStore {
         entry.last_error = None;
         entry.retry_after = None;
         let _ = self.write_cloud(&cloud);
+    }
+
+    pub async fn active_uid(&self) -> Option<String> {
+        let inner = self.inner.lock().await;
+        inner.as_ref().map(credential_uid)
+    }
+
+    pub async fn record_account_limit(&self, uid: &str, model: Option<&str>, until: i64, reason: &str) {
+        let uid = uid.trim();
+        let now = chrono::Utc::now().timestamp();
+        let mut cloud = self.cloud.lock().await;
+        let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == uid) else {
+            return;
+        };
+        record_limit(&mut entry.limits, model, until, reason, now);
+        let _ = self.write_cloud(&cloud);
+    }
+
+    pub async fn clear_account_limit(&self, uid: &str, model: &str) {
+        let uid = uid.trim();
+        let now = chrono::Utc::now().timestamp();
+        let mut cloud = self.cloud.lock().await;
+        let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == uid) else {
+            return;
+        };
+        let before = entry.limits.len();
+        clear_limit(&mut entry.limits, model, now);
+        if entry.limits.len() != before || !entry.limits.is_empty() {
+            let _ = self.write_cloud(&cloud);
+        }
+    }
+
+    pub async fn has_active_limit(&self, uid: &str, model: Option<&str>) -> bool {
+        let now = chrono::Utc::now().timestamp();
+        let cloud = self.cloud.lock().await;
+        cloud
+            .accounts
+            .iter()
+            .find(|entry| entry.uid == uid.trim())
+            .is_some_and(|entry| is_limited(&entry.limits, model, now))
+    }
+
+    /// Switch away from a just-limited Trae account to a verified healthy
+    /// backup, guarded by the expected current login.
+    pub async fn failover_after_limit(
+        &self,
+        gateway: &super::gateway::Gateway,
+        failed_uid: &str,
+        model: &str,
+    ) -> Result<Option<String>, AuthError> {
+        let _guard = self.pool_switch.lock().await;
+        if let Some(current) = self.active_uid().await {
+            if current != failed_uid {
+                return Ok((!self.has_active_limit(&current, Some(model)).await).then_some(current));
+            }
+        } else {
+            return Ok(None);
+        }
+        let now = chrono::Utc::now().timestamp();
+        let view = self.cloud_accounts().await;
+        let mut candidates: Vec<TraeCloudAccountView> = view
+            .accounts
+            .into_iter()
+            .filter(|account| {
+                account.uid != failed_uid
+                    && !account.limits.iter().any(|limit| limit.is_active_for(Some(model), now))
+            })
+            .collect();
+        candidates.sort_by_key(|account| !account.refreshable);
+        for account in candidates {
+            if self.has_active_limit(&account.uid, Some(model)).await {
+                continue;
+            }
+            if !matches!(self.check_pool_account(gateway, &account.uid, false).await, Ok(Health::Ready)) {
+                continue;
+            }
+            if self.switch_if_current(&account.uid, Some(failed_uid)).await.is_ok() {
+                return Ok(Some(account.uid));
+            }
+            if let Some(current) = self.active_uid().await {
+                if current != failed_uid {
+                    return Ok((!self.has_active_limit(&current, Some(model)).await).then_some(current));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Explicit refresh: retry accounts whose last automatic renewal failed,
@@ -2589,6 +2687,49 @@ mod tests {
         store.switch_if_current("good", Some("empty")).await.unwrap();
         assert!(store.switch_if_current("limited", Some("empty")).await.is_err());
         assert_eq!(store.cloud_accounts().await.active_uid.as_deref(), Some("good"));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn trae_rate_limit_cooldown_and_failover_switch_to_verified_backup() {
+        use super::super::{gateway::{Gateway, GatewayConfig}, pool::Health};
+        use axum::{routing::post, Json, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/trae/api/v2/pay/ide_user_ent_usage",
+            post(|| async { Json(json!({"balance_summary":[{"total_balance":5}]})) }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut config = GatewayConfig::from_env();
+        config.base_url = base.clone();
+        let gateway = Gateway::new(config);
+        let dir = tempfile::tempdir().unwrap();
+        let mut cloud = TraeCloudAccountsFile::default();
+        let a = sample_credential("uid-a", &jwt_fixture("uid-a", 100, now_secs() as i64 + 86400));
+        let b = sample_credential("uid-b", &jwt_fixture("uid-b", 100, now_secs() as i64 + 86400));
+        cloud.upsert("uid-a", &a, None, None);
+        cloud.upsert("uid-b", &b, None, None);
+        cloud.active_uid = Some("uid-a".into());
+        wb_session::save_json(&dir.path().join(CLOUD_ACCOUNTS_FILE), &cloud, false).unwrap();
+        let store = test_store(dir.path(), None, false);
+        let until = chrono::Utc::now().timestamp() + 3600;
+        store.record_account_limit("uid-a", Some("model-a"), until, "频率限制").await;
+        assert!(store.has_active_limit("uid-a", Some("model-a")).await);
+        assert!(!store.has_active_limit("uid-a", Some("model-b")).await);
+        let view = store.cloud_accounts().await;
+        let a = view.accounts.iter().find(|a| a.uid == "uid-a").unwrap();
+        assert_eq!(a.limits[0].until, until);
+        let switched = store.failover_after_limit(&gateway, "uid-a", "model-a").await.unwrap();
+        assert_eq!(switched.as_deref(), Some("uid-b"));
+        assert_eq!(store.active_uid().await.as_deref(), Some("uid-b"));
+        assert_eq!(store.check_pool_account(&gateway, "uid-b", false).await.unwrap(), Health::Ready);
+        let reopened = CredentialStore::with_config_dir(dir.path());
+        let a = reopened.cloud_accounts().await.accounts.into_iter().find(|a| a.uid == "uid-a").unwrap();
+        assert_eq!(a.limits[0].model.as_deref(), Some("model-a"));
+        store.record_account_limit("uid-b", Some("model-a"), until, "频率限制").await;
+        store.clear_account_limit("uid-b", "model-a").await;
+        assert!(!store.has_active_limit("uid-b", Some("model-a")).await);
         task.abort();
     }
 

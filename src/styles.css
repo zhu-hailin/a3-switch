@@ -639,9 +639,27 @@ code {
   margin: 10px 0 14px;
 }
 .pool-controls .cloud-renew { margin-left: auto; }
+.account-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--secondary);
+  font-size: 12px;
+}
+.account-sort select {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--control-line);
+  border-radius: 6px;
+  background: var(--subtle);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  cursor: pointer;
+}
 .pool-health { font-size: 12px; color: var(--secondary); }
 .pool-health[data-health="ready"] { color: var(--online); }
-.pool-health:is([data-health="invalid"], [data-health="empty"]) { color: var(--error-text); }
+.pool-health:is([data-health="invalid"], [data-health="empty"], [data-health="limited"]) { color: var(--error-text); }
 
 .cloud-badge {
   flex: none;
@@ -685,6 +703,10 @@ code {
 }
 
 .cloud-checkin.is-bad {
+  color: var(--error-text);
+}
+
+.cloud-limit {
   color: var(--error-text);
 }
 

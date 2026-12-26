@@ -1,11 +1,9 @@
 import { Interactions } from "./components/Interactions";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { useUsage, useWorkbuddyCredits } from "./useCredits";
+import { useUsage } from "./useCredits";
 import { RefreshCw } from "lucide-react";
 import {
   appInfo,
-  checkinNow,
-  checkinStatus,
   configGet,
   credentialInfo,
   inTauri,
@@ -20,6 +18,7 @@ import {
   relayStop,
   settingsUpdate,
   workbuddyModels,
+  workbuddyUsage,
   workbuddySetAuth,
   workbuddyStatus,
   workbuddyAuthorize,
@@ -41,13 +40,13 @@ import { AutoPage } from "./components/AutoPage";
 import { Sidebar, isSettingsPage } from "./components/Sidebar";
 import { useAccountSwitches } from "./components/ProviderActivity";
 import { CloudAccounts } from "./components/CloudAccounts";
-import { prefetchCloudUsage, refreshCloudUsage } from "./cloudUsageCache";
+import { CheckinPage } from "./components/CheckinPage";
+import { prefetchCloudUsage } from "./cloudUsageCache";
 import { UpdatePage, useUpdates } from "./components/UpdatePage";
 import { WorkBuddyPage } from "./components/WorkBuddyPage";
 import {
   createPreviewKey,
   demoConfig,
-  demoCheckin,
   demoCredential,
   demoModels,
   demoStatus,
@@ -99,19 +98,7 @@ function message(error: unknown) {
   return "操作失败";
 }
 
-export type CheckinView = { checkedIn: boolean; didCheckedIn: boolean; credits: number; streakDays?: number; enable: boolean };
 export type UsageView = { updatedAt?: number; stale?: boolean; balance: number | null; quota: number | null };
-
-/** Trae returns snake_case payloads; read them defensively. */
-function parseCheckin(raw: Record<string, unknown>): CheckinView {
-  return {
-    checkedIn: raw.checked_in === true,
-    didCheckedIn: raw.did_checked_in === true,
-    credits: Number(raw.credits ?? 0),
-    streakDays: Number(raw.streak_days ?? raw.consecutive_days ?? 0),
-    enable: raw.enable !== false,
-  };
-}
 
 function parseUsage(raw: Record<string, unknown>): UsageView {
   const list = Array.isArray(raw.balance_summary) ? raw.balance_summary : [];
@@ -151,10 +138,13 @@ export default function App() {
   const [draggingSidebar, setDraggingSidebar] = useState(false);
   const [pendingTheme, setPendingTheme] = useState<Theme | null>(null);
   const [info, setInfo] = useState<AppInfo | null>(null);
-  const [checkin, setCheckin] = useState<CheckinView | null>(demo ? demoCheckin : null);
   const traeBalance = useUsage("trae", fetchTraeUsage, current === "trae" && !!credential);
   const [wb, setWb] = useState<WorkBuddyStatus | null>(demo ? demoWb : null);
-  const wbCredits = useWorkbuddyCredits(current === "workbuddy" && !!wb?.configured && !wb.failure);
+  const wbUsage = useUsage(
+    "workbuddy",
+    workbuddyUsage,
+    current === "workbuddy" && !!wb?.configured && !wb.failure
+  );
   const [wbModels, setWbModels] = useState<ModelInfo[]>(demo ? demoWbModels : []);
   const allModels = useMemo(() => [...models, ...wbModels].sort(
     (a, b) => Number(b.cacheRecommended) - Number(a.cacheRecommended)
@@ -213,14 +203,6 @@ export default function App() {
     setConfig(nextConfig);
   }, []);
 
-  const loadTraeCheckin = useCallback(async () => {
-    try {
-      setCheckin(parseCheckin(await checkinStatus()));
-    } catch {
-      setCheckin(null);
-    }
-  }, []);
-
   /**
    * WorkBuddy keeps its own account, quota and model list. Loading it into the
    * same state as Trae's is what made its page display Trae's credits.
@@ -240,12 +222,6 @@ export default function App() {
     }
   }, []);
 
-  useEffect(() => {
-    if (demo || current !== "trae") return;
-    const timer = window.setInterval(() => void loadTraeCheckin(), 300000);
-    return () => window.clearInterval(timer);
-  }, [demo, current, loadTraeCheckin]);
-
   const loadSlow = useCallback(() => {
     void credentialInfo()
       .then(setCredential)
@@ -256,9 +232,8 @@ export default function App() {
     void appInfo()
       .then(setInfo)
       .catch(() => setInfo(null));
-    void loadTraeCheckin();
     void loadWorkbuddy();
-  }, [loadTraeCheckin, loadWorkbuddy]);
+  }, [loadWorkbuddy]);
 
   useEffect(() => {
     if (demo) return;
@@ -308,7 +283,7 @@ export default function App() {
   }) => {
     if (input) await workbuddySetAuth(input);
     else await workbuddyAuthorize();
-    wbCredits.reset();
+    wbUsage.reset();
     await Promise.all([loadWorkbuddy(), refresh()]);
   };
 
@@ -332,7 +307,6 @@ export default function App() {
     } catch {
       setCredential(null);
     }
-    void loadTraeCheckin();
     void listModels(true).then(setModels).catch(() => undefined);
     await refresh();
   };
@@ -343,7 +317,7 @@ export default function App() {
     setError(null);
     try {
       await workbuddyLogin();
-      wbCredits.reset();
+      wbUsage.reset();
       await Promise.all([loadWorkbuddy(true), refresh()]);
     } catch (e) {
       setError(message(e));
@@ -386,7 +360,7 @@ export default function App() {
     lastSwitches.current = switches;
     if (switches.trae > previous.trae) void refreshAfterTraeChange().catch(e => setError(message(e)));
     if (switches.workbuddy > previous.workbuddy) {
-      wbCredits.reset();
+      wbUsage.reset();
       void Promise.all([loadWorkbuddy(true), refresh()]).catch(e => setError(message(e)));
     }
   }, [switches]);
@@ -399,21 +373,6 @@ export default function App() {
       await refresh();
     } catch (e) {
       setError(message(e));
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const runCheckin = async () => {
-    setBusy("checkin");
-    setError(null);
-    try {
-      await checkinNow();
-      void refreshCloudUsage("trae");
-      void traeBalance.refresh();
-      await loadTraeCheckin();
-    } catch (e) {
-      setError("签到失败：" + message(e));
     } finally {
       setBusy(null);
     }
@@ -484,7 +443,7 @@ export default function App() {
   const details = current.endsWith("/interactions");
   const providers = useMemo(() => config?.providers ?? [], [config]);
   const provider = providers.find((p) => p.id === current.split("/")[0]) ?? null;
-  const page = current === "auto" || current === "cloud" || isSettingsPage(current) ? current : provider?.id ?? "overview";
+  const page = current === "auto" || current === "cloud" || current === "checkin" || isSettingsPage(current) ? current : provider?.id ?? "overview";
   const modelsByProvider = useMemo(() => {
     const grouped: Record<string, ModelInfo[]> = {};
     for (const item of providers) grouped[item.id] = [];
@@ -649,6 +608,8 @@ export default function App() {
             <AutoPage models={allModels} providers={providers} value={config?.settings.autoModel ?? ""}
               busy={busy !== null} onSelect={autoModel => void saveSettings({ autoModel })}
               onRefresh={demo ? undefined : () => void refreshModels()} />
+          ) : page === "checkin" ? (
+            <CheckinPage />
           ) : page === "cloud" ? (
             <CloudAccounts
               providers={providers}
@@ -657,7 +618,7 @@ export default function App() {
                 await refresh();
               }}
               onWorkbuddyChanged={async () => {
-                wbCredits.reset();
+                wbUsage.reset();
                 await Promise.all([loadWorkbuddy(true), refresh()]);
               }}
               onTraeChanged={refreshAfterTraeChange}
@@ -705,12 +666,7 @@ export default function App() {
               provider={provider}
               status={status}
               wb={wb}
-              usage={wbCredits.usage}
-              checkin={wbCredits.checkin}
-              onClaimed={() => {
-                void refreshCloudUsage("workbuddy", true);
-                return wbCredits.sync(true);
-              }}
+              usage={wbUsage.usage}
               modelList={providerList}
               busy={busy}
               onDetails={() => open(provider.id + "/interactions")}
@@ -728,10 +684,7 @@ export default function App() {
               busy={busy}
               onDetails={() => open(provider.id + "/interactions")}
               onToggleEnabled={(enabled) => void setProviderEnabled(provider.id, enabled)}
-              checkin={checkin}
               usage={traeBalance.usage}
-              checkinBusy={busy === "checkin" || busy === "provider"}
-              onCheckinNow={() => void runCheckin()}
             />
           ) : (
             <OverviewPage

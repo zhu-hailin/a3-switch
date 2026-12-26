@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { inTauri, workbuddyCheckinStatus, workbuddyUsage, type WorkBuddyCheckinStatus } from "./bindings";
+import { inTauri } from "./bindings";
 import { demoUsage } from "./demo";
 import type { UsageView } from "./App";
 
@@ -57,52 +57,4 @@ export function useUsage(provider: "trae" | "workbuddy", fetchUsage: () => Promi
     return () => window.clearTimeout(timer);
   }, [visible, next, refresh, settleAt]);
   return { usage, refresh, reset };
-}
-
-export function useWorkbuddyCredits(visible: boolean) {
-  const balance = useUsage("workbuddy", workbuddyUsage, visible);
-  const [checkin, setCheckin] = useState<WorkBuddyCheckinStatus | null>(null);
-  const previous = useRef<boolean | undefined>(undefined);
-  const nextSync = useRef(0);
-  const generation = useRef(0);
-  const sync = useCallback(async (claimed = false) => {
-    const id = ++generation.current;
-    const remote = claimed || Date.now() >= nextSync.current;
-    if (remote) nextSync.current = Date.now() + TTL;
-    if (claimed) void balance.refresh();
-    try {
-      const result = await workbuddyCheckinStatus(remote);
-      if (id !== generation.current) return;
-      if (!claimed && previous.current === false && result.checkedIn) void balance.refresh();
-      if (previous.current === true && !result.checkedIn) nextSync.current = 0;
-      if (!remote && result.checkedIn && !previous.current && !result.outcome?.credit) {
-        nextSync.current = 0;
-      }
-      previous.current = result.checkedIn;
-      setCheckin(result);
-    } catch {
-      // Preserve the last confirmed result during transient IPC failures.
-    }
-  }, [balance.refresh]);
-
-  useEffect(() => {
-    if (!visible || !inTauri()) return;
-    let live = true;
-    let timer: number;
-    const poll = async () => {
-      await sync();
-      if (live) timer = window.setTimeout(poll, 3000);
-    };
-    timer = window.setTimeout(poll, 0);
-    return () => { live = false; window.clearTimeout(timer); };
-  }, [visible, sync]);
-
-  const reset = useCallback(() => {
-    generation.current++;
-    previous.current = undefined;
-    nextSync.current = 0;
-    setCheckin(null);
-    balance.reset();
-  }, [balance.reset]);
-  return { usage: balance.usage, checkin, sync, reset };
 }

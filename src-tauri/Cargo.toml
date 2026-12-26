@@ -1,6 +1,6 @@
 [package]
 name = "a3-switch"
-version = "0.1.18"
+version = "0.1.19"
 description = "Local desktop switchboard for AI agent providers"
 edition = "2021"
 rust-version = "1.77"
@@ -26,6 +26,7 @@ futures-util = "0.3"
 flate2 = "1"
 axum = "0.7"
 aes = "0.8"
+aes-gcm = "0.10"
 cbc = { version = "0.1", features = ["alloc"] }
 sha2 = "0.10"
 semver = "1"
