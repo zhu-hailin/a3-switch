@@ -136,6 +136,29 @@ fn auxiliary(id: &str) -> bool {
         || lower.starts_with("hunyuan-image")
 }
 
+fn multiplier_value(value: &Value) -> Option<f64> {
+    let raw = match value {
+        Value::Number(number) => number.as_f64()?,
+        Value::String(text) => {
+            let trimmed = text
+                .trim()
+                .trim_start_matches(|ch: char| matches!(ch, 'x' | 'X' | '×' | '*'))
+                .trim_end_matches(|ch: char| matches!(ch, 'x' | 'X' | '×'))
+                .trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            trimmed.parse::<f64>().ok()?
+        }
+        _ => return None,
+    };
+    (raw.is_finite() && raw >= 0.0).then_some(raw)
+}
+
+fn credit_multiplier(row: &Value) -> Option<f64> {
+    row.get("credits").and_then(multiplier_value)
+}
+
 fn by_id(rows: &[Value]) -> HashMap<&str, &Value> {
     let mut map = HashMap::new();
     for row in rows {
@@ -240,6 +263,8 @@ fn assemble(
                 max_output,
                 context_source,
                 efforts,
+                credit_multiplier: credit_multiplier(row).or_else(|| credit_multiplier(product)),
+                allowed_identities: Vec::new(),
             }
         })
         .collect())
@@ -260,9 +285,9 @@ mod tests {
         let product = json!({
             "productName":"WorkBuddy","endpoint":"https://www.workbuddy.cn",
             "models":[
-                {"id":"glm-5.4","maxInputTokens":800000,"maxOutputTokens":32768,
+                {"id":"glm-5.4","credits":"x0.69","maxInputTokens":800000,"maxOutputTokens":32768,
                  "reasoning":{"canDisableThinking":true,"supportedEfforts":["low","high","max"]}},
-                {"id":"future","contextWindow":{"defaultLength":300000,"supportedLengths":[300000,960000]}},
+                {"id":"future","credits":"x0.00","contextWindow":{"defaultLength":300000,"supportedLengths":[300000,960000]}},
                 {"id":"local-only","maxInputTokens":1000000}
             ]
         });
@@ -283,6 +308,7 @@ mod tests {
         assert_eq!(glm.context_source, "workbuddy");
         assert_eq!(glm.max_output, Some(8192));
         assert_eq!(glm.efforts.as_deref(), Some(SWITCHABLE));
+        assert_eq!(glm.credit_multiplier, Some(0.69));
         assert_eq!(
             rows.iter()
                 .find(|m| m.config_name == "future")
@@ -290,8 +316,26 @@ mod tests {
                 .context,
             Some(960_000)
         );
+        assert_eq!(
+            rows.iter()
+                .find(|m| m.config_name == "future")
+                .unwrap()
+                .credit_multiplier,
+            Some(0.0)
+        );
         let other = checked_catalog(&payload, &other_region, true).unwrap();
         assert!(other.iter().all(|m| m.context.is_none()));
         assert!(checked_catalog(&json!({"error":"login"}), &local, false).is_err());
+    }
+
+    #[test]
+    fn credit_multipliers_accept_official_string_and_numeric_forms() {
+        assert_eq!(credit_multiplier(&json!({"credits":"x0.15"})), Some(0.15));
+        assert_eq!(credit_multiplier(&json!({"credits":"0.5x"})), Some(0.5));
+        assert_eq!(credit_multiplier(&json!({"credits":2})), Some(2.0));
+        assert_eq!(credit_multiplier(&json!({"credits":"x0.00"})), Some(0.0));
+        assert_eq!(credit_multiplier(&json!({"credits":""})), None);
+        assert_eq!(credit_multiplier(&json!({"credits":"x-1"})), None);
+        assert_eq!(credit_multiplier(&json!({})), None);
     }
 }

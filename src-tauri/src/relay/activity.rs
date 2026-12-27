@@ -1,7 +1,7 @@
 //! In-memory request state for the desktop. Progress updates are throttled per request.
 
-use serde::Serialize;
 use super::history::{History, Trace};
+use serde::Serialize;
 use std::{collections::BTreeMap, time::Instant};
 use tokio::sync::watch;
 
@@ -322,7 +322,11 @@ mod tests {
         failed.fail(&super::super::ApiError::bad_request("bad"));
         drop(failed);
         let snapshot = activity.snapshot(None).await;
-        assert!(snapshot.stats["trae"].error.as_deref().unwrap().starts_with("400"));
+        assert!(snapshot.stats["trae"]
+            .error
+            .as_deref()
+            .unwrap()
+            .starts_with("400"));
         assert_eq!(activity.history.list("trae").len(), 1);
 
         activity.clear_history("trae");

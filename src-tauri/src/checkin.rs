@@ -156,12 +156,7 @@ impl CheckinManager {
         save_data(&self.path, &data)
     }
 
-    async fn record(
-        &self,
-        provider: &str,
-        run: ProviderRun,
-        today: &str,
-    ) -> Result<(), String> {
+    async fn record(&self, provider: &str, run: ProviderRun, today: &str) -> Result<(), String> {
         let mut data = self.data.lock().await;
         data.last.insert(
             provider.to_string(),
@@ -176,7 +171,8 @@ impl CheckinManager {
             },
         );
         if run.attempted {
-            data.attempted.insert(provider.to_string(), today.to_string());
+            data.attempted
+                .insert(provider.to_string(), today.to_string());
         }
         save_data(&self.path, &data)
     }
@@ -189,7 +185,11 @@ impl CheckinManager {
         };
         let running = self.run_lock.try_lock().is_err();
         let mut providers = Vec::with_capacity(3);
-        for (id, name) in [("workbuddy", "WorkBuddy"), ("trae", "Trae"), ("doubao", "豆包")] {
+        for (id, name) in [
+            ("workbuddy", "WorkBuddy"),
+            ("trae", "Trae"),
+            ("doubao", "豆包"),
+        ] {
             let (connected, account_count, note) = connection_state(state, id).await;
             providers.push(CheckinProviderView {
                 id,
@@ -202,17 +202,18 @@ impl CheckinManager {
                 last: last.get(id).cloned(),
             });
         }
-        CheckinOverview { today, running, providers }
+        CheckinOverview {
+            today,
+            running,
+            providers,
+        }
     }
 
     pub async fn run_all(&self, state: &AppState) -> Result<CheckinOverview, String> {
         let _guard = self.run_lock.lock().await;
         let today = Local::now().format("%Y-%m-%d").to_string();
-        let (wb, trae, doubao) = tokio::join!(
-            run_workbuddy(state),
-            run_trae(state),
-            run_doubao(state),
-        );
+        let (wb, trae, doubao) =
+            tokio::join!(run_workbuddy(state), run_trae(state), run_doubao(state),);
         self.record("workbuddy", wb, &today).await?;
         self.record("trae", trae, &today).await?;
         self.record("doubao", doubao, &today).await?;
@@ -384,23 +385,29 @@ async fn connection_state(state: &AppState, provider: &str) -> (bool, usize, Str
 }
 
 fn status_from_accounts(accounts: &[CheckinAccountRow]) -> (String, String) {
-    let claimed = accounts.iter().filter(|row| row.status == "claimed").count();
+    let claimed = accounts
+        .iter()
+        .filter(|row| row.status == "claimed")
+        .count();
     let already = accounts
         .iter()
         .filter(|row| row.status == "already" || row.status == "device")
         .count();
-    let errors = accounts
-        .iter()
-        .filter(|row| row.status == "error")
-        .count();
+    let errors = accounts.iter().filter(|row| row.status == "error").count();
     if claimed > 0 && errors > 0 {
-        ("partial".into(), format!("领取 {claimed} 个，失败 {errors} 个"))
+        (
+            "partial".into(),
+            format!("领取 {claimed} 个，失败 {errors} 个"),
+        )
     } else if claimed > 0 {
         ("claimed".into(), format!("领取 {claimed} 个"))
     } else if errors > 0 && already == 0 {
         ("error".into(), format!("{errors} 个账号失败"))
     } else if errors > 0 {
-        ("partial".into(), format!("已签到 {already} 个，失败 {errors} 个"))
+        (
+            "partial".into(),
+            format!("已签到 {already} 个，失败 {errors} 个"),
+        )
     } else if already > 0 {
         ("already".into(), format!("今日已签到 {already} 个"))
     } else {
@@ -781,16 +788,31 @@ mod tests {
     #[test]
     fn accounts_summary_distinguishes_partial_and_already() {
         let rows = vec![
-            CheckinAccountRow { status: "claimed".into(), ..Default::default() },
-            CheckinAccountRow { status: "error".into(), ..Default::default() },
+            CheckinAccountRow {
+                status: "claimed".into(),
+                ..Default::default()
+            },
+            CheckinAccountRow {
+                status: "error".into(),
+                ..Default::default()
+            },
         ];
         assert_eq!(status_from_accounts(&rows).0, "partial");
         let rows = vec![
-            CheckinAccountRow { status: "already".into(), ..Default::default() },
-            CheckinAccountRow { status: "claimed".into(), ..Default::default() },
+            CheckinAccountRow {
+                status: "already".into(),
+                ..Default::default()
+            },
+            CheckinAccountRow {
+                status: "claimed".into(),
+                ..Default::default()
+            },
         ];
         assert_eq!(status_from_accounts(&rows).0, "claimed");
-        let rows = vec![CheckinAccountRow { status: "error".into(), ..Default::default() }];
+        let rows = vec![CheckinAccountRow {
+            status: "error".into(),
+            ..Default::default()
+        }];
         assert_eq!(status_from_accounts(&rows).0, "error");
     }
 
@@ -803,7 +825,11 @@ mod tests {
         assert!(!skip_auto_locked(&data, "doubao", "2026-12-25", true));
         data.last.insert(
             "doubao".into(),
-            CheckinLastRun { date: "2026-12-25".into(), status: "already".into(), ..Default::default() },
+            CheckinLastRun {
+                date: "2026-12-25".into(),
+                status: "already".into(),
+                ..Default::default()
+            },
         );
         assert!(skip_auto_locked(&data, "doubao", "2026-12-25", true));
         assert!(!skip_auto_locked(&data, "doubao", "2026-12-26", true));
@@ -812,11 +838,17 @@ mod tests {
     #[test]
     fn scheduler_wakes_right_after_local_midnight_and_caps_normal_ticks() {
         use chrono::TimeZone;
-        let late = Local.with_ymd_and_hms(2026, 12, 25, 23, 59, 30).single().unwrap();
+        let late = Local
+            .with_ymd_and_hms(2026, 12, 25, 23, 59, 30)
+            .single()
+            .unwrap();
         let delay = next_tick_delay(late);
         assert!(delay >= Duration::from_secs(30), "{delay:?}");
         assert!(delay <= Duration::from_secs(32), "{delay:?}");
-        let noon = Local.with_ymd_and_hms(2026, 12, 25, 12, 0, 0).single().unwrap();
+        let noon = Local
+            .with_ymd_and_hms(2026, 12, 25, 12, 0, 0)
+            .single()
+            .unwrap();
         assert_eq!(next_tick_delay(noon), Duration::from_secs(60));
     }
 

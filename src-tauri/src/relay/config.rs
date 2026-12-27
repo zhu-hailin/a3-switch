@@ -5,9 +5,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::effort::Effort;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
-use super::effort::Effort;
 
 fn default_port() -> u16 {
     15722
@@ -110,11 +110,42 @@ pub struct Settings {
 pub const DEFAULT_AUTO_MODEL: &str = "deepseek-v4.1-flash（WorkBuddy）";
 
 // Current variants with a measured cache hit. See CACHE-TEST.md.
+// Trae list is the native v5 matrix measured 2026-12-27. Failed calls and
+// unmeasured models are not recommendations; older hidden catalog entries
+// are intentionally absent. This only orders Auto choices and never routes
+// or filters unrelated models.
 pub fn cache_recommended(provider: &str, model: &str) -> bool {
-    provider == "workbuddy" && matches!(
-        model,
-        "deepseek-v4.1-flash" | "deepseek-v4-pro" | "kimi-k3.1-pro" | "step-5" | "minimax-m4"
-    )
+    match provider {
+        "workbuddy" => matches!(
+            model,
+            "deepseek-v4.1-flash" | "deepseek-v4-pro" | "kimi-k3.1-pro" | "step-5" | "minimax-m4"
+        ),
+        "trae" => {
+            let model = model.strip_suffix("[1m]").unwrap_or(model);
+            matches!(
+                model,
+                "doubao-seed-2.2-turbo"
+                    | "Doubao-Seed-2.1-Turbo"
+                    | "Doubao-Seed-Code"
+                    | "deepseek-v4.1-flash-1214"
+                    | "deepseek-v4.1-flash"
+                    | "kimi-k3.2-flash"
+                    | "kimi-k3"
+                    | "glm-5.3-flash"
+                    | "glm-5.3-flashx"
+                    | "glm-5.3"
+                    | "minimax-m4"
+                    | "minimax-m3.1-flash"
+                    | "minimax-m3"
+                    | "mimo-v2.6-flash"
+                    | "mimo-v2.6-pro"
+                    | "step-5-preview"
+                    | "qwen3.8-flash"
+                    | "qwen3.8-max"
+            )
+        }
+        _ => false,
+    }
 }
 
 impl Default for Settings {
@@ -219,7 +250,10 @@ impl ConfigStore {
 
     pub async fn has_access_key(&self, matches: impl Fn(&str) -> bool) -> bool {
         let config = self.inner.lock().await;
-        config.keys.iter().any(|item| item.legacy_scope.is_none() && matches(&item.key))
+        config
+            .keys
+            .iter()
+            .any(|item| item.legacy_scope.is_none() && matches(&item.key))
     }
 
     pub async fn provider_enabled(&self, id: &str) -> bool {
@@ -252,7 +286,9 @@ impl ConfigStore {
     /// Model discovery is a display preference, independent of chat routing.
     pub async fn model_selection(&self, id: &str) -> Option<Vec<String>> {
         let config = self.inner.lock().await;
-        config.providers.iter()
+        config
+            .providers
+            .iter()
             .find(|p| p.id == id && p.enabled && !p.models_hidden)
             .map(|p| p.selected_models.clone())
     }
@@ -321,12 +357,30 @@ mod tests {
         assert!(!old.auto_switch);
         let dir = tempfile::tempdir().unwrap();
         let store = ConfigStore::load(dir.path());
-        store.update(|cfg| {
-            cfg.providers.iter_mut().find(|p| p.id == "workbuddy").unwrap().auto_switch = true;
-        }).await.unwrap();
+        store
+            .update(|cfg| {
+                cfg.providers
+                    .iter_mut()
+                    .find(|p| p.id == "workbuddy")
+                    .unwrap()
+                    .auto_switch = true;
+            })
+            .await
+            .unwrap();
         let saved = ConfigStore::load(dir.path()).get().await;
-        assert!(!saved.providers.iter().find(|p| p.id == "trae").unwrap().auto_switch);
-        let wb = saved.providers.iter().find(|p| p.id == "workbuddy").unwrap();
+        assert!(
+            !saved
+                .providers
+                .iter()
+                .find(|p| p.id == "trae")
+                .unwrap()
+                .auto_switch
+        );
+        let wb = saved
+            .providers
+            .iter()
+            .find(|p| p.id == "workbuddy")
+            .unwrap();
         assert_eq!(serde_json::to_value(wb).unwrap()["autoSwitch"], true);
         assert!(!wb.enabled);
     }
@@ -336,9 +390,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let legacy = AppConfig {
             providers: vec![
-                ProviderConfig { id: "trae".into(), name: "Trae".into(), enabled: true, ..Default::default() },
-                ProviderConfig { id: "workbuddy".into(), name: "WorkBuddy".into(), enabled: true, ..Default::default() },
-                ProviderConfig { id: "doubao".into(), name: "豆包".into(), enabled: true, ..Default::default() },
+                ProviderConfig {
+                    id: "trae".into(),
+                    name: "Trae".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                ProviderConfig {
+                    id: "workbuddy".into(),
+                    name: "WorkBuddy".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                ProviderConfig {
+                    id: "doubao".into(),
+                    name: "豆包".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         };
@@ -349,12 +418,20 @@ mod tests {
         .unwrap();
         let store = ConfigStore::load(dir.path());
         let loaded = store.get().await;
-        assert!(loaded.providers.iter().all(|provider| provider.id != "doubao"));
-        assert!(loaded.providers.iter().any(|provider| provider.id == "workbuddy"));
-        let disk: AppConfig = serde_json::from_str(
-            &std::fs::read_to_string(dir.path().join("config.json")).unwrap(),
-        )
-        .unwrap();
-        assert!(disk.providers.iter().all(|provider| provider.id != "doubao"));
+        assert!(loaded
+            .providers
+            .iter()
+            .all(|provider| provider.id != "doubao"));
+        assert!(loaded
+            .providers
+            .iter()
+            .any(|provider| provider.id == "workbuddy"));
+        let disk: AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("config.json")).unwrap())
+                .unwrap();
+        assert!(disk
+            .providers
+            .iter()
+            .all(|provider| provider.id != "doubao"));
     }
 }

@@ -11,6 +11,8 @@ pub enum Health {
     Network,
     Unknown,
     Removed,
+    /// The account passed auth and quota checks, but a real chat request was refused.
+    Rejected,
 }
 
 impl Health {
@@ -34,8 +36,70 @@ impl Health {
     /// Limited is included so an account pool can move away from a rate-limited
     /// account, but it is never a reason to remove or clean up a login.
     pub fn needs_switch(self) -> bool {
-        matches!(self, Self::Empty | Self::Invalid | Self::Limited)
+        matches!(
+            self,
+            Self::Empty | Self::Invalid | Self::Limited | Self::Rejected
+        )
     }
+}
+
+/// Classify a failed real-chat liveness probe. The HTTP status and the
+/// upstream body are both inspected because both providers return business
+/// codes inside HTTP 200 streams or 400/429 responses.
+pub fn chat_failure(status: Option<u16>, body: &str) -> Health {
+    let lower = body.to_ascii_lowercase();
+    let compact: String = lower.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let limited = status == Some(429)
+        || compact.contains("\"code\":429")
+        || compact.contains("\"code\":14003")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || lower.contains("model busy")
+        || body.contains("限流")
+        || body.contains("频率限制")
+        || body.contains("请求过于频繁")
+        || body.contains("繁忙")
+        || body.contains("饱和");
+    if limited {
+        return Health::Limited;
+    }
+    let empty = lower.contains("insufficient quota")
+        || lower.contains("insufficient_quota")
+        || lower.contains("insufficient credit")
+        || lower.contains("insufficient balance")
+        || lower.contains("quota exceeded")
+        || lower.contains("credits exhausted")
+        || lower.contains("out of credits")
+        || lower.contains("balance is not enough")
+        || body.contains("额度不足")
+        || body.contains("余额不足")
+        || body.contains("积分不足")
+        || body.contains("额度已用尽")
+        || body.contains("额度耗尽");
+    if empty {
+        return Health::Empty;
+    }
+    let unauthorized = status == Some(401)
+        || compact.contains("\"code\":401")
+        || compact.contains("\"code\":4011")
+        || lower.contains("unauthorized")
+        || lower.contains("invalid token")
+        || lower.contains("token expired")
+        || body.contains("未授权");
+    if unauthorized {
+        return Health::Unauthorized;
+    }
+    if status == Some(403)
+        || status.is_some_and(|code| (400..500).contains(&code))
+        || lower.contains("forbidden")
+        || lower.contains("request rejected")
+        || lower.contains("risk control")
+        || body.contains("拒绝")
+        || body.contains("风控")
+    {
+        return Health::Rejected;
+    }
+    Health::Unknown
 }
 
 /// A temporary per-account (optionally per-model) rate limit or empty quota.
@@ -71,7 +135,11 @@ pub fn prune_limits(limits: &mut Vec<AccountLimit>, now: i64) {
 }
 
 pub fn active_limits(limits: &[AccountLimit], now: i64) -> Vec<AccountLimit> {
-    limits.iter().filter(|limit| limit.until > now).cloned().collect()
+    limits
+        .iter()
+        .filter(|limit| limit.until > now)
+        .cloned()
+        .collect()
 }
 
 pub fn is_limited(limits: &[AccountLimit], model: Option<&str>, now: i64) -> bool {
@@ -88,13 +156,14 @@ pub fn record_limit(
     prune_limits(limits, now);
     let model = model.map(str::trim).filter(|value| !value.is_empty());
     let reason = reason.trim().chars().take(600).collect::<String>();
-    if let Some(existing) = limits.iter_mut().find(|limit| {
-        match (limit.model.as_deref(), model) {
+    if let Some(existing) = limits
+        .iter_mut()
+        .find(|limit| match (limit.model.as_deref(), model) {
             (None, None) => true,
             (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
             _ => false,
-        }
-    }) {
+        })
+    {
         existing.until = existing.until.max(until);
         if !reason.is_empty() {
             existing.reason = reason;
@@ -113,13 +182,16 @@ pub fn clear_limit(limits: &mut Vec<AccountLimit>, model: &str, now: i64) {
     // A chat success for one model also proves the account itself is usable,
     // so drop an account-wide limit as well as the matching model entry.
     limits.retain(|limit| {
-        limit.model.as_deref().is_some_and(|value| !value.eq_ignore_ascii_case(model))
+        limit
+            .model
+            .as_deref()
+            .is_some_and(|value| !value.eq_ignore_ascii_case(model))
     });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{clear_limit, is_limited, record_limit, AccountLimit, Health};
+    use super::{chat_failure, clear_limit, is_limited, record_limit, AccountLimit, Health};
 
     #[test]
     fn ambiguous_failures_never_trigger_cleanup_but_limits_can_switch() {
@@ -140,6 +212,41 @@ mod tests {
         assert_eq!(Health::balance(Some(0.5)), Health::Ready);
         assert!(Health::balance(Some(0.0)).needs_switch());
         assert!(Health::Invalid.needs_switch());
+        assert!(Health::Rejected.needs_switch());
+    }
+
+    #[test]
+    fn chat_failures_distinguish_limit_quota_auth_and_rejection() {
+        assert_eq!(chat_failure(Some(429), ""), Health::Limited);
+        assert_eq!(
+            chat_failure(Some(400), r#"{"code":14003,"msg":"too many requests"}"#),
+            Health::Limited
+        );
+        assert_eq!(chat_failure(None, "模型繁忙，请稍后再试"), Health::Limited);
+        assert_eq!(
+            chat_failure(Some(403), r#"{"message":"insufficient quota"}"#),
+            Health::Empty
+        );
+        assert_eq!(chat_failure(None, "当前额度不足"), Health::Empty);
+        assert_eq!(chat_failure(Some(401), ""), Health::Unauthorized);
+        assert_eq!(
+            chat_failure(Some(200), r#"{"code":4011,"message":"unknown device"}"#),
+            Health::Unauthorized
+        );
+        assert_eq!(chat_failure(Some(403), "forbidden"), Health::Rejected);
+        assert_eq!(
+            chat_failure(Some(400), "request rejected by risk control"),
+            Health::Rejected
+        );
+        assert_eq!(
+            chat_failure(Some(200), r#"{"error":"会话被拒绝"}"#),
+            Health::Rejected
+        );
+        assert_eq!(
+            chat_failure(Some(503), "upstream unavailable"),
+            Health::Unknown
+        );
+        assert_eq!(chat_failure(Some(200), "unexpected end"), Health::Unknown);
     }
 
     #[test]
@@ -159,6 +266,8 @@ mod tests {
         assert!(is_limited(&limits, Some("anything"), 150));
         clear_limit(&mut limits, "anything", 150);
         assert!(!is_limited(&limits, Some("anything"), 150));
-        assert!(limits.iter().all(|limit: &AccountLimit| limit.until > 150 || limit.until == 300));
+        assert!(limits
+            .iter()
+            .all(|limit: &AccountLimit| limit.until > 150 || limit.until == 300));
     }
 }

@@ -659,7 +659,7 @@ code {
 }
 .pool-health { font-size: 12px; color: var(--secondary); }
 .pool-health[data-health="ready"] { color: var(--online); }
-.pool-health:is([data-health="invalid"], [data-health="empty"], [data-health="limited"]) { color: var(--error-text); }
+.pool-health:is([data-health="invalid"], [data-health="empty"], [data-health="limited"], [data-health="rejected"]) { color: var(--error-text); }
 
 .cloud-badge {
   flex: none;
@@ -1758,6 +1758,35 @@ code {
   color: var(--pixel);
   font-size: 12px;
   font-weight: 500;
+}
+
+
+/* Account-plan locks in model and Auto lists. */
+.model-lock {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted, #7a7a85);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.model-row-locked .model-name > span:first-child,
+.auto-options button:disabled .auto-name { opacity: 0.62; }
+.model-row-locked .model-label { cursor: not-allowed; }
+.auto-options button:disabled { cursor: not-allowed; }
+.auto-options .auto-lock { margin-left: 2px; flex: none; }
+
+.model-ratio {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--subtle);
+  color: var(--secondary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 /* --- credential form (WorkBuddy) ------------------------------------------- */

@@ -1,6 +1,7 @@
 import { memo, useMemo, useState } from "react";
-import { ArrowDown, ArrowUp, ArrowUpDown, Gauge, Search } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, Gauge, LockKeyhole, Search } from "lucide-react";
 import { inTauri, testModel, type ModelInfo, type ProbeResult, type ProviderConfig } from "../bindings";
+import { creditMultiplierLabel, creditMultiplierTitle } from "../credit";
 import { CopyButton } from "./CopyButton";
 import { effortLabel } from "./effort";
 import { providerLabel } from "./icons";
@@ -88,16 +89,20 @@ export const ModelList = memo(function ModelList({
     return rows;
   }, [scoped, needle, onlySelected, selected, sort]);
 
-  const checkedCount = visible.filter(m => selected.has(m.clientId)).length;
+  // Plan-locked rows cannot be selected, including through select-all.
+  const selectable = visible.filter(m => !m.locked);
+  const checkedCount = selectable.filter(m => selected.has(m.clientId)).length;
 
   function update(rows: ModelInfo[], checked: boolean) {
     if (!onChange || saving || !rows.length) return;
+    const eligible = rows.filter(m => !m.locked);
+    if (!eligible.length) return;
     const next = new Set(selected);
-    for (const m of rows) {
+    for (const m of eligible) {
       if (checked) next.add(m.clientId);
       else next.delete(m.clientId);
     }
-    const changed = new Set(rows.map(m => m.provider));
+    const changed = new Set(eligible.map(m => m.provider));
     onChange([...changed].map(id => {
       const all = models.filter(m => m.provider === id);
       const ids = all.filter(m => next.has(m.clientId)).map(m => m.id);
@@ -165,9 +170,9 @@ export const ModelList = memo(function ModelList({
                 <th scope="col">
                   <label className="model-column">
                     {onChange && (
-                      <input type="checkbox" aria-label="全选当前结果" title="仅更改当前筛选结果"
-                        disabled={saving} checked={checkedCount === visible.length}
-                        ref={el => { if (el) el.indeterminate = checkedCount > 0 && checkedCount < visible.length; }}
+                      <input type="checkbox" aria-label="全选当前可选择模型" title="仅更改当前筛选结果；需要会员的锁定模型不会被选中"
+                        disabled={saving || selectable.length === 0} checked={selectable.length > 0 && checkedCount === selectable.length}
+                        ref={el => { if (el) el.indeterminate = checkedCount > 0 && checkedCount < selectable.length; }}
                         onChange={event => update(visible, event.target.checked)} />
                     )}
                     模型名称
@@ -188,20 +193,37 @@ export const ModelList = memo(function ModelList({
                 const id = model.clientId;
                 const result = probes[id];
                 const testingRow = testing === id;
-                const disabled = !inTauri() ? "浏览器预览不发送请求" : !running ? "请先启动转接服务"
+                const multiplier = creditMultiplierLabel(model.creditMultiplier);
+                const lockTitle = model.lockReason || "当前账号的会员等级无法使用此模型";
+                const disabled = model.locked ? lockTitle
+                  : !inTauri() ? "浏览器预览不发送请求" : !running ? "请先启动转接服务"
                   : !byProvider.get(model.provider)?.enabled ? "请先启用供应商" : "";
                 return (
-                  <tr key={id} data-provider={model.provider}>
+                  <tr key={id} data-provider={model.provider} data-locked={model.locked ? "true" : "false"}
+                    className={model.locked ? "model-row-locked" : undefined}>
                     <td>
-                      <label className="model-label" title={id}>
+                      <label className="model-label" title={model.locked ? `${id} · ${lockTitle}` : id}>
                         {onChange && (
-                          <input type="checkbox" checked={selected.has(id)} disabled={saving}
-                            aria-label={"选用 " + id} onChange={event => update([model], event.target.checked)} />
+                          <input type="checkbox" checked={selected.has(id)} disabled={saving || model.locked}
+                            aria-label={"选用 " + id} aria-description={model.locked ? lockTitle : undefined}
+                            title={model.locked ? lockTitle : undefined}
+                            onChange={event => update([model], event.target.checked)} />
                         )}
                         <span className="model-text">
                           <span className="model-name">
                             <span>{model.display}</span>
                             <span className="model-provider">（{providerLabel(model.provider)}）</span>
+                            {model.locked && (
+                              <span className="model-lock" role="img" aria-label={lockTitle} title={lockTitle}>
+                                <LockKeyhole size={14} aria-hidden="true" />
+                                <span>需要会员</span>
+                              </span>
+                            )}
+                            {multiplier && (
+                              <span className="model-ratio" title={creditMultiplierTitle(model.creditMultiplier)}>
+                                {multiplier}
+                              </span>
+                            )}
                           </span>
                           {model.id.toLowerCase() !== model.display.toLowerCase() && (
                             <code className="model-id">{id}</code>

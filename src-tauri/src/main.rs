@@ -1,14 +1,14 @@
 //! A3Switch desktop commands and local configuration.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod update;
 mod account_pool;
 mod checkin;
 mod doubao_checkin;
+mod update;
 
+use std::collections::{HashMap, HashSet};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -100,6 +100,16 @@ pub struct ModelInfo {
     max_output_tokens: Option<i64>,
     supports_max_profile: bool,
     cache_recommended: bool,
+    /// Official credit consumption multiplier (e.g. 0.06 = 0.06x), when known.
+    credit_multiplier: Option<f64>,
+    /// Whether the active account's membership permits this model. Unknown
+    /// entitlement is not treated as proof of membership restriction.
+    locked: bool,
+    require_membership: bool,
+    lock_reason: Option<String>,
+    /// Active signed-in plan summary used to compute lock state.
+    membership_status: String,
+    membership_plan: String,
 }
 
 #[derive(Serialize)]
@@ -212,7 +222,11 @@ fn lan_addresses(bind: &str, port: u16) -> Vec<String> {
 fn key_view(key: &ApiKey) -> KeyView {
     KeyView {
         id: key.id.clone(),
-        name: if key.legacy_scope.is_some() { format!("已停用 · {}", key.name) } else { key.name.clone() },
+        name: if key.legacy_scope.is_some() {
+            format!("已停用 · {}", key.name)
+        } else {
+            key.name.clone()
+        },
         masked: config::mask_key(&key.key),
         created_at: key.created_at.clone(),
     }
@@ -315,8 +329,12 @@ async fn relay_start(
     {
         let _attempt = state.workbuddy_auto_attempt.lock().await;
         if !state.workbuddy.configured().await {
-            *state.workbuddy_resume_error.lock().await =
-                state.workbuddy.authorize().await.err().map(|e| e.to_string());
+            *state.workbuddy_resume_error.lock().await = state
+                .workbuddy
+                .authorize()
+                .await
+                .err()
+                .map(|e| e.to_string());
         }
     }
     Ok(RelayStatus {
@@ -334,7 +352,11 @@ fn interaction_list(state: State<'_, AppState>, provider: String) -> Vec<relay::
 }
 
 #[tauri::command]
-fn interaction_detail(state: State<'_, AppState>, provider: String, id: u64) -> Option<relay::history::Detail> {
+fn interaction_detail(
+    state: State<'_, AppState>,
+    provider: String,
+    id: u64,
+) -> Option<relay::history::Detail> {
     state.activity.history.detail(&provider, id)
 }
 
@@ -354,13 +376,23 @@ fn trajectory_get(
 }
 
 #[tauri::command]
-async fn relay_activity(state: State<'_, AppState>, after: Option<u64>) -> Result<relay::activity::Snapshot, String> {
+async fn relay_activity(
+    state: State<'_, AppState>,
+    after: Option<u64>,
+) -> Result<relay::activity::Snapshot, String> {
     Ok(state.activity.snapshot(after).await)
 }
 
 #[tauri::command]
-async fn test_model(state: State<'_, AppState>, model: String) -> Result<server::ProbeResult, String> {
-    let relay = state.relay.lock().await.as_ref()
+async fn test_model(
+    state: State<'_, AppState>,
+    model: String,
+) -> Result<server::ProbeResult, String> {
+    let relay = state
+        .relay
+        .lock()
+        .await
+        .as_ref()
         .map(|handle| handle.state.clone())
         .ok_or("请先启动转接服务。")?;
     server::probe_model(relay, &model).await
@@ -379,24 +411,52 @@ async fn relay_stop(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn list_models(state: State<'_, AppState>, force: Option<bool>) -> Result<Vec<ModelInfo>, String> {
+async fn list_models(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<Vec<ModelInfo>, String> {
     let snapshot = if force.unwrap_or(false) {
         state.catalog.reload().await
     } else {
         state.catalog.snapshot().await
-    }.map_err(|e| e.message)?;
-    Ok(snapshot.models.iter().map(|m| ModelInfo {
-        id: m.config_name.clone(),
-        client_id: server::model_id(&m.config_name, "trae"),
-        provider: "trae",
-        display: m.display.clone(),
-        context_window: m.context,
-        context_source: m.context_source,
-        supported_efforts: m.efforts.clone(),
-        max_output_tokens: m.max_output,
-        supports_max_profile: snapshot.supports_max(&m.config_name),
-        cache_recommended: relay::config::cache_recommended("trae", &m.config_name),
-    }).collect())
+    }
+    .map_err(|e| e.message)?;
+    let membership = match state.store.get().await {
+        Ok(cred) => state
+            .gateway
+            .membership(&cred.token, &cred.user_id)
+            .await
+            .unwrap_or_else(|e| {
+                relay::log::write(&format!("trae membership status unavailable: {e}"));
+                relay::gateway::MembershipInfo::unknown()
+            }),
+        Err(_) => relay::gateway::MembershipInfo::unknown(),
+    };
+    Ok(snapshot
+        .models
+        .iter()
+        .map(|m| {
+            let lock = relay::gateway::model_membership(&m.allowed_identities, &membership);
+            ModelInfo {
+                id: m.config_name.clone(),
+                client_id: server::model_id(&m.config_name, "trae"),
+                provider: "trae",
+                display: m.display.clone(),
+                context_window: m.context,
+                context_source: m.context_source,
+                supported_efforts: m.efforts.clone(),
+                max_output_tokens: m.max_output,
+                supports_max_profile: snapshot.supports_max(&m.config_name),
+                cache_recommended: relay::config::cache_recommended("trae", &m.config_name),
+                credit_multiplier: m.credit_multiplier,
+                locked: lock.locked,
+                require_membership: lock.require_membership,
+                lock_reason: lock.reason,
+                membership_status: membership.status.clone(),
+                membership_plan: membership.plan.clone(),
+            }
+        })
+        .collect())
 }
 
 #[tauri::command]
@@ -587,8 +647,8 @@ async fn trae_cloud_usages(
         }
     }
     let gateway = state.gateway.clone();
-    let fetched = futures_util::future::join_all(pending.into_iter().map(
-        |(index, uid, credential)| {
+    let fetched =
+        futures_util::future::join_all(pending.into_iter().map(|(index, uid, credential)| {
             let gateway = gateway.clone();
             async move {
                 let payload = tokio::time::timeout(
@@ -604,9 +664,8 @@ async fn trae_cloud_usages(
                     .unwrap_or((None, None));
                 (index, uid, balance, quota)
             }
-        },
-    ))
-    .await;
+        }))
+        .await;
     let mut fetched_cache = Vec::new();
     for (index, uid, balance, quota) in fetched {
         if balance.is_some() {
@@ -622,7 +681,11 @@ async fn trae_cloud_usages(
                 },
             ));
         }
-        results[index] = Some(TraeCloudUsage { uid, balance, quota });
+        results[index] = Some(TraeCloudUsage {
+            uid,
+            balance,
+            quota,
+        });
     }
     let results: Vec<TraeCloudUsage> = results.into_iter().flatten().collect();
     {
@@ -669,7 +732,11 @@ fn checked_in_on<Tz: TimeZone>(provider: &ProviderConfig, now: &DateTime<Tz>) ->
         .is_some_and(|stamp| stamp.with_timezone(&now.timezone()).date_naive() == now.date_naive())
 }
 
-async fn remember_checkin(state: &AppState, now: DateTime<Local>, outcome: &CheckinOutcome) -> Result<(), String> {
+async fn remember_checkin(
+    state: &AppState,
+    now: DateTime<Local>,
+    outcome: &CheckinOutcome,
+) -> Result<(), String> {
     let stamp = now.with_timezone(&Utc).to_rfc3339();
     state
         .config
@@ -677,7 +744,10 @@ async fn remember_checkin(state: &AppState, now: DateTime<Local>, outcome: &Chec
             if let Some(provider) = cfg.providers.iter_mut().find(|p| p.id == "workbuddy") {
                 let keep_previous = outcome.already
                     && checked_in_on(provider, &now)
-                    && provider.last_workbuddy_checkin.as_ref().is_some_and(|s| s.credit > 0);
+                    && provider
+                        .last_workbuddy_checkin
+                        .as_ref()
+                        .is_some_and(|s| s.credit > 0);
                 if !keep_previous {
                     provider.last_workbuddy_checkin = Some(outcome.clone());
                 }
@@ -690,7 +760,10 @@ async fn remember_checkin(state: &AppState, now: DateTime<Local>, outcome: &Chec
 
 /// Credential status for the second upstream, shaped like `CredentialInfo`.
 #[tauri::command]
-async fn workbuddy_status(state: State<'_, AppState>, force: Option<bool>) -> Result<serde_json::Value, String> {
+async fn workbuddy_status(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<serde_json::Value, String> {
     let resume_error = state.workbuddy_resume_error.lock().await.clone();
     let configured = state.workbuddy.configured().await;
     let path = state.workbuddy.auth_path();
@@ -720,9 +793,12 @@ async fn workbuddy_status(state: State<'_, AppState>, force: Option<bool>) -> Re
 }
 
 #[tauri::command]
-async fn workbuddy_usage(state: State<'_, AppState>) -> Result<relay::workbuddy::CreditSummary, String> {
+async fn workbuddy_usage(
+    state: State<'_, AppState>,
+) -> Result<relay::workbuddy::CreditSummary, String> {
     tokio::time::timeout(std::time::Duration::from_secs(25), state.workbuddy.usage())
-        .await.map_err(|_| "读取积分超时".to_string())?
+        .await
+        .map_err(|_| "读取积分超时".to_string())?
         .map_err(|_| "暂时无法读取积分".to_string())
 }
 
@@ -757,7 +833,11 @@ async fn workbuddy_authorize(state: State<'_, AppState>) -> Result<serde_json::V
 /// Open WorkBuddy's official browser login and save the issued token pair.
 #[tauri::command]
 async fn workbuddy_login(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let session = state.workbuddy.begin_login().await.map_err(|e| e.to_string())?;
+    let session = state
+        .workbuddy
+        .begin_login()
+        .await
+        .map_err(|e| e.to_string())?;
     open::that_detached(&session.auth_url)
         .map_err(|e| format!("无法打开浏览器完成 WorkBuddy 登录：{e}"))?;
     let login = state
@@ -779,9 +859,17 @@ async fn workbuddy_cloud_accounts(
     refresh: Option<bool>,
 ) -> Result<relay::workbuddy::CloudAccountsView, String> {
     if refresh.unwrap_or(false) {
-        state.workbuddy.refresh_cloud_status().await.map_err(|e| e.to_string())
+        state
+            .workbuddy
+            .refresh_cloud_status()
+            .await
+            .map_err(|e| e.to_string())
     } else {
-        state.workbuddy.cloud_accounts().await.map_err(|e| e.to_string())
+        state
+            .workbuddy
+            .cloud_accounts()
+            .await
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -791,7 +879,11 @@ async fn workbuddy_cloud_login(
     state: State<'_, AppState>,
     expected_uid: Option<String>,
 ) -> Result<relay::workbuddy::CloudAccountsView, String> {
-    let session = state.workbuddy.begin_login().await.map_err(|e| e.to_string())?;
+    let session = state
+        .workbuddy
+        .begin_login()
+        .await
+        .map_err(|e| e.to_string())?;
     open::that_detached(&session.auth_url)
         .map_err(|e| format!("无法打开浏览器完成 WorkBuddy 登录：{e}"))?;
     let login = state
@@ -801,7 +893,9 @@ async fn workbuddy_cloud_login(
         .map_err(|e| e.to_string())?;
     if let Some(uid) = expected_uid {
         if uid != login.auth.uid.trim() {
-            return Err("浏览器登录的账号与所选账号不同，未更改账号池。请切换到原账号再授权。".into());
+            return Err(
+                "浏览器登录的账号与所选账号不同，未更改账号池。请切换到原账号再授权。".into(),
+            );
         }
         if matches!(login.auth.refresh_token.trim(), "" | "PASTE_REFRESH_TOKEN") {
             return Err("未收到新的续期凭据，原登录已保留。".into());
@@ -812,7 +906,11 @@ async fn workbuddy_cloud_login(
         .add_cloud_account(&login)
         .await
         .map_err(|e| e.to_string())?;
-    state.workbuddy.cloud_accounts().await.map_err(|e| e.to_string())
+    state
+        .workbuddy
+        .cloud_accounts()
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Switch the active WorkBuddy login to a saved cloud account.
@@ -834,7 +932,11 @@ async fn workbuddy_cloud_switch(
             .await;
         return Err(error);
     }
-    state.workbuddy.cloud_accounts().await.map_err(|e| e.to_string())
+    state
+        .workbuddy
+        .cloud_accounts()
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -899,16 +1001,21 @@ async fn connect_workbuddy(
         let replacing = auth.is_some() || !state.workbuddy.configured().await;
         match auth {
             Some(next) => match profile {
-                Some((nickname, avatar_url)) => state
-                    .workbuddy
-                    .store_auth_profile(next, Some(&nickname), Some(&avatar_url))
-                    .await,
+                Some((nickname, avatar_url)) => {
+                    state
+                        .workbuddy
+                        .store_auth_profile(next, Some(&nickname), Some(&avatar_url))
+                        .await
+                }
                 None => state.workbuddy.store_auth(next).await,
             },
             None => state.workbuddy.authorize().await,
-        }.map_err(|e| e.to_string())?;
+        }
+        .map_err(|e| e.to_string())?;
         *state.workbuddy_resume_error.lock().await = None;
-        if replacing { *last_attempt = None; }
+        if replacing {
+            *last_attempt = None;
+        }
         state
             .config
             .update(|cfg| {
@@ -939,7 +1046,11 @@ async fn connect_workbuddy_switch(
 ) -> Result<serde_json::Value, String> {
     {
         let mut last_attempt = state.workbuddy_auto_attempt.lock().await;
-        state.workbuddy.store_switch(target).await.map_err(|e| e.to_string())?;
+        state
+            .workbuddy
+            .store_switch(target)
+            .await
+            .map_err(|e| e.to_string())?;
         *state.workbuddy_resume_error.lock().await = None;
         *last_attempt = None;
         state
@@ -963,7 +1074,10 @@ async fn connect_workbuddy_switch(
 
 /// Model list for the second upstream (empty when unconfigured).
 #[tauri::command]
-async fn workbuddy_models(state: State<'_, AppState>, force: Option<bool>) -> Result<Vec<ModelInfo>, String> {
+async fn workbuddy_models(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<Vec<ModelInfo>, String> {
     if !state.workbuddy.configured().await {
         return Ok(Vec::new());
     }
@@ -972,19 +1086,33 @@ async fn workbuddy_models(state: State<'_, AppState>, force: Option<bool>) -> Re
         .models(force.unwrap_or(false))
         .await
         .map_err(|e| e.to_string())?;
+    let membership = state.workbuddy.membership(false).await.unwrap_or_else(|e| {
+        relay::log::write(&format!("workbuddy membership status unavailable: {e}"));
+        relay::gateway::MembershipInfo::unknown()
+    });
+    let tiers = state.workbuddy.membership_tiers_from_local();
     Ok(models
         .into_iter()
-        .map(|m| ModelInfo {
-            client_id: server::model_id(&m.config_name, "workbuddy"),
-            cache_recommended: relay::config::cache_recommended("workbuddy", &m.config_name),
-            provider: "workbuddy",
-            id: m.config_name,
-            display: m.display,
-            context_window: m.context,
-            context_source: m.context_source,
-            supported_efforts: m.efforts,
-            max_output_tokens: m.max_output,
-            supports_max_profile: false,
+        .map(|m| {
+            let lock = relay::workbuddy::model_membership(&m.config_name, &tiers, &membership);
+            ModelInfo {
+                client_id: server::model_id(&m.config_name, "workbuddy"),
+                cache_recommended: relay::config::cache_recommended("workbuddy", &m.config_name),
+                provider: "workbuddy",
+                id: m.config_name,
+                display: m.display,
+                context_window: m.context,
+                context_source: m.context_source,
+                supported_efforts: m.efforts,
+                max_output_tokens: m.max_output,
+                supports_max_profile: false,
+                credit_multiplier: m.credit_multiplier,
+                locked: lock.locked,
+                require_membership: lock.require_membership,
+                lock_reason: lock.reason,
+                membership_status: membership.status.clone(),
+                membership_plan: membership.plan.clone(),
+            }
         })
         .collect())
 }
@@ -1109,7 +1237,10 @@ async fn key_create(state: State<'_, AppState>, name: String) -> Result<CreatedK
             key_view(cfg.keys.last().unwrap())
         })
         .await?;
-    Ok(CreatedKey { item: view, key: secret })
+    Ok(CreatedKey {
+        item: view,
+        key: secret,
+    })
 }
 
 #[tauri::command]
@@ -1176,7 +1307,9 @@ async fn app_info() -> Result<AppInfo, String> {
 
 #[tauri::command]
 fn startup_status(app: tauri::AppHandle) -> Result<bool, String> {
-    app.autolaunch().is_enabled().map_err(|error| error.to_string())
+    app.autolaunch()
+        .is_enabled()
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -1202,8 +1335,7 @@ fn show_main(app: &tauri::AppHandle) {
 pub fn run() {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 
@@ -1244,7 +1376,8 @@ pub fn run() {
             let gateway = Arc::new(Gateway::new(GatewayConfig::from_env()));
             let catalog = server::Catalog::new(gateway.clone(), store.clone());
             let workbuddy = Arc::new(WorkBuddy::new(&config_dir));
-            let legacy_auto = tauri::async_runtime::block_on(workbuddy.cloud_auto_checkin_enabled());
+            let legacy_auto =
+                tauri::async_runtime::block_on(workbuddy.cloud_auto_checkin_enabled());
             let checkin = checkin::CheckinManager::load(&config_dir, legacy_auto);
             app.manage(AppState {
                 config,
@@ -1290,7 +1423,9 @@ pub fn run() {
                         show_main(tray.app_handle());
                     }
                 });
-            let icon = app.default_window_icon().ok_or("缺少 A3Switch 托盘图标。")?;
+            let icon = app
+                .default_window_icon()
+                .ok_or("缺少 A3Switch 托盘图标。")?;
             tray.icon(icon.clone()).build(app)?;
 
             // Silent start: come up in the tray and leave the window hidden.
@@ -1317,7 +1452,9 @@ pub fn run() {
                     tokio::time::sleep(Duration::from_secs(15)).await;
                     loop {
                         if let Err(error) = account_pool::monitor(&state, provider).await {
-                            relay::log::write(&format!("{provider} automatic account switch failed: {error}"));
+                            relay::log::write(&format!(
+                                "{provider} automatic account switch failed: {error}"
+                            ));
                         }
                         tokio::time::sleep(Duration::from_secs(60)).await;
                     }
@@ -1415,10 +1552,7 @@ mod usage_tests {
         let payload = serde_json::json!({
             "balance_summary": [{"total_balance": 1465.35, "total_quota": 2250}]
         });
-        assert_eq!(
-            trae_usage_summary(&payload),
-            (Some(1465.35), Some(2250.0))
-        );
+        assert_eq!(trae_usage_summary(&payload), (Some(1465.35), Some(2250.0)));
         assert_eq!(
             trae_usage_summary(&serde_json::json!({"code": 401})),
             (None, None)

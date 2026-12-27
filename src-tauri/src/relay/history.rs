@@ -72,6 +72,10 @@ pub struct Detail {
     pub cache_read: Option<u64>,
     pub cache_write: Option<u64>,
     pub credit: Option<f64>,
+    /// Native v5 often returns zero/missing cache counters while billing
+    /// may still use cache rates; null counters must not read as confirmed zero.
+    #[serde(default)]
+    pub cache_unknown: bool,
     pub raw: Option<String>,
     pub finish: Option<String>,
     pub parts: Vec<Part>,
@@ -325,6 +329,9 @@ impl Trace {
         self.detail.credit = credit;
         self.detail.cache_read = read;
         self.detail.cache_write = write;
+    }
+    pub(super) fn cache_unknown(&mut self, unknown: bool) {
+        self.detail.cache_unknown = unknown;
     }
     pub fn outcome(&mut self, input: Option<u64>, raw: Option<&str>) {
         self.detail.input = input;

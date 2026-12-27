@@ -1,6 +1,7 @@
 //! Axum HTTP relay: OpenAI Chat Completions and Anthropic Messages endpoints
 //! backed by Trae and WorkBuddy.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,12 +11,14 @@ use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use futures_util::StreamExt;
+use futures_util::{FutureExt as _, StreamExt};
 use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
 
 use super::access::authorized;
 use super::activity::{Activity, Pending};
+use super::agent_native;
+use super::agent_v5;
 use super::auth::{Credential, CredentialStore, SharedStore};
 use super::config::SharedConfig;
 use super::convert::{self, ToolFragment};
@@ -51,12 +54,17 @@ impl CatalogSnapshot {
     pub fn supports_max(&self, config_name: &str) -> bool {
         self.entries.iter().any(|entry| {
             entry.get("config_name").and_then(Value::as_str) == Some(config_name)
-                && entry.get("model_detail_list").and_then(Value::as_array).is_some_and(|details| {
-                    details.iter().any(|detail| {
-                        detail.get("model_name").and_then(Value::as_str)
-                            .is_some_and(|wire| wire.ends_with("__max"))
+                && entry
+                    .get("model_detail_list")
+                    .and_then(Value::as_array)
+                    .is_some_and(|details| {
+                        details.iter().any(|detail| {
+                            detail
+                                .get("model_name")
+                                .and_then(Value::as_str)
+                                .is_some_and(|wire| wire.ends_with("__max"))
+                        })
                     })
-                })
         })
     }
 }
@@ -100,12 +108,16 @@ impl Catalog {
             }
         }
         let cred = self.store.get().await.map_err(ApiError::from)?;
-        let entries = self.gateway
+        let entries = self
+            .gateway
             .fetch_catalog(&cred.token, &cred.user_id, "chat_v3")
             .await
             .map_err(ApiError::from)?;
         let models = gateway::visible_models(&entries, self.gateway.config.context_profile);
-        let names = models.iter().map(|model| model.config_name.clone()).collect();
+        let names = models
+            .iter()
+            .map(|model| model.config_name.clone())
+            .collect();
         let snapshot = Arc::new(CatalogSnapshot {
             entries,
             models,
@@ -135,8 +147,12 @@ impl Catalog {
                 self.gateway.config.context_profile,
             )?;
             let source = gateway::config_source(&catalog.entries, &name);
-            let level = catalog.models.iter().find(|m| m.config_name == name)
-                .and_then(|m| m.efforts.as_deref()).and_then(|levels| effort.trae(levels));
+            let level = catalog
+                .models
+                .iter()
+                .find(|m| m.config_name == name)
+                .and_then(|m| m.efforts.as_deref())
+                .and_then(|levels| effort.trae(levels));
             Ok((name, wire, source, level))
         };
         match lookup(snapshot) {
@@ -159,6 +175,10 @@ pub struct RelayState {
     pub store: SharedStore,
     /// Optional adapter. The desktop can switch it on and off while serving.
     pub workbuddy: Option<Arc<WorkBuddy>>,
+    /// Validated account plan per provider for request gating. Used when the
+    /// plan was fetched already; otherwise route_chat asks the official host.
+    membership:
+        Arc<tokio::sync::RwLock<HashMap<String, (String, gateway::MembershipInfo, Instant)>>>,
 }
 
 impl RelayState {
@@ -177,7 +197,102 @@ impl RelayState {
             store: catalog.store.clone(),
             catalog,
             workbuddy,
+            membership: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Resolve the active plan through the official endpoint and remember the
+    /// latest validated value for quick lock decisions. Failed refresh returns
+    /// the last known plan; never converts an error into "free".
+    pub async fn trae_membership(&self, force: bool) -> gateway::MembershipInfo {
+        let uid = self.store.active_uid().await.unwrap_or_default();
+        if !force {
+            let cache = self.membership.read().await;
+            if let Some((key, info, at)) = cache.get("trae") {
+                if *key == uid && at.elapsed() < Duration::from_secs(60) {
+                    return info.clone();
+                }
+            }
+        }
+        let previous = self
+            .membership
+            .read()
+            .await
+            .get("trae")
+            .map(|(_, info, _)| info.clone());
+        match self.store.get().await {
+            Ok(cred) => match self.gateway.membership(&cred.token, &cred.user_id).await {
+                Ok(info) => {
+                    self.membership
+                        .write()
+                        .await
+                        .insert("trae".into(), (uid, info.clone(), Instant::now()));
+                    info
+                }
+                Err(e) => {
+                    super::log::write(&format!("trae membership lookup failed: {e}"));
+                    previous.unwrap_or_else(gateway::MembershipInfo::unknown)
+                }
+            },
+            Err(_) => previous.unwrap_or_else(gateway::MembershipInfo::unknown),
+        }
+    }
+
+    /// Plan check for a particular Trae model before contacting the upstream.
+    async fn trae_blocked(&self, model: &str) -> Option<ApiError> {
+        let Ok(snapshot) = self.catalog.snapshot().await else {
+            return None;
+        };
+        let info = snapshot.models.iter().find(|m| m.config_name == model)?;
+        if info.allowed_identities.is_empty() {
+            return None;
+        }
+        let membership = self.trae_membership(false).await;
+        let lock = gateway::model_membership(&info.allowed_identities, &membership);
+        lock.locked
+            .then(|| ApiError::membership(lock.reason.unwrap_or_else(|| "需要会员。".into())))
+    }
+
+    /// Query WorkBuddy membership via its summary endpoint and cache by account.
+    pub async fn wb_membership(&self, wb: &WorkBuddy, force: bool) -> gateway::MembershipInfo {
+        let uid = wb.active_uid().await.unwrap_or_default();
+        if !force {
+            if let Some((key, info, at)) = self.membership.read().await.get("workbuddy") {
+                if *key == uid && at.elapsed() < Duration::from_secs(120) {
+                    return info.clone();
+                }
+            }
+        }
+        let previous = self
+            .membership
+            .read()
+            .await
+            .get("workbuddy")
+            .map(|(_, info, _)| info.clone());
+        match wb.membership(force).await {
+            Ok(info) => {
+                self.membership
+                    .write()
+                    .await
+                    .insert("workbuddy".into(), (uid, info.clone(), Instant::now()));
+                info
+            }
+            Err(e) => {
+                super::log::write(&format!("workbuddy membership lookup failed: {e}"));
+                previous.unwrap_or_else(gateway::MembershipInfo::unknown)
+            }
+        }
+    }
+
+    async fn workbuddy_blocked(&self, wb: &WorkBuddy, model: &str) -> Option<ApiError> {
+        let tiers = wb.membership_tiers_from_local();
+        if tiers.is_empty() {
+            return None;
+        }
+        let membership = self.wb_membership(wb, false).await;
+        let lock = workbuddy::model_membership(model, &tiers, &membership);
+        lock.locked
+            .then(|| ApiError::membership(lock.reason.unwrap_or_else(|| "需要会员。".into())))
     }
 
     async fn provider_enabled(&self, id: &str) -> bool {
@@ -193,7 +308,10 @@ impl RelayState {
                 return Ok(wb);
             }
         }
-        Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "WorkBuddy 供应商未启用。"))
+        Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "WorkBuddy 供应商未启用。",
+        ))
     }
 }
 
@@ -205,7 +323,10 @@ pub fn router(state: RelayState) -> Router {
             .route(&format!("{path}/models"), get(models_handler))
             .route(&format!("{path}/chat/completions"), post(openai_handler))
             .route(&format!("{path}/messages"), post(anthropic_handler))
-            .route(&format!("{path}/messages/count_tokens"), post(count_tokens_handler));
+            .route(
+                &format!("{path}/messages/count_tokens"),
+                post(count_tokens_handler),
+            );
     }
     // The limit must be layered *after* every route: axum only wraps routes
     // that already exist at the call, so layering first leaves the handlers on
@@ -296,7 +417,8 @@ async fn count_tokens_handler(
             return e.into_response();
         }
     } else if !state.provider_enabled("trae").await {
-        return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Trae 供应商未启用。").into_response();
+        return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Trae 供应商未启用。")
+            .into_response();
     }
     let mut cjk = 0usize;
     let mut other = 0usize;
@@ -399,15 +521,21 @@ pub fn model_id(name: &str, provider: &str) -> String {
 
 pub fn valid_auto_target(target: &str) -> bool {
     let (provider, name) = split_provider(target);
-    provider.is_some_and(|id| !name.is_empty() && split_provider(name).0.is_none()
-        && model_id(name, id) == target)
+    provider.is_some_and(|id| {
+        !name.is_empty() && split_provider(name).0.is_none() && model_id(name, id) == target
+    })
 }
 
-async fn resolve_selector(state: &RelayState, requested: &str) -> Result<(Option<&'static str>, String), ApiError> {
+async fn resolve_selector(
+    state: &RelayState,
+    requested: &str,
+) -> Result<(Option<&'static str>, String), ApiError> {
     let mut selector = convert::strip_context_suffix(requested);
     if selector == "auto" {
         let Some(config) = &state.managed_keys else {
-            return Err(ApiError::bad_request("请在 A3 的 Auto 模式中设置映射模型。"));
+            return Err(ApiError::bad_request(
+                "请在 A3 的 Auto 模式中设置映射模型。",
+            ));
         };
         selector = config.auto_model().await;
         if !valid_auto_target(&selector) {
@@ -423,7 +551,9 @@ async fn resolve_selector(state: &RelayState, requested: &str) -> Result<(Option
 fn check_hint(scope: Option<&str>, hint: Option<&str>) -> Result<(), ApiError> {
     if let (Some(expected), Some(actual)) = (scope, hint) {
         if actual != expected {
-            return Err(ApiError::bad_request(format!("当前路由仅限 {expected}，模型标记为 {actual}。")));
+            return Err(ApiError::bad_request(format!(
+                "当前路由仅限 {expected}，模型标记为 {actual}。"
+            )));
         }
     }
     Ok(())
@@ -456,7 +586,11 @@ async fn route_chat<'a>(
     };
     let bytes = raw_body.len();
     drop(raw_body);
-    let requested = body.get("model").and_then(Value::as_str).unwrap_or("").trim();
+    let requested = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     let (hint, model) = resolve_selector(state, requested).await?;
     let reply_id = hint.map(|_| requested.to_owned());
     if model.is_empty() {
@@ -471,10 +605,35 @@ async fn route_chat<'a>(
     };
     // A bare id still routes to Trae, so only check Trae when WorkBuddy did not claim it.
     if workbuddy.is_none() && !state.provider_enabled("trae").await {
-        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Trae 供应商未启用。"));
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Trae 供应商未启用。",
+        ));
     }
-    let provider = if workbuddy.is_some() { "workbuddy" } else { "trae" };
-    let agent = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+    let provider = if workbuddy.is_some() {
+        "workbuddy"
+    } else {
+        "trae"
+    };
+    // Enforce membership before creating an upstream request. A literal id
+    // that bypasses the client UI cannot use a plan-gated model.
+    let blocked = if let Some(wb) = workbuddy {
+        state
+            .workbuddy_blocked(wb, body["model"].as_str().unwrap_or_default())
+            .await
+    } else {
+        state
+            .trae_blocked(body["model"].as_str().unwrap_or_default())
+            .await
+    };
+    if let Some(error) = blocked {
+        return Err(error);
+    }
+    let agent = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let source = if agent.contains("harness") || agent.contains("dsh-desktop") {
         "Harness"
     } else if agent.contains("claude-code") {
@@ -486,15 +645,28 @@ async fn route_chat<'a>(
     } else {
         "OpenAI 兼容客户端"
     };
-    let mut activity = state.activity.start(provider, body["model"].as_str().unwrap(), source);
-    activity.trace.request(&body, bytes, &client_model, uri.path().ends_with("/messages"));
+    let mut activity = state
+        .activity
+        .start(provider, body["model"].as_str().unwrap(), source);
+    activity.trace.request(
+        &body,
+        bytes,
+        &client_model,
+        uri.path().ends_with("/messages"),
+    );
     activity.publish();
     let setting = match &state.managed_keys {
         Some(config) => config.reasoning_effort().await,
         None => Effort::Auto,
     };
     let effort = setting.requested(&body);
-    Ok(RoutedChat { body, workbuddy, reply_id, activity, effort })
+    Ok(RoutedChat {
+        body,
+        workbuddy,
+        reply_id,
+        activity,
+        effort,
+    })
 }
 
 async fn models_handler(State(state): State<RelayState>, headers: HeaderMap) -> Response {
@@ -531,8 +703,14 @@ async fn models_handler(State(state): State<RelayState>, headers: HeaderMap) -> 
         Some(super::config::DEFAULT_AUTO_MODEL) => 1,
         _ if super::config::cache_recommended(
             row["provider"].as_str().unwrap_or_default(),
-            row["config_name"].as_str().unwrap_or_default().trim_end_matches("[1m]"),
-        ) => 2,
+            row["config_name"]
+                .as_str()
+                .unwrap_or_default()
+                .trim_end_matches("[1m]"),
+        ) =>
+        {
+            2
+        }
         _ => 3,
     });
     axum::Json(json!({"object":"list", "data":data})).into_response()
@@ -557,8 +735,15 @@ async fn provider_models(
         return Ok(Vec::new());
     }
     // The alias is independent of which direct model IDs the client can discover.
-    let rows = |models: &[ModelInfo]| {
-        let mut data = selected.as_ref().map(|ids| listed_models(provider, models, ids)).unwrap_or_default();
+    // Catalog membership is attached to every returned row, including auto, so
+    // clients can disable a plan-gated choice rather than hitting a 403.
+    let rows = |models: &[ModelInfo],
+                membership: &gateway::MembershipInfo,
+                lock_for: &dyn Fn(&str) -> gateway::ModelAccess| {
+        let mut data = selected
+            .as_ref()
+            .map(|ids| listed_models(provider, models, ids))
+            .unwrap_or_default();
         if mapped {
             if let Some(model) = models.iter().find(|m| m.config_name == name) {
                 let mut alias = listed_models(provider, std::slice::from_ref(model), &[]).remove(0);
@@ -570,15 +755,48 @@ async fn provider_models(
                 data.push(alias);
             }
         }
+        for item in &mut data {
+            let config_name = item["config_name"]
+                .as_str()
+                .unwrap_or_default()
+                .trim_end_matches("[1m]");
+            let lock = lock_for(config_name);
+            item["locked"] = json!(lock.locked);
+            item["require_membership"] = json!(lock.require_membership);
+            item["membership_status"] = json!(membership.status);
+            item["membership_plan"] = json!(membership.plan);
+            if let Some(reason) = lock.reason {
+                item["lock_reason"] = json!(reason);
+            }
+        }
         data
     };
     if provider == "trae" {
         let snapshot = state.catalog.snapshot().await?;
-        Ok(rows(&snapshot.models))
+        let membership = state.trae_membership(false).await;
+        Ok(rows(&snapshot.models, &membership, &|model| {
+            snapshot
+                .models
+                .iter()
+                .find(|m| m.config_name == model)
+                .map(|m| gateway::model_membership(&m.allowed_identities, &membership))
+                .unwrap_or(gateway::ModelAccess {
+                    locked: false,
+                    require_membership: false,
+                    reason: None,
+                })
+        }))
     } else {
         let wb = state.workbuddy().await?;
-        let models = wb.models(false).await.map_err(|e| ApiError::upstream(e.to_string()))?;
-        Ok(rows(&models))
+        let models = wb
+            .models(false)
+            .await
+            .map_err(|e| ApiError::upstream(e.to_string()))?;
+        let membership = state.wb_membership(wb, false).await;
+        let tiers = wb.membership_tiers_from_local();
+        Ok(rows(&models, &membership, &|model| {
+            workbuddy::model_membership(model, &tiers, &membership)
+        }))
     }
 }
 
@@ -601,6 +819,9 @@ fn listed_models(provider: &str, models: &[ModelInfo], selected: &[String]) -> V
                 "context_window": model.context,
                 "max_output_tokens": model.max_output,
             });
+            if let Some(multiplier) = model.credit_multiplier {
+                item["credit_multiplier"] = json!(multiplier);
+            }
             if let Some(context) = model.context {
                 item["context_length"] = json!(context);
                 item["context_source"] = json!(model.context_source);
@@ -612,7 +833,10 @@ fn listed_models(provider: &str, models: &[ModelInfo], selected: &[String]) -> V
         };
         add(&model.config_name, &model.display);
         if model.context.unwrap_or(0) >= 1_000_000 {
-            add(&format!("{}[1m]", model.config_name), &format!("{} (1M)", model.display));
+            add(
+                &format!("{}[1m]", model.config_name),
+                &format!("{} (1M)", model.display),
+            );
         }
     }
     rows
@@ -631,7 +855,9 @@ async fn collect_openai_stream(
     // Finish a last unterminated data line at EOF. Decode only whole lines:
     // transport chunks can end in the middle of a UTF-8 character.
     let eof = Ok(axum::body::Bytes::from_static(b"\n"));
-    let mut body = response.bytes_stream().chain(futures_util::stream::iter([eof]));
+    let mut body = response
+        .bytes_stream()
+        .chain(futures_util::stream::iter([eof]));
     let mut pending = Vec::new();
     let mut upstream_error: Option<String> = None;
     while let Some(chunk) = body.next().await {
@@ -718,7 +944,9 @@ async fn collect_openai_stream(
     if let Some(err) = upstream_error {
         return Err(ApiError::upstream(format!("WorkBuddy 上游错误: {err}")));
     }
-    if result.text_parts.is_empty() && result.reasoning_parts.is_empty() && result.tool_parts.is_empty()
+    if result.text_parts.is_empty()
+        && result.reasoning_parts.is_empty()
+        && result.tool_parts.is_empty()
     {
         return Err(ApiError::upstream("WorkBuddy 未返回内容。"));
     }
@@ -799,7 +1027,9 @@ async fn collect_stream(
         // left the client with a half answer it believed was complete.
         result.finish = "length".into();
     }
-    if result.text_parts.is_empty() && result.reasoning_parts.is_empty() && result.tool_parts.is_empty()
+    if result.text_parts.is_empty()
+        && result.reasoning_parts.is_empty()
+        && result.tool_parts.is_empty()
     {
         return Err(ApiError::upstream("Trae 未返回内容。"));
     }
@@ -808,6 +1038,8 @@ async fn collect_stream(
 
 #[derive(Default)]
 struct StreamResult {
+    /// Settled native commercial record, never guessed from placeholders.
+    native_billed: Option<gateway::SettledUsage>,
     text_parts: Vec<String>,
     reasoning_parts: Vec<String>,
     tool_parts: Vec<ToolFragment>,
@@ -879,22 +1111,157 @@ impl StreamResult {
             &data["prompt_cache_hit_tokens"],
             &data["cache_read_input_tokens"],
             &data["cached_tokens"],
-        ].into_iter().filter_map(Value::as_u64).max();
-        let write = [&data["cache_creation_input_tokens"], &data["prompt_cache_write_tokens"]]
-            .into_iter().filter_map(Value::as_u64).max();
+        ]
+        .into_iter()
+        .filter_map(Value::as_u64)
+        .max();
+        let write = [
+            &data["cache_creation_input_tokens"],
+            &data["prompt_cache_write_tokens"],
+        ]
+        .into_iter()
+        .filter_map(Value::as_u64)
+        .max();
         if let Some(n) = read {
-            self.usage.entry("prompt_tokens_details").or_insert_with(|| json!({}))["cached_tokens"] = json!(n);
+            self.usage
+                .entry("prompt_tokens_details")
+                .or_insert_with(|| json!({}))["cached_tokens"] = json!(n);
         }
         if let Some(n) = write {
-            self.usage.insert("cache_creation_input_tokens".into(), json!(n));
+            self.usage
+                .insert("cache_creation_input_tokens".into(), json!(n));
         }
     }
 
+    fn merge_v5_usage(&mut self, usage: &Value) {
+        // Native v5 may send 0 as an unreported placeholder. Only adopt
+        // non-zero cache counters; absence or zero remains unknown, never a
+        // fabricated hit. Prompt/completion totals are real token counts.
+        for key in ["prompt_tokens", "completion_tokens", "total_tokens"] {
+            if let Some(n) = usage.get(key).and_then(Value::as_u64) {
+                self.usage.insert(key.into(), json!(n));
+            }
+        }
+        let read = usage
+            .get("cache_read_input_tokens")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0);
+        let write = usage
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0);
+        if let Some(n) = read {
+            self.usage
+                .entry("prompt_tokens_details".to_string())
+                .or_insert_with(|| json!({}))["cached_tokens"] = json!(n);
+            self.usage
+                .insert("cache_read_input_tokens".into(), json!(n));
+        }
+        if let Some(n) = write {
+            self.usage
+                .insert("cache_creation_input_tokens".into(), json!(n));
+        }
+        let reasoning = usage
+            .get("reasoning_tokens")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0);
+        if let Some(n) = reasoning {
+            self.usage
+                .entry("completion_tokens_details".to_string())
+                .or_insert_with(|| json!({}))["reasoning_tokens"] = json!(n);
+        }
+        let cache_zero_known = self
+            .native_billed
+            .as_ref()
+            .is_some_and(|bill| bill.cache_read.is_some());
+        let unknown = usage.get("magpie_cache_unknown").and_then(Value::as_bool) == Some(true)
+            && !cache_zero_known;
+        if unknown {
+            self.usage
+                .insert("magpie_cache_unknown".into(), json!(true));
+        } else {
+            self.usage.remove("magpie_cache_unknown");
+        }
+    }
+
+    /// Apply the settled commercial record keyed by native user_message_id.
+    /// Prefer precise `credits_by_source` (for example trae=0.05280) over the
+    /// client's rounded `credits_float`. Token counters are integer.
+    fn apply_native_settlement(&mut self, bill: &gateway::SettledUsage) {
+        self.native_billed = Some(bill.clone());
+        if let Some(credits) = bill.credits {
+            self.credit = Some(credits);
+        }
+        if let Some(cached) = bill.cache_read {
+            let prompt = self
+                .usage
+                .get("prompt_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let write = bill.cache_write.unwrap_or(0);
+            let cached = if prompt > 0 {
+                cached.min(prompt.saturating_sub(write.min(prompt)))
+            } else {
+                cached
+            };
+            self.usage
+                .entry("prompt_tokens_details".to_string())
+                .or_insert_with(|| json!({}))["cached_tokens"] = json!(cached);
+            self.usage
+                .insert("cache_read_input_tokens".into(), json!(cached));
+            self.usage.remove("magpie_cache_unknown");
+        }
+        if let Some(write) = bill.cache_write {
+            self.usage
+                .insert("cache_creation_input_tokens".into(), json!(write));
+        }
+    }
+
+    /// OpenAI-compatible usage with settled native credits when available.
+    /// No credit fields when the ledger is pending or refused.
+    fn outgoing_usage(&self) -> Option<Value> {
+        if self.usage.is_empty() && self.native_billed.is_none() {
+            return None;
+        }
+        let mut usage = Value::Object(self.usage.clone());
+        if let Some(bill) = &self.native_billed {
+            if let Some(value) = bill.credits {
+                usage["credit"] = json!(value);
+                usage["credits_float"] = json!(bill.credits_float.unwrap_or(value));
+                if !bill.credits_by_source.is_empty() {
+                    usage["credits_by_source"] = Value::Object(bill.credits_by_source.clone());
+                }
+                usage["credit_source"] = json!("trae_native_billing");
+            }
+        }
+        Some(usage)
+    }
+
     fn cache_counts(&self) -> (Option<u64>, Option<u64>) {
-        let read = self.usage.get("prompt_tokens_details")
+        let read = self
+            .usage
+            .get("prompt_tokens_details")
             .and_then(|v| v["cached_tokens"].as_u64());
-        let write = self.usage.get("cache_creation_input_tokens").and_then(Value::as_u64);
+        let write = self
+            .usage
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64);
         (read, write)
+    }
+
+    fn outgoing_anthropic_usage(&self) -> Value {
+        let mut usage = self.anthropic_delta_usage();
+        if let Some(bill) = &self.native_billed {
+            if let Some(value) = bill.credits {
+                usage["credit"] = json!(value);
+                usage["credits_float"] = json!(bill.credits_float.unwrap_or(value));
+                if !bill.credits_by_source.is_empty() {
+                    usage["credits_by_source"] = Value::Object(bill.credits_by_source.clone());
+                }
+                usage["credit_source"] = json!("trae_native_billing");
+            }
+        }
+        usage
     }
 
     fn anthropic_delta_usage(&self) -> Value {
@@ -908,8 +1275,10 @@ impl StreamResult {
         // OpenAI counts the whole prompt. Anthropic reports three disjoint buckets.
         if let Some(total) = self.usage.get("prompt_tokens").and_then(Value::as_u64) {
             usage["input_tokens"] = json!(total);
-            let Some(rest) = total.checked_sub(read.unwrap_or(0))
-                .and_then(|v| v.checked_sub(write.unwrap_or(0))) else {
+            let Some(rest) = total
+                .checked_sub(read.unwrap_or(0))
+                .and_then(|v| v.checked_sub(write.unwrap_or(0)))
+            else {
                 return usage;
             };
             usage["input_tokens"] = json!(rest);
@@ -1001,7 +1370,9 @@ impl StreamEvent {
             Self::Text(text) => activity.trace.text(text),
             Self::Reasoning(_) => activity.trace.thought(),
             Self::ToolCalls(parts) => {
-                for part in parts { activity.trace.tool(part); }
+                for part in parts {
+                    activity.trace.tool(part);
+                }
             }
         }
         activity.progress(self.units());
@@ -1009,19 +1380,180 @@ impl StreamEvent {
 
     // Approximate four ASCII characters or one CJK character per token.
     fn units(&self) -> u64 {
-        let count = |s: &str| s.chars().map(|c| if c.is_ascii() { 1u64 } else { 4 }).sum::<u64>();
+        let count = |s: &str| {
+            s.chars()
+                .map(|c| if c.is_ascii() { 1u64 } else { 4 })
+                .sum::<u64>()
+        };
         match self {
             Self::Text(t) | Self::Reasoning(t) => count(t),
-            Self::ToolCalls(parts) => parts.iter().map(|p| count(&p.name) + count(&p.arguments)).sum(),
+            Self::ToolCalls(parts) => parts
+                .iter()
+                .map(|p| count(&p.name) + count(&p.arguments))
+                .sum(),
         }
+    }
+}
+
+/// Complete native v5 lifecycle adapter for the existing OpenAI/Anthropic
+/// stream result type.
+async fn collect_v5(
+    response: reqwest::Response,
+    receipt: gateway::NativeReceipt,
+    declared: Vec<agent_v5::ToolDecl>,
+    gateway: Arc<Gateway>,
+    result: &mut StreamResult,
+    mut on_event: impl FnMut(StreamEvent) -> Result<(), ApiError>,
+) -> Result<(), ApiError> {
+    let bill_gateway = gateway.clone();
+    let bill_token = receipt.token.clone();
+    let bill_base = receipt.base_url.clone();
+    let bill_turn = receipt.continuation.user_message_id.clone();
+    let first = (response, receipt, declared);
+    let mut saw_output = false;
+    let mut saw_reasoning = false;
+    let mut error: Option<ApiError> = None;
+    let run = agent_v5::run_v5_stream(
+        first,
+        |sealed, token, uid, base_url| {
+            let gateway = gateway.clone();
+            let token = token.to_string();
+            let uid = uid.to_string();
+            let base_url = base_url.to_string();
+            async move {
+                gateway
+                    .send_v5_continuation(token, uid, base_url, sealed)
+                    .await
+            }
+            .boxed()
+        },
+        move || {
+            let gateway = bill_gateway.clone();
+            let token = bill_token.clone();
+            let base_url = bill_base.clone();
+            let turn = bill_turn.clone();
+            async move { gateway::settle_native_turn(&gateway, &base_url, &token, &turn).await }
+                .boxed()
+        },
+        |ev| {
+            if error.is_some() {
+                return Ok(());
+            }
+            let mapped = match ev {
+                agent_v5::V5StreamEvent::Text(t) => {
+                    if result.first_text_at.is_none() {
+                        result.first_text_at = Some(Instant::now());
+                    }
+                    result.first_content_at.get_or_insert_with(Instant::now);
+                    saw_output = true;
+                    result.text_parts.push(t.clone());
+                    Ok(Some(StreamEvent::Text(t)))
+                }
+                agent_v5::V5StreamEvent::Reasoning(t) => {
+                    result.first_content_at.get_or_insert_with(Instant::now);
+                    saw_reasoning = true;
+                    result.reasoning_parts.push(t.clone());
+                    Ok(Some(StreamEvent::Reasoning(t)))
+                }
+                agent_v5::V5StreamEvent::ToolCalls(parts) => {
+                    result.first_content_at.get_or_insert_with(Instant::now);
+                    result.tool_parts.extend(parts.clone());
+                    Ok(Some(StreamEvent::ToolCalls(parts)))
+                }
+                agent_v5::V5StreamEvent::Settlement(Some(billed)) => {
+                    result.apply_native_settlement(&billed);
+                    Ok(None)
+                }
+                agent_v5::V5StreamEvent::Settlement(None) => Ok(None),
+                agent_v5::V5StreamEvent::Usage(usage) => {
+                    result.merge_v5_usage(&usage);
+                    Ok(None)
+                }
+                agent_v5::V5StreamEvent::Done {
+                    finish_reason,
+                    tool_calls,
+                } => {
+                    if tool_calls {
+                        result.finish = "tool_calls".into();
+                    } else if let Some(reason) = finish_reason {
+                        result.raw_finish = Some(reason.clone());
+                        result.finish = if matches!(
+                            reason.as_str(),
+                            "max_tokens" | "length" | "content_filter"
+                        ) {
+                            if reason == "max_tokens" {
+                                "length".into()
+                            } else {
+                                reason
+                            }
+                        } else {
+                            "stop".into()
+                        };
+                    }
+                    Ok(None)
+                }
+            };
+            match mapped {
+                Ok(Some(event)) => {
+                    if let Err(e) = on_event(event) {
+                        error = Some(e);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => error = Some(e),
+            }
+            Ok(())
+        },
+    )
+    .await;
+    if let Some(e) = error {
+        return Err(e);
+    }
+    run?;
+    if !saw_output && !saw_reasoning && result.tool_parts.is_empty() {
+        return Err(ApiError::upstream(
+            "Trae 原生 v5 未返回文本、推理或客户端工具调用。",
+        ));
+    }
+    Ok(())
+}
+
+fn log_trae_route(
+    protocol: &str,
+    request_id: &str,
+    wire: &str,
+    native: Option<&gateway::NativeReceipt>,
+) {
+    match native {
+        Some(receipt) => super::log::write(&format!(
+            "{protocol}/trae route=native_v5 request_id={request_id} wire={wire:?} conversation_id={} model={} function={} effort={} stream_cache_fields=optional",
+            receipt.continuation.turn["conversation_id"].as_str().unwrap_or("?"),
+            receipt.model.config_name, receipt.model.function, receipt.model.level,
+        )),
+        None => super::log::write(&format!("{protocol}/trae route=raw_chat request_id={request_id} wire={wire:?}")),
     }
 }
 
 fn record_outcome(activity: &mut Pending, result: &StreamResult, outcome: &Result<(), ApiError>) {
     activity.trace.cost(result.cache_counts(), result.credit);
-    activity.trace.outcome(result.usage.get("prompt_tokens").and_then(Value::as_u64), result.raw_finish.as_deref());
+    activity.trace.cache_unknown(
+        result
+            .usage
+            .get("magpie_cache_unknown")
+            .and_then(Value::as_bool)
+            == Some(true),
+    );
+    activity.trace.outcome(
+        result.usage.get("prompt_tokens").and_then(Value::as_u64),
+        result.raw_finish.as_deref(),
+    );
     match outcome {
-        Ok(()) => activity.complete(result.usage.get("completion_tokens").and_then(Value::as_u64)),
+        Ok(()) => activity.complete(
+            result
+                .usage
+                .get("completion_tokens")
+                .and_then(Value::as_u64),
+        ),
         Err(e) => activity.fail(e),
     }
 }
@@ -1117,7 +1649,13 @@ fn sse_response(rx: tokio::sync::mpsc::UnboundedReceiver<SseFrame>) -> Response 
         .unwrap()
 }
 
-fn chunk(model: &str, request_id: &str, delta: Value, finish: Option<&str>, usage: Option<&Value>) -> Value {
+fn chunk(
+    model: &str,
+    request_id: &str,
+    delta: Value,
+    finish: Option<&str>,
+    usage: Option<&Value>,
+) -> Value {
     let mut event = json!({
         "id": request_id,
         "object": "chat.completion.chunk",
@@ -1132,13 +1670,19 @@ fn chunk(model: &str, request_id: &str, delta: Value, finish: Option<&str>, usag
 }
 
 fn record_effort(
-    activity: &mut Pending, provider: &str, model: &str, requested: Effort, applied: Option<&'static str>,
+    activity: &mut Pending,
+    provider: &str,
+    model: &str,
+    requested: Effort,
+    applied: Option<&'static str>,
 ) {
     activity.resolved(model, applied);
     if requested != Effort::Auto {
         super::log::write(&format!(
             "{provider} effort model={:?} requested={} sent={}",
-            model.chars().take(96).collect::<String>(), requested.name(), applied.unwrap_or("default"),
+            model.chars().take(96).collect::<String>(),
+            requested.name(),
+            applied.unwrap_or("default"),
         ));
     }
 }
@@ -1265,6 +1809,203 @@ async fn send_trae_with_failover(
     }
 }
 
+/// Native v5 is selected by default for catalog-recognized text models. Explicit
+/// Raw selection (`trae_channel: "raw"`), images, and models outside the native
+/// mapping stay on Raw Chat. `TRAE_NATIVE_CHANNEL=raw` disables native globally.
+#[derive(Default)]
+struct NativeAffinity {
+    by_session: std::sync::Mutex<std::collections::HashMap<String, String>>,
+}
+
+impl NativeAffinity {
+    fn get(&self, seed: &str) -> Option<String> {
+        self.by_session.lock().ok()?.get(seed).cloned()
+    }
+    fn remember(&self, seed: &str, uid: &str) {
+        if uid.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.by_session.lock() {
+            if map.len() >= 2048 && !map.contains_key(seed) {
+                if let Some(oldest) = map.keys().next().cloned() {
+                    map.remove(&oldest);
+                }
+            }
+            map.insert(seed.to_string(), uid.to_string());
+        }
+    }
+}
+
+static NATIVE_AFFINITY: std::sync::LazyLock<NativeAffinity> =
+    std::sync::LazyLock::new(NativeAffinity::default);
+
+/// Pick the account this conversation already used, if present and healthy.
+/// This does not alter the persisted global active UID; new conversations
+/// continue to use the global selection and switch as before.
+async fn affinity_credential(
+    state: &RelayState,
+    seed: &str,
+    wire: &str,
+) -> Option<(Credential, String)> {
+    let uid = NATIVE_AFFINITY.get(seed)?;
+    let accounts = state.store.cloud_accounts().await;
+    if !accounts.accounts.iter().any(|a| a.uid == uid) {
+        return None;
+    }
+    if state.store.has_active_limit(&uid, Some(wire)).await {
+        return None;
+    }
+    let cred = state.store.cloud_credential_for(&uid).await?;
+    Some((cred, uid))
+}
+
+fn native_request_for(
+    config_name: &str,
+    messages: &[Value],
+    tools: &[Value],
+    choice: Option<&str>,
+    effort: Effort,
+    session_seed: &str,
+) -> Option<gateway::NativeRequest> {
+    let _ = agent_v5::resolve_model(config_name, effort)?;
+    Some(gateway::NativeRequest {
+        requested_model: config_name.to_string(),
+        messages: messages.to_vec(),
+        tools: tools.to_vec(),
+        choice: choice.map(|s| Value::String(s.to_string())),
+        effort,
+        session_seed: session_seed.to_string(),
+    })
+}
+
+enum TraeWire {
+    Raw(reqwest::Response),
+    Native {
+        response: reqwest::Response,
+        receipt: gateway::NativeReceipt,
+        declared: Vec<agent_v5::ToolDecl>,
+    },
+}
+
+impl TraeWire {
+    fn response(
+        self,
+    ) -> (
+        reqwest::Response,
+        Option<(gateway::NativeReceipt, Vec<agent_v5::ToolDecl>)>,
+    ) {
+        match self {
+            Self::Raw(response) => (response, None),
+            Self::Native {
+                response,
+                receipt,
+                declared,
+            } => (response, Some((receipt, declared))),
+        }
+    }
+}
+
+/// Send native v5; a limit may switch accounts once when auto-switch is on.
+/// The same conversation id is preserved by re-sealing for the actual sender.
+async fn send_native_with_failover(
+    state: &RelayState,
+    request: &gateway::NativeRequest,
+    model: &str,
+    mut cred: Credential,
+    mut selected_uid: Option<String>,
+) -> Result<
+    (
+        reqwest::Response,
+        gateway::ChatTiming,
+        gateway::NativeReceipt,
+    ),
+    ApiError,
+> {
+    let auto = auto_switch_enabled(state, "trae").await;
+    let mut retried = false;
+    if selected_uid.is_none() {
+        selected_uid = state
+            .store
+            .active_uid()
+            .await
+            .or_else(|| (!cred.user_id.trim().is_empty()).then(|| cred.user_id.clone()));
+    }
+    loop {
+        let failed_uid = selected_uid.clone();
+        match state.gateway.stream_native_v5(request, &cred).await {
+            Ok((response, timing, receipt)) => {
+                if let Some(uid) = failed_uid.as_deref() {
+                    state.store.clear_account_limit(uid, model).await;
+                    NATIVE_AFFINITY.remember(&request.session_seed, uid);
+                }
+                return Ok((response, timing, receipt));
+            }
+            Err(error) => {
+                if let Some((reset_at, reason)) = trae_limit_detail(&error) {
+                    let now = chrono::Utc::now().timestamp();
+                    let until = limit_until(reset_at, now);
+                    if let Some(uid) = failed_uid.as_deref() {
+                        let scope = (!model.is_empty()).then_some(model);
+                        state
+                            .store
+                            .record_account_limit(uid, scope, until, &reason)
+                            .await;
+                        if auto && !retried {
+                            if let Ok(Some(_)) = state
+                                .store
+                                .failover_after_limit(&state.gateway, uid, model)
+                                .await
+                            {
+                                if let Ok(next) = state.store.get().await {
+                                    cred = next;
+                                    selected_uid = state.store.active_uid().await;
+                                    retried = true;
+                                    note_account_switch(state, "trae").await;
+                                    super::log::write("trae native v5 limited; switched account and retrying once");
+                                    continue;
+                                }
+                            } else {
+                                super::log::write(
+                                    "trae native v5 limited; no available backup account",
+                                );
+                            }
+                        }
+                    }
+                }
+                return Err(ApiError::from(error));
+            }
+        }
+    }
+}
+
+/// Native failures are returned explicitly rather than replayed as Raw (which
+/// could bill twice). Raw is retained for explicit selection/fallbacks.
+async fn send_trae_any(
+    state: &RelayState,
+    native: Option<&gateway::NativeRequest>,
+    upstream: &Value,
+    cred: Credential,
+    selected_uid: Option<String>,
+    model: &str,
+    config_name: &str,
+) -> Result<(TraeWire, gateway::ChatTiming), ApiError> {
+    if let Some(request) = native {
+        let (response, timing, receipt) =
+            send_native_with_failover(state, request, model, cred, selected_uid).await?;
+        let declared = receipt.declared.clone();
+        return Ok((
+            TraeWire::Native {
+                response,
+                receipt,
+                declared,
+            },
+            timing,
+        ));
+    }
+    let (response, timing) = send_trae_with_failover(state, upstream, config_name, cred).await?;
+    Ok((TraeWire::Raw(response), timing))
+}
+
 async fn openai_handler(
     State(state): State<RelayState>,
     Extension(RequestStarted(started)): Extension<RequestStarted>,
@@ -1273,7 +2014,13 @@ async fn openai_handler(
     raw_body: axum::body::Bytes,
 ) -> Response {
     let mut timing = TraeRequestTiming::new(started, raw_body.len());
-    let RoutedChat { body, workbuddy, reply_id, mut activity, effort } = match route_chat(&state, &uri, &headers, raw_body).await {
+    let RoutedChat {
+        body,
+        workbuddy,
+        reply_id,
+        mut activity,
+        effort,
+    } = match route_chat(&state, &uri, &headers, raw_body).await {
         Ok(chat) => chat,
         Err(e) => return e.into_response(),
     };
@@ -1285,21 +2032,30 @@ async fn openai_handler(
     let stream = match body.get("stream") {
         None => false,
         Some(Value::Bool(b)) => *b,
-        Some(_) => return failed(&mut activity, ApiError::bad_request("stream 必须为布尔值。")),
+        Some(_) => {
+            return failed(
+                &mut activity,
+                ApiError::bad_request("stream 必须为布尔值。"),
+            )
+        }
     };
     let messages = match convert::to_trae_messages(body.get("messages")) {
         Ok(m) => m,
         Err(e) => return failed(&mut activity, e),
     };
+    let session_lineage = agent_native::session_seed(&body, &headers);
+    let native_eligible = state.gateway.native_task_available(&messages)
+        && body.get("trae_channel").and_then(Value::as_str) != Some("raw");
     let catalog_started = Instant::now();
     let catalog = match state.catalog.snapshot().await {
         Ok(snapshot) => snapshot,
         Err(e) => return failed(&mut activity, e),
     };
-    let (config_name, wire_name, config_source, level) = match state.catalog.resolve(&catalog, &model, effort).await {
-        Ok(v) => v,
-        Err(e) => return failed(&mut activity, e),
-    };
+    let (config_name, wire_name, config_source, level) =
+        match state.catalog.resolve(&catalog, &model, effort).await {
+            Ok(v) => v,
+            Err(e) => return failed(&mut activity, e),
+        };
     timing.catalog_wait = catalog_started.elapsed();
     let model = reply_id.unwrap_or(model);
     let mut extra = convert::openai_gateway_extra(&body);
@@ -1308,35 +2064,70 @@ async fn openai_handler(
     if let Some(value) = level {
         extra.insert("reasoning_effort_level".into(), json!(value));
     }
-    let (upstream, _sid) = gateway::build_chat_body(
-        &config_name,
-        &wire_name,
-        messages,
-        config_source,
-        extra,
-    );
+    let native_request = if native_eligible {
+        native_request_for(
+            &config_name,
+            &messages,
+            extra
+                .get("tools")
+                .and_then(Value::as_array)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]),
+            extra.get("tool_choice").and_then(Value::as_str),
+            effort,
+            &session_lineage,
+        )
+    } else {
+        None
+    };
+    let _ = extra.get("max_tokens").map(|v| v.as_u64());
+    let raw_upstream = if native_request.is_some() {
+        None
+    } else {
+        Some(gateway::build_chat_body(&config_name, &wire_name, messages, config_source, extra).0)
+    };
     activity.trace.converted();
     let credential_started = Instant::now();
-    let cred = match state.store.get().await {
-        Ok(c) => c,
-        Err(e) => return failed(&mut activity, ApiError::from(e)),
+    let affinity = match native_request.as_ref() {
+        Some(req) => affinity_credential(&state, &req.session_seed, &wire_name).await,
+        None => None,
+    };
+    let (cred, affinity_bound) = match affinity {
+        Some((cred, uid)) => (cred, Some(uid)),
+        None => match state.store.get().await {
+            Ok(c) => (c, None),
+            Err(e) => return failed(&mut activity, ApiError::from(e)),
+        },
     };
     timing.credential_wait = credential_started.elapsed();
     activity.trace.sending();
     activity.publish();
-    let (response, upstream_timing) = match send_trae_with_failover(
+    let (wire, upstream_timing) = match send_trae_any(
         &state,
-        &upstream,
-        &config_name,
+        native_request.as_ref(),
+        raw_upstream.as_ref().unwrap_or(&Value::Null),
         cred,
+        affinity_bound,
+        &wire_name,
+        &config_name,
     )
     .await
     {
         Ok(r) => r,
         Err(e) => return failed(&mut activity, e),
     };
-    activity.trace.headers(upstream_timing.request_bytes, upstream_timing.sent_at);
+    let (response, native_meta) = wire.response();
+    log_trae_route(
+        "openai",
+        &request_id,
+        &wire_name,
+        native_meta.as_ref().map(|(r, _)| r),
+    );
+    activity
+        .trace
+        .headers(upstream_timing.request_bytes, upstream_timing.sent_at);
     activity.publish();
+    let gateway_for_stream = state.gateway.clone();
 
     if stream {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1345,8 +2136,11 @@ async fn openai_handler(
         spawn_sse(tx.clone(), async move {
             let mut result = StreamResult::new();
             let mut sent_role = false;
-            let outcome = collect_stream(response, &mut result, |event| {
-                event.record(&mut activity);
+            let forward = |event: StreamEvent,
+                           sent_role: &mut bool,
+                           activity: &mut Pending|
+             -> Result<(), ApiError> {
+                event.record(activity);
                 let mut delta = match event {
                     StreamEvent::Text(t) => json!({"content": t}),
                     StreamEvent::Reasoning(r) => json!({"reasoning_content": r}),
@@ -1354,27 +2148,45 @@ async fn openai_handler(
                         "tool_calls": fragments.iter().map(convert::openai_tool_delta).collect::<Vec<_>>()
                     }),
                 };
-                if !sent_role {
+                if !*sent_role {
                     delta["role"] = json!("assistant");
-                    sent_role = true;
+                    *sent_role = true;
                 }
                 let payload = chunk(&model_owned, &request_id_stream, delta, None, None);
                 let _ = tx.send(Ok(sse_bytes(&payload)));
                 Ok(())
-            })
-            .await;
+            };
+            let outcome = if let Some((receipt, declared)) = native_meta {
+                collect_v5(
+                    response,
+                    receipt,
+                    declared,
+                    gateway_for_stream,
+                    &mut result,
+                    |event| forward(event, &mut sent_role, &mut activity),
+                )
+                .await
+            } else {
+                collect_stream(response, &mut result, |event| {
+                    forward(event, &mut sent_role, &mut activity)
+                })
+                .await
+            };
             record_outcome(&mut activity, &result, &outcome);
             match outcome {
                 Ok(()) => {
                     let finish =
-                        normalize_finish_reason(&result.finish, !result.tool_parts.is_empty()).openai;
+                        normalize_finish_reason(&result.finish, !result.tool_parts.is_empty())
+                            .openai;
                     activity.trace.client(finish);
-                    let usage = if result.usage.is_empty() {
-                        None
-                    } else {
-                        Some(Value::Object(result.usage.clone()))
-                    };
-                    let payload = chunk(&model_owned, &request_id_stream, json!({}), Some(finish), usage.as_ref());
+                    let usage = result.outgoing_usage();
+                    let payload = chunk(
+                        &model_owned,
+                        &request_id_stream,
+                        json!({}),
+                        Some(finish),
+                        usage.as_ref(),
+                    );
                     let _ = tx.send(Ok(sse_bytes(&payload)));
                     let stopped = tx.send(Ok(b"data: [DONE]\n\n".to_vec()));
                     let has_named_tool = result.tool_parts.iter().any(|part| !part.name.is_empty());
@@ -1386,20 +2198,43 @@ async fn openai_handler(
                     );
                 }
                 Err(e) => {
-                    let payload = json!({"error": {"message": e.message, "type": "upstream_error"}});
+                    let payload =
+                        json!({"error": {"message": e.message, "type": "upstream_error"}});
                     let _ = tx.send(Ok(sse_bytes(&payload)));
                 }
             }
-            timing.log("openai", &request_id_stream, &wire_name, &upstream_timing, &result);
+            timing.log(
+                "openai",
+                &request_id_stream,
+                &wire_name,
+                &upstream_timing,
+                &result,
+            );
         });
         return sse_response(rx);
     }
 
     let mut result = StreamResult::new();
-    let outcome = collect_stream(response, &mut result, |event| {
-        event.record(&mut activity);
-        Ok(())
-    }).await;
+    let outcome = if let Some((receipt, declared)) = native_meta {
+        collect_v5(
+            response,
+            receipt,
+            declared,
+            gateway_for_stream,
+            &mut result,
+            |event| {
+                event.record(&mut activity);
+                Ok(())
+            },
+        )
+        .await
+    } else {
+        collect_stream(response, &mut result, |event| {
+            event.record(&mut activity);
+            Ok(())
+        })
+        .await
+    };
     timing.log("openai", &request_id, &wire_name, &upstream_timing, &result);
     record_outcome(&mut activity, &result, &outcome);
     if let Err(e) = outcome {
@@ -1409,7 +2244,10 @@ async fn openai_handler(
     message.insert("role".into(), json!("assistant"));
     message.insert("content".into(), json!(result.text_parts.join("")));
     if !result.reasoning_parts.is_empty() {
-        message.insert("reasoning_content".into(), json!(result.reasoning_parts.join("")));
+        message.insert(
+            "reasoning_content".into(),
+            json!(result.reasoning_parts.join("")),
+        );
     }
     let calls = convert::aggregate_tool_calls(&result.tool_parts);
     activity.trace.aggregated_ids(&calls);
@@ -1427,8 +2265,8 @@ async fn openai_handler(
         "model": model,
         "choices": [{"index": 0, "message": Value::Object(message), "finish_reason": finish}],
     });
-    if !result.usage.is_empty() {
-        completion["usage"] = Value::Object(result.usage);
+    if let Some(usage) = result.outgoing_usage() {
+        completion["usage"] = usage;
     }
     (StatusCode::OK, axum::Json(completion)).into_response()
 }
@@ -1459,21 +2297,23 @@ fn normalize_finish_reason(finish: &str, has_tool_calls: bool) -> FinishReasons 
             _ => ("end_turn", "stop"),
         }
     };
-    FinishReasons {
-        anthropic,
-        openai,
-    }
+    FinishReasons { anthropic, openai }
 }
 
 // Claude Code may append a system reminder after the tool results.
 fn latest_tool_results(body: &Value) -> (usize, usize) {
-    let Some(turn) = body.get("messages").and_then(Value::as_array)
+    let Some(turn) = body
+        .get("messages")
+        .and_then(Value::as_array)
         .and_then(|messages| messages.iter().rev().find(|m| m["role"] != "system"))
         .filter(|m| m["role"] == "user")
     else {
         return (0, 0);
     };
-    turn["content"].as_array().into_iter().flatten()
+    turn["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter(|b| b["type"] == "tool_result")
         .fold((0, 0), |(total, failed), b| {
             (total + 1, failed + usize::from(b["is_error"] == true))
@@ -1488,7 +2328,13 @@ async fn anthropic_handler(
     raw_body: axum::body::Bytes,
 ) -> Response {
     let mut timing = TraeRequestTiming::new(started, raw_body.len());
-    let RoutedChat { body, workbuddy, reply_id, mut activity, effort } = match route_chat(&state, &uri, &headers, raw_body).await {
+    let RoutedChat {
+        body,
+        workbuddy,
+        reply_id,
+        mut activity,
+        effort,
+    } = match route_chat(&state, &uri, &headers, raw_body).await {
         Ok(chat) => chat,
         Err(e) => return e.into_response(),
     };
@@ -1513,24 +2359,28 @@ async fn anthropic_handler(
         Err(e) => return failed(&mut activity, e),
     };
     timing.catalog_wait = catalog_started.elapsed();
-    let req = match convert::from_anthropic(&body, &catalog.names) {
-        Ok(r) => r,
-        Err(e) => {
-            super::log::write(&format!(
+    let session_lineage = agent_native::session_seed(&body, &headers);
+    let req =
+        match convert::from_anthropic(&body, &catalog.names) {
+            Ok(r) => r,
+            Err(e) => {
+                super::log::write(&format!(
                 "anthropic/trae convert rejected: {} (tools={} msgs={}) request_id={request_id}",
                 e.message,
                 body.get("tools").and_then(|t| t.as_array()).map(|a| a.len()).unwrap_or(0),
                 body.get("messages").and_then(|m| m.as_array()).map(|a| a.len()).unwrap_or(0)
             ));
-            return failed(&mut activity, e);
-        }
-    };
+                return failed(&mut activity, e);
+            }
+        };
+    let raw_channel = body.get("trae_channel").and_then(Value::as_str) == Some("raw");
     drop(body);
     let catalog_started = Instant::now();
-    let (config_name, wire_name, config_source, level) = match state.catalog.resolve(&catalog, &req.model, effort).await {
-        Ok(v) => v,
-        Err(e) => return failed(&mut activity, e),
-    };
+    let (config_name, wire_name, config_source, level) =
+        match state.catalog.resolve(&catalog, &req.model, effort).await {
+            Ok(v) => v,
+            Err(e) => return failed(&mut activity, e),
+        };
     timing.catalog_wait += catalog_started.elapsed();
     let mut extra = req.generation_extra;
     record_effort(&mut activity, "trae", &config_name, effort, level);
@@ -1545,27 +2395,55 @@ async fn anthropic_handler(
             extra.insert("tool_choice".into(), json!(choice));
         }
     }
-    let (upstream, _sid) = gateway::build_chat_body(
-        &config_name,
-        &wire_name,
-        req.messages,
-        config_source,
-        extra,
-    );
+    let native_eligible = !raw_channel && state.gateway.native_task_available(&req.messages);
+    let native_request = if native_eligible {
+        native_request_for(
+            &config_name,
+            &req.messages,
+            extra
+                .get("tools")
+                .and_then(Value::as_array)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]),
+            extra.get("tool_choice").and_then(Value::as_str),
+            effort,
+            &session_lineage,
+        )
+    } else {
+        None
+    };
+    let raw_upstream = if native_request.is_some() {
+        None
+    } else {
+        Some(
+            gateway::build_chat_body(&config_name, &wire_name, req.messages, config_source, extra)
+                .0,
+        )
+    };
     activity.trace.converted();
     let credential_started = Instant::now();
-    let cred = match state.store.get().await {
-        Ok(c) => c,
-        Err(e) => return failed(&mut activity, ApiError::from(e)),
+    let affinity = match native_request.as_ref() {
+        Some(req) => affinity_credential(&state, &req.session_seed, &wire_name).await,
+        None => None,
+    };
+    let (cred, affinity_bound) = match affinity {
+        Some((cred, uid)) => (cred, Some(uid)),
+        None => match state.store.get().await {
+            Ok(c) => (c, None),
+            Err(e) => return failed(&mut activity, ApiError::from(e)),
+        },
     };
     timing.credential_wait = credential_started.elapsed();
     activity.trace.sending();
     activity.publish();
-    let (response, upstream_timing) = match send_trae_with_failover(
+    let (wire, upstream_timing) = match send_trae_any(
         &state,
-        &upstream,
-        &config_name,
+        native_request.as_ref(),
+        raw_upstream.as_ref().unwrap_or(&Value::Null),
         cred,
+        affinity_bound,
+        &wire_name,
+        &config_name,
     )
     .await
     {
@@ -1578,9 +2456,19 @@ async fn anthropic_handler(
             return failed(&mut activity, e);
         }
     };
-    activity.trace.headers(upstream_timing.request_bytes, upstream_timing.sent_at);
+    let (response, native_meta) = wire.response();
+    log_trae_route(
+        "anthropic",
+        &request_id,
+        &wire_name,
+        native_meta.as_ref().map(|(r, _)| r),
+    );
+    activity
+        .trace
+        .headers(upstream_timing.request_bytes, upstream_timing.sent_at);
     activity.publish();
     let model_name = reply_id.unwrap_or(req.model);
+    let gateway_for_stream = state.gateway.clone();
 
     if req.stream {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1588,14 +2476,33 @@ async fn anthropic_handler(
             let mut streamer = AnthropicStreamer::new(tx);
             streamer.start(&request_id, &model_name);
             let mut result = StreamResult::new();
-            let outcome = collect_stream(response, &mut result, |event| {
-                event.record(&mut activity);
+            let forward = |event: StreamEvent,
+                           streamer: &mut AnthropicStreamer,
+                           activity: &mut Pending|
+             -> Result<(), ApiError> {
+                event.record(activity);
                 streamer.on_event(event)?;
                 for (slot, id) in streamer.generated_ids.drain(..) {
                     activity.trace.generated_id(slot, &id);
                 }
                 Ok(())
-            }).await;
+            };
+            let outcome = if let Some((receipt, declared)) = native_meta {
+                collect_v5(
+                    response,
+                    receipt,
+                    declared,
+                    gateway_for_stream,
+                    &mut result,
+                    |event| forward(event, &mut streamer, &mut activity),
+                )
+                .await
+            } else {
+                collect_stream(response, &mut result, |event| {
+                    forward(event, &mut streamer, &mut activity)
+                })
+                .await
+            };
             record_outcome(&mut activity, &result, &outcome);
             if let Err(e) = outcome {
                 // A stream that dies mid-flight is what the client reports as
@@ -1608,28 +2515,64 @@ async fn anthropic_handler(
                     result.tool_parts.len()
                 ));
                 streamer.error(e);
-                timing.log("anthropic", &request_id, &wire_name, &upstream_timing, &result);
+                timing.log(
+                    "anthropic",
+                    &request_id,
+                    &wire_name,
+                    &upstream_timing,
+                    &result,
+                );
                 return;
             }
             let (delta_sent, stop_sent) = streamer.finish(&result);
-            activity.trace.client(normalize_finish_reason(&result.finish, !streamer.tool_blocks.is_empty()).anthropic);
+            activity.trace.client(
+                normalize_finish_reason(&result.finish, !streamer.tool_blocks.is_empty()).anthropic,
+            );
             result.log_trae_done(
                 "anthropic",
                 &format!("stream done: delta_sent={delta_sent} stop_sent={stop_sent}"),
                 &request_id,
                 stop_sent && streamer.tool_blocks.is_empty(),
             );
-            timing.log("anthropic", &request_id, &wire_name, &upstream_timing, &result);
+            timing.log(
+                "anthropic",
+                &request_id,
+                &wire_name,
+                &upstream_timing,
+                &result,
+            );
         });
         return sse_response(rx);
     }
 
     let mut result = StreamResult::new();
-    let outcome = collect_stream(response, &mut result, |event| {
-        event.record(&mut activity);
-        Ok(())
-    }).await;
-    timing.log("anthropic", &request_id, &wire_name, &upstream_timing, &result);
+    let outcome = if let Some((receipt, declared)) = native_meta {
+        collect_v5(
+            response,
+            receipt,
+            declared,
+            gateway_for_stream,
+            &mut result,
+            |event| {
+                event.record(&mut activity);
+                Ok(())
+            },
+        )
+        .await
+    } else {
+        collect_stream(response, &mut result, |event| {
+            event.record(&mut activity);
+            Ok(())
+        })
+        .await
+    };
+    timing.log(
+        "anthropic",
+        &request_id,
+        &wire_name,
+        &upstream_timing,
+        &result,
+    );
     record_outcome(&mut activity, &result, &outcome);
     if let Err(e) = outcome {
         return e.into_response();
@@ -1647,8 +2590,8 @@ async fn anthropic_handler(
             .and_then(|f| f.get("arguments"))
             .and_then(|v| v.as_str())
             .unwrap_or("{}");
-        let input: Value = serde_json::from_str(arguments_str)
-            .unwrap_or_else(|_| json!({"_raw": arguments_str}));
+        let input: Value =
+            serde_json::from_str(arguments_str).unwrap_or_else(|_| json!({"_raw": arguments_str}));
         content.push(json!({
             "type": "tool_use",
             "id": call.get("id").and_then(|v| v.as_str()).unwrap_or(""),
@@ -1673,7 +2616,7 @@ async fn anthropic_handler(
             "content": content,
             "stop_reason": finish,
             "stop_sequence": null,
-            "usage": result.anthropic_response_usage(),
+            "usage": result.outgoing_anthropic_usage(),
         })),
     )
         .into_response()
@@ -1925,7 +2868,7 @@ impl AnthropicStreamer {
             json!({
                 "type": "message_delta",
                 "delta": {"stop_reason": finish.anthropic, "stop_sequence": null},
-                "usage": result.anthropic_delta_usage()
+                "usage": result.outgoing_anthropic_usage()
             }),
         );
         let stop_sent = self.emit("message_stop", json!({"type": "message_stop"}));
@@ -1963,7 +2906,9 @@ fn workbuddy_api_error(error: workbuddy::WorkBuddyError) -> ApiError {
             };
             ApiError::new(code, error.to_string())
         }
-        WorkBuddyError::RenewalRevoked => ApiError::new(StatusCode::UNAUTHORIZED, error.to_string()),
+        WorkBuddyError::RenewalRevoked => {
+            ApiError::new(StatusCode::UNAUTHORIZED, error.to_string())
+        }
         WorkBuddyError::Other(message) if message.starts_with("WorkBuddy access token") => {
             ApiError::new(StatusCode::UNAUTHORIZED, error.to_string())
         }
@@ -2052,7 +2997,10 @@ async fn wb_openai_response(
     effort: Effort,
 ) -> Response {
     let model = reply_id.unwrap_or_else(|| body["model"].as_str().unwrap().to_owned());
-    let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let stream = body
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
 
     let level = wb.apply_effort(&mut body, effort).await;
@@ -2061,13 +3009,14 @@ async fn wb_openai_response(
     activity.trace.converted();
     activity.trace.sending();
     activity.publish();
-    let (response, bytes, sent) = match send_workbuddy_with_failover(state, wb, &body, &wire_model).await {
-        Ok(r) => r,
-        Err(e) => {
-            log_workbuddy_failure(&e);
-            return failed(&mut activity, workbuddy_api_error(e));
-        }
-    };
+    let (response, bytes, sent) =
+        match send_workbuddy_with_failover(state, wb, &body, &wire_model).await {
+            Ok(r) => r,
+            Err(e) => {
+                log_workbuddy_failure(&e);
+                return failed(&mut activity, workbuddy_api_error(e));
+            }
+        };
     activity.trace.headers(bytes, sent);
     activity.publish();
 
@@ -2110,12 +3059,19 @@ async fn wb_openai_response(
                     } else {
                         Some(Value::Object(result.usage.clone()))
                     };
-                    let payload = chunk(&model_owned, &request_id_stream, json!({}), Some(finish), usage.as_ref());
+                    let payload = chunk(
+                        &model_owned,
+                        &request_id_stream,
+                        json!({}),
+                        Some(finish),
+                        usage.as_ref(),
+                    );
                     let _ = tx.send(Ok(sse_bytes(&payload)));
                     let _ = tx.send(Ok(b"data: [DONE]\n\n".to_vec()));
                 }
                 Err(e) => {
-                    let payload = json!({"error": {"message": e.message, "type": "upstream_error"}});
+                    let payload =
+                        json!({"error": {"message": e.message, "type": "upstream_error"}});
                     let _ = tx.send(Ok(sse_bytes(&payload)));
                 }
             }
@@ -2127,7 +3083,8 @@ async fn wb_openai_response(
     let outcome = collect_openai_stream(response, &mut result, |event| {
         event.record(&mut activity);
         Ok(())
-    }).await;
+    })
+    .await;
     record_outcome(&mut activity, &result, &outcome);
     if let Err(e) = outcome {
         return e.into_response();
@@ -2136,7 +3093,10 @@ async fn wb_openai_response(
     message.insert("role".into(), json!("assistant"));
     message.insert("content".into(), json!(result.text_parts.join("")));
     if !result.reasoning_parts.is_empty() {
-        message.insert("reasoning_content".into(), json!(result.reasoning_parts.join("")));
+        message.insert(
+            "reasoning_content".into(),
+            json!(result.reasoning_parts.join("")),
+        );
     }
     let mut finish = result.finish.clone();
     let calls = convert::aggregate_tool_calls(&result.tool_parts);
@@ -2172,7 +3132,10 @@ async fn wb_anthropic_response(
     let model = body["model"].as_str().unwrap();
     let names = if convert::anthropic_family(model).is_some() {
         match wb.models(false).await {
-            Ok(models) => models.into_iter().map(|m| m.config_name).collect::<Vec<_>>(),
+            Ok(models) => models
+                .into_iter()
+                .map(|m| m.config_name)
+                .collect::<Vec<_>>(),
             Err(e) => {
                 log_workbuddy_failure(&e);
                 return failed(&mut activity, workbuddy_api_error(e));
@@ -2202,13 +3165,14 @@ async fn wb_anthropic_response(
     activity.trace.converted();
     activity.trace.sending();
     activity.publish();
-    let (response, bytes, sent) = match send_workbuddy_with_failover(state, wb, &upstream, &model_scope).await {
-        Ok(r) => r,
-        Err(e) => {
-            log_workbuddy_failure(&e);
-            return failed(&mut activity, workbuddy_api_error(e));
-        }
-    };
+    let (response, bytes, sent) =
+        match send_workbuddy_with_failover(state, wb, &upstream, &model_scope).await {
+            Ok(r) => r,
+            Err(e) => {
+                log_workbuddy_failure(&e);
+                return failed(&mut activity, workbuddy_api_error(e));
+            }
+        };
     activity.trace.headers(bytes, sent);
     activity.publish();
     let request_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
@@ -2227,12 +3191,16 @@ async fn wb_anthropic_response(
                     activity.trace.generated_id(slot, &id);
                 }
                 Ok(())
-            }).await;
+            })
+            .await;
             record_outcome(&mut activity, &result, &outcome);
             match outcome {
                 Ok(()) => {
                     streamer.finish(&result);
-                    activity.trace.client(normalize_finish_reason(&result.finish, !streamer.tool_blocks.is_empty()).anthropic);
+                    activity.trace.client(
+                        normalize_finish_reason(&result.finish, !streamer.tool_blocks.is_empty())
+                            .anthropic,
+                    );
                 }
                 Err(error) => streamer.error(error),
             }
@@ -2244,7 +3212,8 @@ async fn wb_anthropic_response(
     let outcome = collect_openai_stream(response, &mut result, |event| {
         event.record(&mut activity);
         Ok(())
-    }).await;
+    })
+    .await;
     record_outcome(&mut activity, &result, &outcome);
     if let Err(e) = outcome {
         return e.into_response();
@@ -2262,8 +3231,8 @@ async fn wb_anthropic_response(
             .and_then(|f| f.get("arguments"))
             .and_then(|v| v.as_str())
             .unwrap_or("{}");
-        let input: Value = serde_json::from_str(arguments_str)
-            .unwrap_or_else(|_| json!({"_raw": arguments_str}));
+        let input: Value =
+            serde_json::from_str(arguments_str).unwrap_or_else(|_| json!({"_raw": arguments_str}));
         content.push(json!({
             "type": "tool_use",
             "id": call.get("id").and_then(|v| v.as_str()).unwrap_or(""),
@@ -2274,7 +3243,9 @@ async fn wb_anthropic_response(
     if content.is_empty() {
         content.push(json!({"type": "text", "text": ""}));
     }
-    activity.trace.client(normalize_finish_reason(&result.finish, !calls.is_empty()).anthropic);
+    activity
+        .trace
+        .client(normalize_finish_reason(&result.finish, !calls.is_empty()).anthropic);
     (
         StatusCode::OK,
         axum::Json(json!({
@@ -2336,6 +3307,8 @@ mod tests {
             machine_id: "test".into(),
             lscbd_aid: "test".into(),
             context_profile: gateway::ContextProfile::Max,
+            native_task_url: std::env::var("TRAE_GATEWAY_TEST_NATIVE").ok(),
+            native_enabled: std::env::var("TRAE_GATEWAY_TEST_NATIVE").is_ok(),
         })
     }
 
@@ -2371,13 +3344,22 @@ mod tests {
             ("test", "test__max"),
             ("test__dev", "test__dev"),
         ] {
-            let selected = catalog.resolve(&snapshot, name, Effort::Auto).await.unwrap();
+            let selected = catalog
+                .resolve(&snapshot, name, Effort::Auto)
+                .await
+                .unwrap();
             assert_eq!(selected, ("m0".into(), expected.into(), 31, None));
         }
         assert_eq!(requests.load(Ordering::Relaxed), 1);
-        let (a, b) = tokio::join!(catalog.resolve(&snapshot, "m1", Effort::Auto), catalog.resolve(&snapshot, "m1", Effort::Auto));
+        let (a, b) = tokio::join!(
+            catalog.resolve(&snapshot, "m1", Effort::Auto),
+            catalog.resolve(&snapshot, "m1", Effort::Auto)
+        );
         for selected in [a, b] {
-            assert_eq!(selected.unwrap(), ("m1".into(), "test__max".into(), 32, None));
+            assert_eq!(
+                selected.unwrap(),
+                ("m1".into(), "test__max".into(), 32, None)
+            );
         }
         assert_eq!(requests.load(Ordering::Relaxed), 2);
         task.abort();
@@ -2394,6 +3376,7 @@ mod tests {
             gateway,
             store,
             workbuddy: Some(Arc::new(WorkBuddy::unconfigured_for_test())),
+            membership: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         }
     }
 
@@ -2406,36 +3389,144 @@ mod tests {
         headers.insert("x-api-key", "local-test".parse().unwrap());
         let body = |model| json!({"model":model}).to_string().into();
         let uri = Uri::from_static("/v1/messages");
-        assert!(route_chat(&state, &uri, &headers, body("auto")).await.is_err());
-        config.update(|cfg| cfg.providers.iter_mut().find(|p| p.id == "workbuddy").unwrap().enabled = true).await.unwrap();
-        let first = route_chat(&state, &uri, &headers, body("auto")).await.unwrap();
+        assert!(route_chat(&state, &uri, &headers, body("auto"))
+            .await
+            .is_err());
+        config
+            .update(|cfg| {
+                cfg.providers
+                    .iter_mut()
+                    .find(|p| p.id == "workbuddy")
+                    .unwrap()
+                    .enabled = true
+            })
+            .await
+            .unwrap();
+        let first = route_chat(&state, &uri, &headers, body("auto"))
+            .await
+            .unwrap();
         assert!(first.workbuddy.is_some());
         assert_eq!(first.body["model"], "deepseek-v4.1-flash");
         assert_eq!(first.reply_id.as_deref(), Some("auto"));
-        config.update(|cfg| cfg.settings.auto_model = model_id("other", "trae")).await.unwrap();
+        config
+            .update(|cfg| cfg.settings.auto_model = model_id("other", "trae"))
+            .await
+            .unwrap();
         let uri = Uri::from_static("/v1/chat/completions");
-        let next = route_chat(&state, &uri, &headers, body("auto[1m]")).await.unwrap();
+        let next = route_chat(&state, &uri, &headers, body("auto[1m]"))
+            .await
+            .unwrap();
         assert!(next.workbuddy.is_none());
         assert_eq!(next.body["model"], "other");
         assert_eq!(next.reply_id.as_deref(), Some("auto[1m]"));
-        let native = route_chat(&state, &uri, &headers, body("auto（WorkBuddy）")).await.unwrap();
+        let native = route_chat(&state, &uri, &headers, body("auto（WorkBuddy）"))
+            .await
+            .unwrap();
         assert!(native.workbuddy.is_some());
         assert_eq!(native.body["model"], "auto");
-        assert_eq!(crate::relay::config::ConfigStore::load(dir.path()).auto_model().await, "other（Trae）");
+        assert_eq!(
+            crate::relay::config::ConfigStore::load(dir.path())
+                .auto_model()
+                .await,
+            "other（Trae）"
+        );
         assert!(!valid_auto_target("auto"));
         assert!(!valid_auto_target("trae/test（WorkBuddy）"));
     }
 
     #[test]
     fn cache_recommendations_are_provider_specific() {
-        for id in ["deepseek-v4.1-flash", "deepseek-v4-pro", "kimi-k3.1-pro", "step-5", "minimax-m4"] {
+        for id in [
+            "deepseek-v4.1-flash",
+            "deepseek-v4-pro",
+            "kimi-k3.1-pro",
+            "step-5",
+            "minimax-m4",
+        ] {
             assert!(crate::relay::config::cache_recommended("workbuddy", id));
-            assert!(!crate::relay::config::cache_recommended("trae", id));
         }
-        for id in ["auto", "glm-5.2", "deepseek-v4-flash", "kimi-k2.5", "minimax-m3.1-flash"] {
+        for id in [
+            "doubao-seed-2.2-turbo",
+            "Doubao-Seed-2.1-Turbo",
+            "Doubao-Seed-Code",
+            "deepseek-v4.1-flash-1214",
+            "deepseek-v4.1-flash",
+            "kimi-k3.2-flash",
+            "kimi-k3",
+            "glm-5.3-flash",
+            "glm-5.3-flashx",
+            "glm-5.3",
+            "minimax-m4",
+            "minimax-m3.1-flash",
+            "minimax-m3",
+            "mimo-v2.6-flash",
+            "mimo-v2.6-pro",
+            "step-5-preview",
+            "qwen3.8-flash",
+            "qwen3.8-max",
+        ] {
+            assert!(
+                crate::relay::config::cache_recommended("trae", id),
+                "{id} was measured with cache reads"
+            );
+        }
+        // Native v5 answered code 1005 for these models on both the matrix
+        // and short-message recheck: they must not be advertised as hit.
+        for id in [
+            "glm-5.4",
+            "minimax-m4-highspeed",
+            "kimi-k3.1-pro-highspeed",
+            "kimi-k3.1-pro",
+            "qwen4-max",
+        ] {
+            assert!(
+                !crate::relay::config::cache_recommended("trae", id),
+                "{id} is unverified/failed"
+            );
+        }
+        for id in [
+            "deepseek-v4-pro",
+            "DeepSeek-V4-Pro-Official",
+            "glm-5.2",
+            "kimi-k2.5",
+            "kimi-k2.6",
+        ] {
+            assert!(
+                !crate::relay::config::cache_recommended("trae", id),
+                "{id} is excluded/old or unmeasured"
+            );
+        }
+        for id in [
+            "auto",
+            "glm-5.2",
+            "deepseek-v4-flash",
+            "kimi-k2.5",
+            "minimax-m3.1-flash",
+        ] {
             assert!(!crate::relay::config::cache_recommended("workbuddy", id));
         }
-        assert!(!crate::relay::config::cache_recommended("workbuddy", "glm-5.4"));
+        assert!(!crate::relay::config::cache_recommended(
+            "workbuddy",
+            "glm-5.4"
+        ));
+    }
+
+    #[test]
+    fn listed_models_exposes_official_credit_multiplier() {
+        let model = ModelInfo {
+            config_name: "example".into(),
+            display: "Example".into(),
+            wire: "example__max".into(),
+            context: Some(128_000),
+            max_output: Some(8192),
+            context_source: "catalog",
+            efforts: None,
+            credit_multiplier: Some(0.06),
+            allowed_identities: Vec::new(),
+        };
+        let rows = listed_models("trae", &[model], &[]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["credit_multiplier"], json!(0.06));
     }
 
     #[tokio::test]
@@ -2444,18 +3535,32 @@ mod tests {
         let config = Arc::new(crate::relay::config::ConfigStore::load(dir.path()));
         let mut state = isolated_relay(Some(config.clone()));
         let models = ["auto", "deepseek-v4.1-flash", "step-5"].map(|id| ModelInfo {
-            config_name: id.into(), display: id.into(), wire: id.into(),
-            context: Some(128000), max_output: Some(8192), context_source: "catalog", efforts: None,
+            config_name: id.into(),
+            display: id.into(),
+            wire: id.into(),
+            context: Some(128000),
+            max_output: Some(8192),
+            context_source: "catalog",
+            efforts: None,
+            credit_multiplier: None,
+            allowed_identities: Vec::new(),
         });
         state.workbuddy = Some(Arc::new(WorkBuddy::cached_for_test(models.to_vec())));
         let mut headers = HeaderMap::new();
         headers.insert("x-api-key", "local-test".parse().unwrap());
         for enabled in [true, false] {
-            config.update(|cfg| {
-                for p in &mut cfg.providers { p.enabled = enabled && p.id == "workbuddy"; }
-            }).await.unwrap();
+            config
+                .update(|cfg| {
+                    for p in &mut cfg.providers {
+                        p.enabled = enabled && p.id == "workbuddy";
+                    }
+                })
+                .await
+                .unwrap();
             let response = models_handler(State(state.clone()), headers.clone()).await;
-            let body = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
             let rows = &serde_json::from_slice::<Value>(&body).unwrap()["data"];
             if enabled {
                 assert_eq!(rows[0]["id"], "auto");
@@ -2464,8 +3569,12 @@ mod tests {
                 assert_eq!(rows[1]["id"], "deepseek-v4.1-flash（WorkBuddy）");
                 assert_eq!(rows[2]["id"], "step-5（WorkBuddy）");
                 assert_eq!(rows[3]["id"], "auto（WorkBuddy）");
-                let response = count_tokens_handler(State(state.clone()), headers.clone(),
-                    json!({"model":"auto","messages":[]}).to_string().into()).await;
+                let response = count_tokens_handler(
+                    State(state.clone()),
+                    headers.clone(),
+                    json!({"model":"auto","messages":[]}).to_string().into(),
+                )
+                .await;
                 assert_eq!(response.status(), StatusCode::OK);
             } else {
                 assert_eq!(rows, &json!([]));
@@ -2476,12 +3585,22 @@ mod tests {
     #[tokio::test]
     async fn merged_model_ids_route_back_to_the_advertised_provider() {
         let info = |id: &str| ModelInfo {
-            config_name: id.into(), display: id.into(), wire: id.into(),
-            context: None, max_output: None,
-            context_source: "catalog", efforts: None,
+            config_name: id.into(),
+            display: id.into(),
+            wire: id.into(),
+            context: None,
+            max_output: None,
+            context_source: "catalog",
+            efforts: None,
+            credit_multiplier: None,
+            allowed_identities: Vec::new(),
         };
         let mut rows = listed_models("trae", &[info("shared"), info("primary")], &[]);
-        rows.extend(listed_models("workbuddy", &[info("shared"), info("other")], &[]));
+        rows.extend(listed_models(
+            "workbuddy",
+            &[info("shared"), info("other")],
+            &[],
+        ));
         assert_eq!(rows[0]["id"], "shared（Trae）");
         assert_eq!(rows[1]["id"], "primary（Trae）");
         assert_eq!(rows[2]["id"], "shared（WorkBuddy）");
@@ -2494,7 +3613,11 @@ mod tests {
             for row in &rows {
                 let raw = json!({"model":row["id"]}).to_string().into();
                 let chat = route_chat(&state, &uri, &headers, raw).await.unwrap();
-                let provider = if chat.workbuddy.is_some() { "workbuddy" } else { "trae" };
+                let provider = if chat.workbuddy.is_some() {
+                    "workbuddy"
+                } else {
+                    "trae"
+                };
                 assert_eq!(provider, row["owned_by"]);
                 assert_eq!(chat.reply_id.as_deref(), row["id"].as_str());
                 assert_eq!(chat.body["model"], row["config_name"]);
@@ -2503,14 +3626,21 @@ mod tests {
         let body = |model| json!({"model":model}).to_string().into();
         let uri = Uri::from_static("/v1/messages");
         for model in ["shared", "shared[1m]", "trae/shared"] {
-            assert!(matches!(route_chat(&state, &uri, &headers, body(model)).await,
-                Ok(chat) if chat.workbuddy.is_none() && chat.body["model"] == "shared"));
+            assert!(
+                matches!(route_chat(&state, &uri, &headers, body(model)).await,
+                Ok(chat) if chat.workbuddy.is_none() && chat.body["model"] == "shared")
+            );
         }
-        for model in ["shared(WorkBuddy)[1m]", "workbuddy/shared", "shared[1m]（WorkBuddy）"] {
-            assert!(matches!(route_chat(&state, &uri, &headers, body(model)).await,
-                Ok(chat) if chat.workbuddy.is_some() && chat.body["model"] == "shared"));
+        for model in [
+            "shared(WorkBuddy)[1m]",
+            "workbuddy/shared",
+            "shared[1m]（WorkBuddy）",
+        ] {
+            assert!(
+                matches!(route_chat(&state, &uri, &headers, body(model)).await,
+                Ok(chat) if chat.workbuddy.is_some() && chat.body["model"] == "shared")
+            );
         }
-
     }
 
     #[tokio::test]
@@ -2519,21 +3649,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = Arc::new(ConfigStore::load(dir.path()));
         cfg.update(|c| {
-            for p in &mut c.providers { p.enabled = true; }
+            for p in &mut c.providers {
+                p.enabled = true;
+            }
             for id in ["ordinary", "retired"] {
                 c.keys.push(ApiKey {
-                    id: id.into(), key: id.into(), name: id.into(),
-                    legacy_scope: (id == "retired").then(|| "workbuddy".into()), created_at: String::new(),
+                    id: id.into(),
+                    key: id.into(),
+                    name: id.into(),
+                    legacy_scope: (id == "retired").then(|| "workbuddy".into()),
+                    created_at: String::new(),
                 });
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let state = isolated_relay(Some(Arc::new(ConfigStore::load(dir.path()))));
         let uri = Uri::from_static("/v1/messages");
         for key in ["ordinary", "local-test", "retired"] {
             let mut headers = HeaderMap::new();
             headers.insert("x-api-key", key.parse().unwrap());
-            for (model, wb) in [("shared", false), ("shared（Trae）", false), ("shared（WorkBuddy）", true)] {
-                let result = route_chat(&state, &uri, &headers, json!({"model":model}).to_string().into()).await;
+            for (model, wb) in [
+                ("shared", false),
+                ("shared（Trae）", false),
+                ("shared（WorkBuddy）", true),
+            ] {
+                let result = route_chat(
+                    &state,
+                    &uri,
+                    &headers,
+                    json!({"model":model}).to_string().into(),
+                )
+                .await;
                 if key == "retired" {
                     assert!(matches!(result, Err(e) if e.status == StatusCode::UNAUTHORIZED));
                 } else {
@@ -2546,17 +3693,30 @@ mod tests {
     #[tokio::test]
     async fn model_selection_updates_both_directories_and_keeps_context_variants_together() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target").join(format!("listing-{}", uuid::Uuid::new_v4()));
+            .join("target")
+            .join(format!("listing-{}", uuid::Uuid::new_v4()));
         let config = Arc::new(crate::relay::config::ConfigStore::load(&dir));
         let mut state = isolated_relay(Some(config.clone()));
-        let models = |other: &str| ["same", other].map(|id| ModelInfo {
-            config_name: id.into(), display: id.into(), wire: id.into(),
-            context: Some(1_000_000), max_output: Some(8192),
-            context_source: "catalog", efforts: None,
-        }).to_vec();
+        let models = |other: &str| {
+            ["same", other]
+                .map(|id| ModelInfo {
+                    config_name: id.into(),
+                    display: id.into(),
+                    wire: id.into(),
+                    context: Some(1_000_000),
+                    max_output: Some(8192),
+                    context_source: "catalog",
+                    efforts: None,
+                    credit_multiplier: None,
+                    allowed_identities: Vec::new(),
+                })
+                .to_vec()
+        };
         *state.catalog.current.lock().await = Some(Arc::new(CatalogSnapshot {
-            entries: vec![json!({})], models: models("trae-only"),
-            names: vec![], fetched_at: Instant::now(),
+            entries: vec![json!({})],
+            models: models("trae-only"),
+            names: vec![],
+            fetched_at: Instant::now(),
         }));
         state.workbuddy = Some(Arc::new(WorkBuddy::cached_for_test(models("wb-only"))));
         let list = |key: &'static str| {
@@ -2566,31 +3726,58 @@ mod tests {
                 headers.insert("x-api-key", key.parse().unwrap());
                 let response = models_handler(State(state), headers).await;
                 assert_eq!(response.status(), StatusCode::OK);
-                let body = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+                let body = axum::body::to_bytes(response.into_body(), 8192)
+                    .await
+                    .unwrap();
                 let data: Value = serde_json::from_slice(&body).unwrap();
-                data["data"].as_array().unwrap().iter().map(|item| {
-                    assert_eq!(item["display_name"], model_id(
-                        &item["config_name"].as_str().unwrap().replace("[1m]", " (1M)"),
-                        item["provider"].as_str().unwrap()));
-                    item["id"].as_str().unwrap().to_owned()
-                }).collect::<Vec<_>>()
+                data["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| {
+                        assert_eq!(
+                            item["display_name"],
+                            model_id(
+                                &item["config_name"]
+                                    .as_str()
+                                    .unwrap()
+                                    .replace("[1m]", " (1M)"),
+                                item["provider"].as_str().unwrap()
+                            )
+                        );
+                        item["id"].as_str().unwrap().to_owned()
+                    })
+                    .collect::<Vec<_>>()
             }
         };
-        config.update(|cfg| {
-            for p in &mut cfg.providers {
-                p.enabled = true;
-                p.selected_models = vec![if p.id == "trae" { "same" } else { "wb-only" }.into()];
-            }
-        }).await.unwrap();
-        assert_eq!(list("local-test").await, [
-            "same（Trae）", "same[1m]（Trae）", "wb-only（WorkBuddy）", "wb-only[1m]（WorkBuddy）",
-        ]);
-        config.update(|cfg| {
-            for p in &mut cfg.providers {
-                p.selected_models.clear();
-                p.models_hidden = p.id == "workbuddy";
-            }
-        }).await.unwrap();
+        config
+            .update(|cfg| {
+                for p in &mut cfg.providers {
+                    p.enabled = true;
+                    p.selected_models =
+                        vec![if p.id == "trae" { "same" } else { "wb-only" }.into()];
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            list("local-test").await,
+            [
+                "same（Trae）",
+                "same[1m]（Trae）",
+                "wb-only（WorkBuddy）",
+                "wb-only[1m]（WorkBuddy）",
+            ]
+        );
+        config
+            .update(|cfg| {
+                for p in &mut cfg.providers {
+                    p.selected_models.clear();
+                    p.models_hidden = p.id == "workbuddy";
+                }
+            })
+            .await
+            .unwrap();
         assert_eq!(list("local-test").await.len(), 4);
         let persisted = crate::relay::config::ConfigStore::load(&dir);
         assert_eq!(persisted.model_selection("workbuddy").await, None);
@@ -2600,32 +3787,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workbuddy_effort_updates_live_and_survives_restart_without_touching_other_parameters() {
+    async fn workbuddy_effort_updates_live_and_survives_restart_without_touching_other_parameters()
+    {
         use crate::relay::config::ConfigStore;
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target").join(format!("effort-{}", uuid::Uuid::new_v4()));
+            .join("target")
+            .join(format!("effort-{}", uuid::Uuid::new_v4()));
         let config = Arc::new(ConfigStore::load(&dir));
         assert_eq!(config.reasoning_effort().await, Effort::Auto);
-        config.update(|cfg| {
-            cfg.providers.iter_mut().find(|p| p.id == "workbuddy").unwrap().enabled = true;
-        }).await.unwrap();
+        config
+            .update(|cfg| {
+                cfg.providers
+                    .iter_mut()
+                    .find(|p| p.id == "workbuddy")
+                    .unwrap()
+                    .enabled = true;
+            })
+            .await
+            .unwrap();
         let state = isolated_relay(Some(config.clone()));
         let mut headers = HeaderMap::new();
         headers.insert("x-api-key", "local-test".parse().unwrap());
-        for (setting, expected) in [(Effort::Auto, "low"), (Effort::Max, "max"), (Effort::None, "none")] {
-            config.update(|cfg| cfg.settings.reasoning_effort = setting).await.unwrap();
+        for (setting, expected) in [
+            (Effort::Auto, "low"),
+            (Effort::Max, "max"),
+            (Effort::None, "none"),
+        ] {
+            config
+                .update(|cfg| cfg.settings.reasoning_effort = setting)
+                .await
+                .unwrap();
             let raw = json!({"model":"deepseek-v4.1-flash[1m]（WorkBuddy）", "max_tokens":37,
                 "messages":[{"role":"user","content":"ok"}], "temperature":0,
-                "thinking":{"type":"adaptive"}, "output_config":{"effort":"low"}}).to_string();
+                "thinking":{"type":"adaptive"}, "output_config":{"effort":"low"}})
+            .to_string();
             for path in ["/v1/messages", "/v1/chat/completions"] {
-                let chat = route_chat(&state, &Uri::from_static(path), &headers, raw.clone().into()).await.unwrap();
+                let chat = route_chat(
+                    &state,
+                    &Uri::from_static(path),
+                    &headers,
+                    raw.clone().into(),
+                )
+                .await
+                .unwrap();
                 let mut body = if path.ends_with("messages") {
                     let req = convert::workbuddy_from_anthropic(chat.body, &[]).unwrap();
                     workbuddy::chat_body(&req.model, req.messages, req.generation_extra)
                 } else {
                     chat.body
                 };
-                let sent = chat.workbuddy.unwrap().apply_effort(&mut body, chat.effort).await;
+                let sent = chat
+                    .workbuddy
+                    .unwrap()
+                    .apply_effort(&mut body, chat.effort)
+                    .await;
                 let wire = workbuddy::normalize(body);
                 assert_eq!(sent, Some(expected));
                 assert_eq!(wire["reasoning_effort"], expected);
@@ -2637,7 +3852,10 @@ mod tests {
         }
         let loaded = ConfigStore::load(&dir);
         assert_eq!(loaded.reasoning_effort().await, Effort::None);
-        assert_eq!(json!(loaded.get().await.settings)["reasoningEffort"], "none");
+        assert_eq!(
+            json!(loaded.get().await.settings)["reasoningEffort"],
+            "none"
+        );
         std::fs::remove_file(dir.join("config.json")).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
@@ -2671,16 +3889,36 @@ mod tests {
                 "event: output\ndata: {\"response\":\"OK\"}\n\nevent: done\ndata: {\"finish_reason\":\"stop\"}\n\n"
             }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let gw = Arc::new(test_gateway(format!("http://{}", listener.local_addr().unwrap())));
+        let gw = Arc::new(test_gateway(format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        )));
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let state = RelayState::new("local-test".into(),
-            Catalog::new(gw, Arc::new(CredentialStore::test_store())), None, None, Activity::default());
+        let state = RelayState::new(
+            "local-test".into(),
+            Catalog::new(gw, Arc::new(CredentialStore::test_store())),
+            None,
+            None,
+            Activity::default(),
+        );
         let mut headers = HeaderMap::new();
         headers.insert("x-api-key", "local-test".parse().unwrap());
         for (path, mut body, expected) in [
-            ("/v1/messages", json!({"model":"opus[1m]", "output_config":{"effort":"max"}}), Some("extra_high")),
-            ("/v1/chat/completions", json!({"model":"deepseek-v4.1-flash（Trae）","reasoning_effort":"low"}), Some("light")),
-            ("/v1/messages", json!({"model":"opus","thinking":{"type":"adaptive"}}), None),
+            (
+                "/v1/messages",
+                json!({"model":"opus[1m]", "output_config":{"effort":"max"}}),
+                Some("extra_high"),
+            ),
+            (
+                "/v1/chat/completions",
+                json!({"model":"deepseek-v4.1-flash（Trae）","reasoning_effort":"low"}),
+                Some("light"),
+            ),
+            (
+                "/v1/messages",
+                json!({"model":"opus","thinking":{"type":"adaptive"}}),
+                None,
+            ),
         ] {
             body["messages"] = json!([{"role":"user","content":"OK"}]);
             let start = Extension(RequestStarted(Instant::now()));
@@ -2703,46 +3941,70 @@ mod tests {
     async fn probe_tracks_real_handler_phases_and_validates_the_stream() {
         let (notify, mut connections) = tokio::sync::mpsc::unbounded_channel();
         let app = Router::new()
-            .route(gateway::CATALOG_PATH, post(|| async {
-                axum::Json(json!({"config_info_list":[{
-                    "config_name":"test-model",
-                    "model_detail_list":[{"model_name":"test__max"}]
-                }]}))
-            }))
-            .route(gateway::CHAT_PATH, post(move |axum::Json(body): axum::Json<Value>| async move {
-                assert_eq!(body["config_name"], "test-model");
-                assert_eq!(body["max_tokens"], 64);
-                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-                notify.send(tx).unwrap();
-                sse_response(rx)
-            }));
+            .route(
+                gateway::CATALOG_PATH,
+                post(|| async {
+                    axum::Json(json!({"config_info_list":[{
+                        "config_name":"test-model",
+                        "model_detail_list":[{"model_name":"test__max"}]
+                    }]}))
+                }),
+            )
+            .route(
+                gateway::CHAT_PATH,
+                post(move |axum::Json(body): axum::Json<Value>| async move {
+                    assert_eq!(body["config_name"], "test-model");
+                    assert_eq!(body["max_tokens"], 64);
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    notify.send(tx).unwrap();
+                    sse_response(rx)
+                }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let gw = Arc::new(test_gateway(format!("http://{addr}")));
         let activity = Activity::default();
-        let state = RelayState::new("local-test".into(),
-            Catalog::new(gw, Arc::new(CredentialStore::test_store())), None, None, activity.clone());
+        let state = RelayState::new(
+            "local-test".into(),
+            Catalog::new(gw, Arc::new(CredentialStore::test_store())),
+            None,
+            None,
+            activity.clone(),
+        );
         let probe = tokio::spawn(async move { probe_model(state, "test-model[1m]（Trae）").await });
-        let tx = tokio::time::timeout(Duration::from_secs(3), connections.recv()).await.unwrap().unwrap();
+        let tx = tokio::time::timeout(Duration::from_secs(3), connections.recv())
+            .await
+            .unwrap()
+            .unwrap();
         let waiting = json!(activity.snapshot(None).await);
         assert_eq!(waiting["requests"][0]["model"], "test-model");
         assert_eq!(waiting["requests"][0]["streaming"], false);
-        tx.send(Ok(b"event: output\ndata: {\"reasoning_content\":\"... \"}\n\n".to_vec())).unwrap();
+        tx.send(Ok(
+            b"event: output\ndata: {\"reasoning_content\":\"... \"}\n\n".to_vec(),
+        ))
+        .unwrap();
         let update = activity.snapshot(waiting["revision"].as_u64());
-        let output = tokio::time::timeout(Duration::from_secs(2), update).await.unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(2), update)
+            .await
+            .unwrap();
         assert_eq!(json!(output)["requests"][0]["streaming"], true);
         tx.send(Ok(concat!(
             "event: output\ndata: {\"response\":\"OK\"}\n\n",
             "event: token_usage\ndata: {\"prompt_tokens\":12,\"completion_tokens\":2}\n\n",
             "event: done\ndata: {\"finish_reason\":\"stop\"}\n\n",
-        ).as_bytes().to_vec())).unwrap();
+        )
+        .as_bytes()
+        .to_vec()))
+            .unwrap();
         drop(tx);
         let stats = json!(probe.await.unwrap().unwrap());
         assert_eq!(stats["inputTokens"], 12);
         assert_eq!(stats["outputTokens"], 2);
         assert!(stats["firstTextMs"].is_number());
-        let id = json!(activity.history.list("trae"))[0]["id"].as_u64().unwrap();
+        let id = json!(activity.history.list("trae"))[0]["id"]
+            .as_u64()
+            .unwrap();
         let detail = json!(activity.history.detail("trae", id));
         assert_eq!(detail["input"], 12);
         assert_eq!(detail["fragments"], 1);
@@ -2756,12 +4018,17 @@ mod tests {
     #[tokio::test]
     async fn dropped_client_and_rejected_request_both_clear_activity() {
         let state = isolated_relay(None);
-        assert!(probe_model(state.clone(), "test（WorkBuddy）").await.is_err());
+        assert!(probe_model(state.clone(), "test（WorkBuddy）")
+            .await
+            .is_err());
         let idle = json!(state.activity.snapshot(None).await);
         assert_eq!(idle["requests"], json!([]));
         assert_eq!(idle["revision"], 2);
         assert_eq!(idle["stats"]["workbuddy"]["failed"], 1);
-        assert!(idle["stats"]["workbuddy"]["error"].as_str().unwrap().contains("凭据"));
+        assert!(idle["stats"]["workbuddy"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("凭据"));
         let pending = state.activity.begin("trae", "test");
         let started = json!(state.activity.snapshot(None).await);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2771,41 +4038,79 @@ mod tests {
         });
         drop(sse_response(rx));
         let update = state.activity.snapshot(started["revision"].as_u64());
-        let cleared = tokio::time::timeout(Duration::from_secs(1), update).await.unwrap();
+        let cleared = tokio::time::timeout(Duration::from_secs(1), update)
+            .await
+            .unwrap();
         assert_eq!(json!(cleared)["requests"], json!([]));
-        assert!(json!(state.activity.history.list("trae"))[0]["error"].as_str().unwrap().contains("取消"));
+        assert!(json!(state.activity.history.list("trae"))[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("取消"));
     }
 
     #[tokio::test]
     async fn provider_switches_apply_without_restarting_the_relay() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target").join(format!("wb-switch-{}", uuid::Uuid::new_v4()));
+            .join("target")
+            .join(format!("wb-switch-{}", uuid::Uuid::new_v4()));
         let config = Arc::new(crate::relay::config::ConfigStore::load(&dir));
         let app = router(isolated_relay(Some(config.clone())));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let post = |path: &str| client.post(format!("http://{address}{path}"))
-            .header("x-api-key", "local-test");
+        let post = |path: &str| {
+            client
+                .post(format!("http://{address}{path}"))
+                .header("x-api-key", "local-test")
+        };
         for enabled in [false, true, false] {
-            config.update(|cfg| {
-                for p in &mut cfg.providers {
-                    p.enabled = p.id == "workbuddy" && enabled;
+            config
+                .update(|cfg| {
+                    for p in &mut cfg.providers {
+                        p.enabled = p.id == "workbuddy" && enabled;
+                    }
+                })
+                .await
+                .unwrap();
+            let count = post("/v1/messages/count_tokens")
+                .json(&json!({"model":"test（WorkBuddy）"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                count.status(),
+                if enabled {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
                 }
-            }).await.unwrap();
-            let count = post("/v1/messages/count_tokens").json(&json!({"model":"test（WorkBuddy）"})).send().await.unwrap();
-            assert_eq!(count.status(), if enabled { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE });
+            );
             for path in ["/v1/messages", "/v1/chat/completions", "/v1/v1/messages"] {
-                let response = post(path).json(&json!({
-                    "model":"test（WorkBuddy）", "messages":[{"role":"user","content":"test"}]
-                })).send().await.unwrap();
+                let response = post(path)
+                    .json(&json!({
+                        "model":"test（WorkBuddy）", "messages":[{"role":"user","content":"test"}]
+                    }))
+                    .send()
+                    .await
+                    .unwrap();
                 // When enabled the isolated adapter has no credentials, so
                 // it rejects locally without sending a request to either host.
-                assert_eq!(response.status(), if enabled { StatusCode::BAD_GATEWAY } else { StatusCode::SERVICE_UNAVAILABLE });
+                assert_eq!(
+                    response.status(),
+                    if enabled {
+                        StatusCode::BAD_GATEWAY
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                );
                 assert!(response.text().await.unwrap().contains("WorkBuddy"));
             }
-            let trae = post("/v1/messages").json(&json!({"model":"test"})).send().await.unwrap();
+            let trae = post("/v1/messages")
+                .json(&json!({"model":"test"}))
+                .send()
+                .await
+                .unwrap();
             assert_eq!(trae.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert!(trae.text().await.unwrap().contains("Trae"));
         }
@@ -2842,12 +4147,16 @@ mod tests {
         let mut streamer = AnthropicStreamer::new(tx);
         let mut reader = gateway::SseReader::new();
         let mut next = || reader.push(&rx.try_recv().unwrap().unwrap()).pop().unwrap();
-        let call = |function| StreamEvent::ToolCalls(convert::tool_fragments(&json!([
-            {"index": 0, "function": function}
-        ])));
-        streamer.on_event(StreamEvent::ToolCalls(convert::tool_fragments(&json!([
-            {"index": 0, "id": "call_original", "function": {"arguments": "{\"x\":"}}
-        ])))).unwrap();
+        let call = |function| {
+            StreamEvent::ToolCalls(convert::tool_fragments(&json!([
+                {"index": 0, "function": function}
+            ])))
+        };
+        streamer
+            .on_event(StreamEvent::ToolCalls(convert::tool_fragments(&json!([
+                {"index": 0, "id": "call_original", "function": {"arguments": "{\"x\":"}}
+            ]))))
+            .unwrap();
         streamer.on_event(call(json!({"name": "example"}))).unwrap();
         let start = next();
         assert_eq!(start.data["content_block"]["id"], "call_original");
@@ -2871,33 +4180,48 @@ mod tests {
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut state = isolated_relay(None);
-        state.workbuddy = Some(Arc::new(WorkBuddy::loopback_for_test(listener.local_addr().unwrap())));
+        state.workbuddy = Some(Arc::new(WorkBuddy::loopback_for_test(
+            listener.local_addr().unwrap(),
+        )));
         let task = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
         let mut headers = HeaderMap::new();
         headers.insert("x-api-key", "local-test".parse().unwrap());
         for (index, stream) in [true, false].into_iter().enumerate() {
             let raw = json!({"model":"shared（WorkBuddy）","stream":stream,"messages":[{"role":"user","content":"test"}]});
-            let response = openai_handler(State(state.clone()), Extension(RequestStarted(Instant::now())),
-                Uri::from_static("/v1/chat/completions"), headers.clone(), raw.to_string().into()).await;
+            let response = openai_handler(
+                State(state.clone()),
+                Extension(RequestStarted(Instant::now())),
+                Uri::from_static("/v1/chat/completions"),
+                headers.clone(),
+                raw.to_string().into(),
+            )
+            .await;
             assert_eq!(response.status(), StatusCode::OK);
-            let body = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
             assert!(std::str::from_utf8(&body).unwrap().contains("ok"));
             let snapshot = json!(state.activity.snapshot(None).await);
             assert!(snapshot["stats"].get("trae").is_none());
             let stats = &snapshot["stats"]["workbuddy"];
             assert_eq!(stats["success"], index + 1);
             assert_eq!(stats["last"]["tokens"], 19);
-            let detail = json!(state.activity.history.detail("workbuddy",stats["last"]["id"].as_u64().unwrap()));
+            let detail = json!(state
+                .activity
+                .history
+                .detail("workbuddy", stats["last"]["id"].as_u64().unwrap()));
             assert_eq!(detail["stream"], stream);
-            assert_eq!(detail["row"]["tokens"],19);
+            assert_eq!(detail["row"]["tokens"], 19);
             assert_eq!(detail["input"], 50);
             assert_eq!(detail["cache_read"], 40);
             assert_eq!(detail["cache_write"], 2);
             assert_eq!(detail["credit"], 0.51);
             assert!(!std::str::from_utf8(&body).unwrap().contains("credit"));
-            assert!(std::str::from_utf8(&body).unwrap().contains(r#""cached_tokens":40"#));
-            assert_eq!(detail["parts"][1]["text"],"ok");
-            assert!(detail["upstream"].as_u64().unwrap()>0);
+            assert!(std::str::from_utf8(&body)
+                .unwrap()
+                .contains(r#""cached_tokens":40"#));
+            assert_eq!(detail["parts"][1]["text"], "ok");
+            assert!(detail["upstream"].as_u64().unwrap() > 0);
             assert_eq!(stats["last"]["estimated"], false);
             assert!(stats["last"]["first_ms"].is_number());
         }
@@ -2929,7 +4253,10 @@ mod tests {
         assert_eq!(events.last().unwrap().event, "message_stop");
         let delta = &events[events.len() - 2];
         assert_eq!(delta.event, "message_delta");
-        assert_eq!(delta.data["usage"], json!({"input_tokens": 448566, "output_tokens": 1143}));
+        assert_eq!(
+            delta.data["usage"],
+            json!({"input_tokens": 448566, "output_tokens": 1143})
+        );
     }
 
     #[tokio::test]
@@ -2942,7 +4269,9 @@ mod tests {
         let body = reqwest::Body::wrap_stream(futures_util::stream::iter(chunks));
         let response = axum::http::Response::new(body).into();
         let mut result = StreamResult::new();
-        collect_openai_stream(response, &mut result, |_| Ok(())).await.unwrap();
+        collect_openai_stream(response, &mut result, |_| Ok(()))
+            .await
+            .unwrap();
         assert_eq!(result.text_parts, ["你好🌏"]);
         assert_eq!(result.usage.get("prompt_tokens"), Some(&json!(123)));
     }
@@ -2956,7 +4285,9 @@ mod tests {
         );
         let response = axum::http::Response::new(wire).into();
         let mut result = StreamResult::new();
-        collect_stream(response, &mut result, |_| Ok(())).await.unwrap();
+        collect_stream(response, &mut result, |_| Ok(()))
+            .await
+            .unwrap();
         assert_eq!(result.text_parts, ["你好"]);
         assert_eq!(result.usage.get("prompt_tokens"), Some(&json!(448566)));
         assert_eq!(result.raw_finish.as_deref(), Some("stop"));
@@ -2968,26 +4299,29 @@ mod tests {
         let body = sse_response(rx).into_body();
         tx.send(Ok(b"data: [DONE]\n\n".to_vec())).unwrap();
         drop(tx);
-        let bytes = tokio::time::timeout(
-            Duration::from_millis(500),
-            axum::body::to_bytes(body, 1024),
-        )
-        .await
-        .expect("heartbeat held the response open")
-        .unwrap();
+        let bytes =
+            tokio::time::timeout(Duration::from_millis(500), axum::body::to_bytes(body, 1024))
+                .await
+                .expect("heartbeat held the response open")
+                .unwrap();
         assert_eq!(bytes.as_ref(), b"data: [DONE]\n\n");
     }
 
     #[tokio::test]
     async fn workbuddy_credit_preserves_zero_and_does_not_sum_snapshots() {
-        for (usage, expected) in [("{}", None), (r#"{"credit":0}"#, Some(0.0)),
-            (r#"{"credit":0.23}"#, Some(0.23))] {
+        for (usage, expected) in [
+            ("{}", None),
+            (r#"{"credit":0}"#, Some(0.0)),
+            (r#"{"credit":0.23}"#, Some(0.23)),
+        ] {
             let frame = format!("data: {{\"choices\":[],\"usage\":{usage}}}\n\n");
             let response = axum::http::Response::new(format!(
                 "data: {{\"choices\":[{{\"delta\":{{\"content\":\"ok\"}}}}]}}\n\n{frame}{frame}data: [DONE]\n\n"
             )).into();
             let mut result = StreamResult::new();
-            collect_openai_stream(response, &mut result, |_| Ok(())).await.unwrap();
+            collect_openai_stream(response, &mut result, |_| Ok(()))
+                .await
+                .unwrap();
             assert_eq!(result.credit, expected);
         }
     }
@@ -3000,7 +4334,9 @@ mod tests {
             "\n\ndata: [DONE]\n\n",
         )).into();
         let mut result = StreamResult::new();
-        collect_openai_stream(response, &mut result, |_| Ok(())).await.unwrap();
+        collect_openai_stream(response, &mut result, |_| Ok(()))
+            .await
+            .unwrap();
         assert_eq!(result.usage["prompt_tokens"], 6538);
         assert_eq!(result.usage["prompt_tokens_details"]["cached_tokens"], 6400);
         let expected = json!({"input_tokens":138,"output_tokens":3,
@@ -3017,10 +4353,15 @@ mod tests {
             "event: done\ndata: {\"finish_reason\":\"stop\"}\n\n"
         )).into();
         let mut result = StreamResult::new();
-        collect_stream(response, &mut result, |_| Ok(())).await.unwrap();
+        collect_stream(response, &mut result, |_| Ok(()))
+            .await
+            .unwrap();
         assert_eq!(result.cache_counts(), (Some(70), Some(20)));
-        assert_eq!(result.anthropic_delta_usage(), json!({"input_tokens":10,"output_tokens":0,
-            "cache_read_input_tokens":70,"cache_creation_input_tokens":20}));
+        assert_eq!(
+            result.anthropic_delta_usage(),
+            json!({"input_tokens":10,"output_tokens":0,
+            "cache_read_input_tokens":70,"cache_creation_input_tokens":20})
+        );
     }
 
     #[test]
@@ -3031,7 +4372,10 @@ mod tests {
         result.merge_usage(&json!({"prompt_cache_hit_tokens":0}));
         assert_eq!(result.cache_counts(), (Some(0), None));
         result.merge_usage(&json!({"prompt_cache_hit_tokens":8,"cache_creation_input_tokens":5}));
-        assert_eq!(result.anthropic_delta_usage(), json!({"input_tokens":10,"output_tokens":0}));
+        assert_eq!(
+            result.anthropic_delta_usage(),
+            json!({"input_tokens":10,"output_tokens":0})
+        );
     }
 
     #[test]
@@ -3264,7 +4608,11 @@ mod tests {
         let mut cjk = 0usize;
         let mut other = 0usize;
         for ch in zh.chars() {
-            if is_cjk(ch) { cjk += 1 } else { other += 1 }
+            if is_cjk(ch) {
+                cjk += 1
+            } else {
+                other += 1
+            }
         }
         assert!(cjk > other, "the sample must be mostly CJK");
         assert!(is_cjk('，'), "CJK punctuation counts as CJK");
@@ -3276,7 +4624,12 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn workbuddy_rate_limit_switches_backup_and_retries_once() {
-        use axum::{http::StatusCode, response::IntoResponse, routing::{get, post}, Router, Json};
+        use axum::{
+            http::StatusCode,
+            response::IntoResponse,
+            routing::{get, post},
+            Json, Router,
+        };
         use std::sync::Mutex as StdMutex;
         let seen = Arc::new(StdMutex::new(Vec::<String>::new()));
         let recorder = seen.clone();
@@ -3306,7 +4659,7 @@ mod tests {
                         )
                             .into_response();
                     }
-                    (StatusCode::OK, "data: done\n\n").into_response()
+                    (StatusCode::OK, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n").into_response()
                 }
             }));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -3354,6 +4707,7 @@ mod tests {
             gateway: base_gateway,
             store,
             workbuddy: Some(wb.clone()),
+            membership: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         };
         let body = json!({
             "model": "deepseek-v4.1-flash",
@@ -3361,9 +4715,18 @@ mod tests {
             "stream": true
         });
         let result = send_workbuddy_with_failover(&state, &wb, &body, "deepseek-v4.1-flash").await;
-        assert!(result.is_ok(), "retry on backup account should succeed: {:?}", result.err());
+        assert!(
+            result.is_ok(),
+            "retry on backup account should succeed: {:?}",
+            result.err()
+        );
         let seen = seen.lock().unwrap().clone();
-        assert_eq!(seen, vec!["Bearer token-a", "Bearer token-b"]);
+        assert_eq!(seen.first().map(String::as_str), Some("Bearer token-a"));
+        assert!(seen.len() >= 3, "probe + retry on backup: {seen:?}");
+        assert!(
+            seen[1..].iter().all(|token| token == "Bearer token-b"),
+            "{seen:?}"
+        );
         assert_eq!(wb.active_uid().await.as_deref(), Some("b"));
         assert!(wb.has_active_limit("a", Some("deepseek-v4.1-flash")).await);
         let snapshot = json!(state.activity.snapshot(None).await);
@@ -3374,7 +4737,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn trae_rate_limit_switches_backup_and_retries_once() {
-        use axum::{http::StatusCode, response::IntoResponse, routing::post, Router, Json};
+        use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
         use std::sync::Mutex as StdMutex;
         let seen = Arc::new(StdMutex::new(Vec::<String>::new()));
         let recorder = seen.clone();
@@ -3384,6 +4747,14 @@ mod tests {
         let app = Router::new()
             .route("/trae/api/v2/pay/ide_user_ent_usage", post(|| async {
                 Json(json!({"balance_summary":[{"total_balance":5}]}))
+            }))
+            .route("/api/ide/v1/get_detail_param", post(|| async {
+                Json(json!({"config_info_list":[{
+                    "config_name":"deepseek-v4.1-flash","config_source":1,
+                    "display_config":{"display_name":"DeepSeek-V4.1-Flash"},
+                    "display_contact_config":"{\"consumption_rate\":{\"enable\":true,\"data\":{\"rate\":0.06}}}",
+                    "model_detail_list":[{"model_name":"deepseek-v4.1-flash__max"}]
+                }]}))
             }))
             .route("/api/ide/v2/llm_raw_chat", post(move |headers: axum::http::HeaderMap| {
                 let recorder = recorder.clone();
@@ -3401,7 +4772,7 @@ mod tests {
                         )
                             .into_response();
                     }
-                    (StatusCode::OK, "data: done\n\n").into_response()
+                    (StatusCode::OK, "event: output\ndata: {\"response\":\"ok\"}\n\nevent: done\ndata: {\"finish_reason\":\"stop\"}\n\n").into_response()
                 }
             }));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -3416,7 +4787,12 @@ mod tests {
                  "credential":{"token":"token-b","user_id":"uid-b","refresh_token":"rt-b","client_id":"test","exchange_host":base}}
             ]
         });
-        super::super::wb_session::save_json(&dir.path().join("trae-cloud-accounts.json"), &cloud, false).unwrap();
+        super::super::wb_session::save_json(
+            &dir.path().join("trae-cloud-accounts.json"),
+            &cloud,
+            false,
+        )
+        .unwrap();
         let store = Arc::new(CredentialStore::with_config_dir(dir.path()));
         let config = Arc::new(crate::relay::config::ConfigStore::load(dir.path()));
         config
@@ -3437,6 +4813,7 @@ mod tests {
             gateway,
             store: store.clone(),
             workbuddy: None,
+            membership: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         };
         let cred = store.get().await.unwrap();
         let result = send_trae_with_failover(
@@ -3446,10 +4823,21 @@ mod tests {
             cred,
         )
         .await;
-        assert!(result.is_ok(), "retry on backup account should succeed: {:?}", result.err());
-        assert_eq!(seen.lock().unwrap().clone(), vec!["uid-a", "uid-b"]);
+        assert!(
+            result.is_ok(),
+            "retry on backup account should succeed: {:?}",
+            result.err()
+        );
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.first().map(String::as_str), Some("uid-a"));
+        assert!(seen.len() >= 3, "probe + retry on backup: {seen:?}");
+        assert!(seen[1..].iter().all(|uid| uid == "uid-b"), "{seen:?}");
         assert_eq!(store.active_uid().await.as_deref(), Some("uid-b"));
-        assert!(store.has_active_limit("uid-a", Some("deepseek-v4.1-flash")).await);
+        assert!(
+            store
+                .has_active_limit("uid-a", Some("deepseek-v4.1-flash"))
+                .await
+        );
         let snapshot = json!(state.activity.snapshot(None).await);
         assert_eq!(snapshot["stats"]["trae"]["switches"], 1);
         server.abort();
@@ -3458,8 +4846,8 @@ mod tests {
     /// The two scripts must not collapse to the same divisor.
     #[test]
     fn estimate_differs_by_script_for_equal_lengths() {
-        let zh: String = "汉字".repeat(50);          // 100 chars
-        let en: String = "ab".repeat(50);            // 100 chars
+        let zh: String = "汉字".repeat(50); // 100 chars
+        let en: String = "ab".repeat(50); // 100 chars
         let zh_cjk = zh.chars().filter(|c| is_cjk(*c)).count();
         let en_cjk = en.chars().filter(|c| is_cjk(*c)).count();
         let zh_tokens = zh_cjk as f64 / 1.8 + (100 - zh_cjk) as f64 / 4.7;
@@ -3468,5 +4856,177 @@ mod tests {
             zh_tokens > en_tokens * 1.5,
             "CJK must cost clearly more per character: {zh_tokens} vs {en_tokens}"
         );
+    }
+    #[test]
+    fn native_v5_usage_reports_real_counts_and_keeps_unknown_cache_fields_unset() {
+        let mut result = StreamResult::new();
+        result.merge_v5_usage(&json!({
+            "prompt_tokens": 1200, "completion_tokens": 16, "total_tokens": 1216,
+            "reasoning_tokens": 12, "magpie_cache_unknown": true
+        }));
+        assert_eq!(result.usage["prompt_tokens"], 1200);
+        assert_eq!(result.usage["completion_tokens"], 16);
+        assert_eq!(
+            result.usage["completion_tokens_details"]["reasoning_tokens"],
+            12
+        );
+        assert_eq!(result.cache_counts().0, None);
+        assert_eq!(result.cache_counts().1, None);
+        assert_eq!(result.credit, None);
+        assert_eq!(result.usage["magpie_cache_unknown"], true);
+        let anthropic = result.anthropic_delta_usage();
+        assert_eq!(anthropic["input_tokens"], 1200);
+        assert_eq!(anthropic["output_tokens"], 16);
+        assert!(anthropic.get("cache_read_input_tokens").is_none());
+        // A later real native report replaces the unknown marker.
+        result.merge_v5_usage(&json!({
+            "prompt_tokens": 1200, "completion_tokens": 18, "cache_read_input_tokens": 1150,
+            "cache_creation_input_tokens": 40
+        }));
+        assert_eq!(result.cache_counts(), (Some(1150), Some(40)));
+        assert!(result.usage.get("magpie_cache_unknown").is_none());
+        let anthropic = result.anthropic_delta_usage();
+        assert_eq!(anthropic["input_tokens"], 10);
+        assert_eq!(anthropic["cache_read_input_tokens"], 1150);
+        assert_eq!(anthropic["cache_creation_input_tokens"], 40);
+        assert_eq!(anthropic["output_tokens"], 18);
+    }
+
+    #[test]
+    fn native_affinity_is_per_session_and_does_not_change_when_other_session_remembers() {
+        let affinity = NativeAffinity::default();
+        assert_eq!(affinity.get("session-a"), None);
+        affinity.remember("session-a", "uid-one");
+        affinity.remember("session-b", "uid-two");
+        assert_eq!(affinity.get("session-a").as_deref(), Some("uid-one"));
+        assert_eq!(affinity.get("session-b").as_deref(), Some("uid-two"));
+        affinity.remember("session-a", "uid-two-after-failover");
+        assert_eq!(
+            affinity.get("session-a").as_deref(),
+            Some("uid-two-after-failover")
+        );
+        assert_eq!(affinity.get("session-c"), None);
+        affinity.remember("session-a", "");
+        assert_eq!(
+            affinity.get("session-a").as_deref(),
+            Some("uid-two-after-failover")
+        );
+    }
+    #[test]
+    fn native_billing_credits_prefer_source_precision_and_zero_cache_is_measured() {
+        let gateway = test_gateway("http://127.0.0.1:9".into());
+        let _ = gateway;
+        let bill = gateway::SettledUsage {
+            credits: Some(0.05280),
+            credits_float: Some(0.05),
+            credits_by_source: [("trae".to_string(), json!(0.05280))].into_iter().collect(),
+            cache_read: Some(0),
+            cache_write: Some(0),
+            input_tokens: Some(2683),
+            output_tokens: Some(18),
+            source: "f59cada746d8d0fc389763df".into(),
+        };
+        let mut result = StreamResult::new();
+        result.merge_v5_usage(&json!({"prompt_tokens":2683,"completion_tokens":18,"total_tokens":2701,"magpie_cache_unknown":true}));
+        assert_eq!(result.cache_counts().0, None);
+        result.apply_native_settlement(&bill);
+        assert_eq!(result.credit, Some(0.05280));
+        assert_eq!(result.cache_counts(), (Some(0), Some(0)));
+        result.merge_v5_usage(&json!({"prompt_tokens":2683,"completion_tokens":18,"total_tokens":2701,"reasoning_tokens":16,"magpie_cache_unknown":true}));
+        assert!(
+            result.usage.get("magpie_cache_unknown").is_none(),
+            "bill has explicit measured cache counters, should replace unknown"
+        );
+        let out = result.outgoing_usage().unwrap();
+        assert_eq!(out["credit"], 0.05280);
+        assert_eq!(out["credits_float"], 0.05);
+        assert_eq!(out["credits_by_source"]["trae"], 0.05280);
+        assert_eq!(out["prompt_tokens_details"]["cached_tokens"], 0);
+        assert_eq!(out["cache_read_input_tokens"], 0);
+        assert_eq!(out["credit_source"], "trae_native_billing");
+        // Without a settled bill, no credits are invented.
+        let mut pending = StreamResult::new();
+        pending.merge_v5_usage(
+            &json!({"prompt_tokens":100,"completion_tokens":5,"magpie_cache_unknown":true}),
+        );
+        let out = pending.outgoing_usage().unwrap();
+        assert!(out.get("credit").is_none());
+        assert_eq!(out["magpie_cache_unknown"], true);
+        assert!(out.get("credit_source").is_none());
+    }
+
+    #[test]
+    fn native_billing_rejects_stale_foreign_empty_and_error_envelopes() {
+        use gateway::{parse_billing_payload, BillingOutcome};
+        let real = r#"{"user_usage_group_by_session":{"amount_float":0.05,"credits_float":0.05,"extra_info":{"cache_read_token":0,"cache_write_token":0,"input_token":2683,"output_token":18},"session_id":"turn-expected","usage_group_details":[{"credits_by_source":{"trae":"0.05280"},"amount_float":0.05}],"user_input_preview":"private prompt"}}"#;
+        let bill = parse_billing_payload(real).unwrap().unwrap();
+        assert_eq!(bill.credits, Some(0.0528));
+        assert_eq!(bill.credits_float, Some(0.05));
+        assert_eq!(bill.cache_read, Some(0));
+        assert_eq!(bill.cache_write, Some(0));
+        assert_eq!(bill.input_tokens, Some(2683));
+        assert_eq!(bill.output_tokens, Some(18));
+        assert_eq!(bill.source, "turn-expected");
+        assert!(!format!("{bill:?}").contains("private prompt"));
+        let empty = r#"{"user_usage_group_by_session":{"credits_float":0,"extra_info":{"cache_read_token":0,"input_token":0,"output_token":0},"session_id":""}}"#;
+        assert!(parse_billing_payload(empty).unwrap().is_none());
+        assert!(parse_billing_payload(r#"{"code":4011,"message":"denied"}"#).is_err());
+        assert!(parse_billing_payload("not JSON").is_err());
+        let wrapped = r#"{"code":0,"data":{"user_usage_group_by_session":{"credits_float":"0.07","session_id":"turn-expected","extra_info":{"cache_read_token":"123","input_token":500,"output_token":8}}}}"#;
+        let b = parse_billing_payload(wrapped).unwrap().unwrap();
+        assert_eq!(b.credits, Some(0.07));
+        assert_eq!(b.cache_read, Some(123));
+        let _ = BillingOutcome::Pending;
+    }
+
+    #[test]
+    fn native_affinity_never_offers_unknown_credit_keys_from_reconciliation() {
+        let result = StreamResult::new();
+        assert!(result.outgoing_usage().is_none());
+        let mut r = StreamResult::new();
+        r.merge_v5_usage(&json!({"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}));
+        let u = r.outgoing_usage().unwrap();
+        assert_eq!(u["prompt_tokens"], 10);
+        assert!(u.get("credit").is_none());
+        assert!(u.get("magpie_cache_unknown").is_none());
+    }
+    #[test]
+    fn native_billing_anthropic_usage_splits_cache_and_exposes_settled_credits() {
+        let bill = gateway::SettledUsage {
+            credits: Some(0.0736),
+            credits_float: Some(0.07),
+            credits_by_source: [("trae".to_string(), json!(0.0736))].into_iter().collect(),
+            cache_read: Some(11840),
+            cache_write: Some(0),
+            input_tokens: Some(12193),
+            output_tokens: Some(24),
+            source: "dba26504da4afc2113efe769".into(),
+        };
+        let mut result = StreamResult::new();
+        result.merge_v5_usage(&json!({"prompt_tokens":12193,"completion_tokens":24,"reasoning_tokens":12,"magpie_cache_unknown":true}));
+        result.apply_native_settlement(&bill);
+        result.merge_v5_usage(&json!({"prompt_tokens":12193,"completion_tokens":24,"reasoning_tokens":12,"cache_read_input_tokens":11840,"magpie_cache_unknown":true}));
+        let usage = result.anthropic_delta_usage();
+        assert_eq!(usage["input_tokens"], 353);
+        assert_eq!(usage["cache_read_input_tokens"], 11840);
+        assert_eq!(usage["cache_creation_input_tokens"], 0);
+        assert_eq!(usage["output_tokens"], 24);
+        assert!(
+            usage.get("credit").is_none(),
+            "pure Anthropic loader usage should stay unchanged"
+        );
+        let model_usage = result.outgoing_anthropic_usage();
+        assert_eq!(model_usage["credit"], 0.0736);
+        assert_eq!(model_usage["credits_float"], 0.07);
+        assert_eq!(model_usage["credits_by_source"]["trae"], 0.0736);
+        assert_eq!(model_usage["input_tokens"], 353);
+        assert_eq!(model_usage["cache_read_input_tokens"], 11840);
+        // History must reflect settled values if recorded before bills settle.
+        let record = result.cache_counts();
+        assert_eq!(record, (Some(11840), Some(0)));
+        let out = result.outgoing_usage().unwrap();
+        assert_eq!(out["credit"], 0.0736);
+        assert_eq!(out["credit_source"], "trae_native_billing");
+        assert!(out.get("magpie_cache_unknown").is_none());
     }
 }

@@ -1,15 +1,20 @@
 //! Trae CN IDE gateway client: model catalog plus the raw chat SSE stream.
 
 use std::io::Write;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use flate2::{write::GzEncoder, Compression};
 use futures_util::StreamExt;
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 
+use super::agent_native;
+use super::agent_v5;
 use super::auth;
 use super::effort::Effort;
+use super::ApiError;
 
 pub const DEFAULT_GATEWAY: &str = "https://trae-api-cn.mchost.guru";
 /// Commercial host: entitlements, credits and the daily check-in.
@@ -43,6 +48,11 @@ pub struct GatewayConfig {
     pub machine_id: String,
     pub lscbd_aid: String,
     pub context_profile: ContextProfile,
+    /// Native SOLO task channel. Defaults to the billing host from the
+    /// installed client's product config. `TRAE_NATIVE_GATEWAY` overrides it;
+    /// `TRAE_NATIVE_CHANNEL=raw` keeps the old Raw Chat transport.
+    pub native_task_url: Option<String>,
+    pub native_enabled: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,14 +102,49 @@ impl GatewayConfig {
             } else {
                 ContextProfile::Max
             },
+            native_task_url: std::env::var("TRAE_NATIVE_GATEWAY")
+                .ok()
+                .map(|v| v.trim().trim_end_matches('/').to_string())
+                .filter(|v| !v.is_empty())
+                .or_else(|| {
+                    #[cfg(test)]
+                    {
+                        let test_probe = std::env::var("TRAE_GATEWAY_TEST_NATIVE").ok();
+                        if test_probe.is_some() {
+                            None
+                        } else {
+                            Some(agent_native::DEFAULT_NATIVE_GATEWAY.into())
+                        }
+                    }
+                    #[cfg(not(test))]
+                    {
+                        Some(agent_native::DEFAULT_NATIVE_GATEWAY.into())
+                    }
+                }),
+            native_enabled: !matches!(
+                std::env::var("TRAE_NATIVE_CHANNEL")
+                    .ok()
+                    .as_deref()
+                    .map(str::trim),
+                Some("raw") | Some("0") | Some("off") | Some("false")
+            ),
         }
     }
 
-    fn headers(&self, token: &str, user_id: &str, function: &str, accept: &str) -> Vec<(String, String)> {
+    fn headers(
+        &self,
+        token: &str,
+        user_id: &str,
+        function: &str,
+        accept: &str,
+    ) -> Vec<(String, String)> {
         let mut h = vec![
             ("Content-Type".to_string(), "application/json".to_string()),
             ("Accept".to_string(), accept.to_string()),
-            ("Authorization".to_string(), format!("Cloud-IDE-JWT {token}")),
+            (
+                "Authorization".to_string(),
+                format!("Cloud-IDE-JWT {token}"),
+            ),
             ("X-Cloudide-Token".to_string(), token.to_string()),
             ("x-ide-token".to_string(), token.to_string()),
             ("x-uid".to_string(), user_id.to_string()),
@@ -108,7 +153,10 @@ impl GatewayConfig {
             ("x-machine-id".to_string(), self.machine_id.clone()),
             ("x-request-id".to_string(), uuid::Uuid::new_v4().to_string()),
             ("x-ide-version".to_string(), self.ide_version.clone()),
-            ("x-ide-version-code".to_string(), self.ide_version_code.clone()),
+            (
+                "x-ide-version-code".to_string(),
+                self.ide_version_code.clone(),
+            ),
             ("x-ide-version-type".to_string(), "stable".into()),
             ("x-device-cpu".to_string(), "AMD".into()),
             ("x-device-brand".to_string(), self.device_brand.clone()),
@@ -119,7 +167,10 @@ impl GatewayConfig {
             ("Origin".to_string(), "https://solo.trae.cn".into()),
             ("Referer".to_string(), "https://solo.trae.cn/".into()),
             ("x-app-version".to_string(), "default".into()),
-            ("x-app-version-code".to_string(), self.ide_version_code.clone()),
+            (
+                "x-app-version-code".to_string(),
+                self.ide_version_code.clone(),
+            ),
             ("x-version-code".to_string(), self.ide_version_code.clone()),
             ("package-type".to_string(), "stable_cn".into()),
             ("x-lscbd-aid".to_string(), self.lscbd_aid.clone()),
@@ -128,7 +179,10 @@ impl GatewayConfig {
             ("x-plugin-channel".to_string(), "icube-ai".into()),
             ("app-version".to_string(), self.solo_version.clone()),
             ("request-traffic-type".to_string(), "prod".into()),
-            ("User-Agent".to_string(), format!("Trae/{}", self.solo_version)),
+            (
+                "User-Agent".to_string(),
+                format!("Trae/{}", self.solo_version),
+            ),
             ("X-Ide-Function".to_string(), function.to_string()),
             ("X-App-Function".to_string(), function.to_string()),
         ];
@@ -175,7 +229,11 @@ impl ChatPayload {
             let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
             gzip.write_all(&json)?;
             let compressed = gzip.finish()?;
-            Ok::<_, std::io::Error>(if compressed.len() < json_bytes { compressed } else { json })
+            Ok::<_, std::io::Error>(if compressed.len() < json_bytes {
+                compressed
+            } else {
+                json
+            })
         })
         .await
         .map_err(|e| GatewayError::Other(format!("压缩任务失败: {e}")))?
@@ -194,6 +252,622 @@ impl ChatPayload {
         }
         request
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct NativeRequest {
+    pub requested_model: String,
+    pub messages: Vec<Value>,
+    pub tools: Vec<Value>,
+    pub choice: Option<Value>,
+    pub effort: Effort,
+    pub session_seed: String,
+}
+
+/// Stable textual labels from Trae's membership enum. Used only when the
+/// numeric field is absent; a numeric `user_pay_identity` always takes priority.
+fn identity_code_from_label(label: &str) -> Option<u16> {
+    match label.trim().to_ascii_lowercase().as_str() {
+        "free" => Some(TRAE_IDENTITY_FREE),
+        "pro" => Some(TRAE_IDENTITY_PRO),
+        "pro+" | "proplus" => Some(TRAE_IDENTITY_PRO_PLUS),
+        "ultra" => Some(TRAE_IDENTITY_ULTRA),
+        "pro trial" | "trial" => Some(TRAE_IDENTITY_TRIAL),
+        "lite" => Some(TRAE_IDENTITY_LITE),
+        "express" => Some(TRAE_IDENTITY_EXPRESS),
+        _ => None,
+    }
+}
+
+/// Installed Trae CN membership enum (`Fo` in workbench): these are the
+/// values of the official `user_pay_identity` field, not guessed booleans.
+pub const TRAE_IDENTITY_FREE: u16 = 0;
+pub const TRAE_IDENTITY_PRO: u16 = 1;
+pub const TRAE_IDENTITY_PRO_PLUS: u16 = 2;
+pub const TRAE_IDENTITY_ULTRA: u16 = 3;
+pub const TRAE_IDENTITY_TRIAL: u16 = 4;
+pub const TRAE_IDENTITY_LITE: u16 = 5;
+pub const TRAE_IDENTITY_EXPRESS: u16 = 100;
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MembershipInfo {
+    /// "active", "free", "expired" or "unknown".
+    pub status: String,
+    /// Raw official product label, for example "免费", "Pro".
+    pub plan: String,
+    pub is_paid: bool,
+    pub identity: Option<u16>,
+    pub source: String,
+    /// Normalized paid tier for WorkBuddy paywall checks; not shown to clients.
+    #[serde(skip)]
+    pub tier_rank: Option<u8>,
+}
+
+impl MembershipInfo {
+    pub fn unknown() -> Self {
+        Self {
+            status: "unknown".into(),
+            plan: String::new(),
+            is_paid: false,
+            identity: None,
+            source: "catalog_only".into(),
+            tier_rank: None,
+        }
+    }
+    pub fn trae_free() -> Self {
+        Self {
+            status: "free".into(),
+            plan: "免费".into(),
+            is_paid: false,
+            identity: Some(TRAE_IDENTITY_FREE),
+            source: "trae_pay_status".into(),
+            tier_rank: None,
+        }
+    }
+    pub fn trae_identity(identity: u16, plan: Option<String>) -> Self {
+        let names = [
+            (0u16, "免费"),
+            (1, "Pro"),
+            (2, "Pro+"),
+            (3, "Ultra"),
+            (4, "Pro 试用"),
+            (5, "Lite"),
+            (100, "Express"),
+        ];
+        let plan = plan
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                names
+                    .iter()
+                    .find(|(id, _)| *id == identity)
+                    .map(|(_, s)| (*s).into())
+            })
+            .unwrap_or_else(|| format!("identity {identity}"));
+        Self {
+            status: if identity == TRAE_IDENTITY_FREE {
+                "free".into()
+            } else {
+                "active".into()
+            },
+            plan,
+            is_paid: identity != TRAE_IDENTITY_FREE,
+            identity: Some(identity),
+            source: "trae_pay_status".into(),
+            tier_rank: None,
+        }
+    }
+    pub fn wb(plan: Option<String>, is_paid: bool, status: &str) -> Self {
+        Self {
+            status: status.into(),
+            plan: plan.unwrap_or_else(|| {
+                if is_paid {
+                    "WorkBuddy 会员"
+                } else {
+                    "免费"
+                }
+                .into()
+            }),
+            is_paid,
+            identity: None,
+            source: "workbuddy_resource_summary".into(),
+            tier_rank: Some(if is_paid { 2 } else { 1 }),
+        }
+    }
+    /// Attach the normalized WorkBuddy rank derived from the official package
+    /// code: free/youth=1, Pro/standard=2, Advanced=3, Flagship=4.
+    pub fn with_wb_tier(mut self, rank: u8) -> Self {
+        self.tier_rank = Some(rank);
+        self
+    }
+}
+
+/// One settled native-turn booking, read from the account's own Trae CN
+/// commercial record keyed by the turn's `user_message_id`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelAccess {
+    pub locked: bool,
+    pub require_membership: bool,
+    pub reason: Option<String>,
+}
+
+/// Compare a Trae catalog model's allowed pay identities with the account's
+/// validated membership. Official rule: absent/empty list means unrestricted;
+/// otherwise the account identity must appear in the list. If identity is
+/// unknown, do not guess a paid requirement is active.
+pub fn model_membership(allowed_identities: &[u16], account: &MembershipInfo) -> ModelAccess {
+    let Some(identity) = account.identity else {
+        return ModelAccess {
+            locked: false,
+            require_membership: false,
+            reason: None,
+        };
+    };
+    let require_membership = !allowed_identities.is_empty()
+        && !allowed_identities
+            .iter()
+            .any(|id| *id == TRAE_IDENTITY_FREE);
+    let allowed = allowed_identities.is_empty() || allowed_identities.contains(&identity);
+    if require_membership && !allowed {
+        ModelAccess {
+            locked: true,
+            require_membership: true,
+            reason: Some(format!("需要 Trae 会员（当前：{}）", account.plan)),
+        }
+    } else {
+        ModelAccess {
+            locked: false,
+            require_membership,
+            reason: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SettledUsage {
+    /// `credits_by_source` precise total when present; else `credits_float`.
+    pub credits: Option<f64>,
+    pub credits_float: Option<f64>,
+    pub credits_by_source: Map<String, Value>,
+    pub cache_read: Option<u64>,
+    pub cache_write: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub source: String,
+}
+
+/// Result of one commercial usage lookup for a native turn.
+#[derive(Clone, Debug)]
+pub enum BillingOutcome {
+    Settled(SettledUsage),
+    /// The HTTP request succeeded but the envelope has no settlement yet.
+    Pending,
+    /// A refusal that will not become a usable record by retrying.
+    Unavailable(String),
+}
+
+#[derive(Clone)]
+pub struct NativeReceipt {
+    pub sealed: agent_native::SealedRequest,
+    pub template: Value,
+    pub continuation: agent_v5::V5Continuation,
+    pub declared: Vec<agent_v5::ToolDecl>,
+    pub model: agent_v5::V5Model,
+    pub token: String,
+    pub uid: String,
+    pub base_url: String,
+    pub request_bytes: usize,
+    pub sent_at: Instant,
+}
+
+impl std::fmt::Debug for NativeReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeReceipt")
+            .field("model", &self.model.config_name)
+            .field("function", &self.model.function)
+            .field(
+                "conversation_id",
+                &self.continuation.turn["conversation_id"],
+            )
+            .finish()
+    }
+}
+
+impl Gateway {
+    pub fn native_task_available(&self, messages: &[Value]) -> bool {
+        self.config.native_enabled
+            && self.config.native_task_url.is_some()
+            && !agent_native::contains_images(messages)
+    }
+
+    fn native_url(&self) -> &str {
+        self.config
+            .native_task_url
+            .as_deref()
+            .unwrap_or(agent_native::DEFAULT_NATIVE_GATEWAY)
+    }
+
+    fn headers_for_v5(
+        &self,
+        sealed: &agent_native::SealedRequest,
+        token: &str,
+        uid: &str,
+    ) -> Vec<(String, String)> {
+        let (device, machine) =
+            agent_native::chat_device(&self.config.device_id, &self.config.machine_id, uid);
+        agent_v5::v5_headers(token, &device, &machine, sealed)
+    }
+
+    /// Build the sealed native request for the selected account without
+    /// transmitting it. `conversation_id` is derived from the client session
+    /// lineage, so independent turns of one session stay on one native route.
+    pub fn prepare_native_v5(
+        &self,
+        request: &NativeRequest,
+        cred: &auth::Credential,
+    ) -> Result<NativeReceipt, ApiError> {
+        if !self.native_task_available(&request.messages) {
+            return Err(ApiError::bad_request("该请求不适用于 Trae 原生 v5 通道。"));
+        }
+        let (template, sealed, model, declared) = agent_v5::build_v5_request_sticky(
+            &request.requested_model,
+            &request.messages,
+            &request.tools,
+            request.choice.as_ref(),
+            request.effort,
+            &cred.user_id,
+            &request.session_seed,
+            chrono::Utc::now(),
+        )?;
+        let continuation =
+            agent_v5::V5Continuation::from_template(&template, String::new(), Vec::new());
+        Ok(NativeReceipt {
+            sealed,
+            template,
+            continuation,
+            declared,
+            model,
+            token: cred.token.clone(),
+            uid: cred.user_id.clone(),
+            base_url: self.native_url().to_string(),
+            request_bytes: 0,
+            sent_at: Instant::now(),
+        })
+    }
+
+    /// Query the settled billing for one native turn. Installed Trae CN's
+    /// AssistantBar reads `user_message_id` as `session_id`; conversation_id,
+    /// agent_run_id and context_id return empty records. Keep the body private:
+    /// `user_input_preview` can contain conversation text.
+    pub async fn native_turn_usage(
+        &self,
+        client: &reqwest::Client,
+        base_url: &str,
+        token: &str,
+        user_message_id: &str,
+    ) -> BillingOutcome {
+        use BillingOutcome::{Pending, Settled, Unavailable};
+        if user_message_id.trim().is_empty()
+            || base_url.trim().is_empty()
+            || token.trim().is_empty()
+        {
+            return Unavailable("缺少原生 user_message_id、主机或凭据。".into());
+        }
+        let url = format!(
+            "{}{}",
+            base_url.trim_end_matches('/'),
+            agent_native::NATIVE_USAGE_PATH
+        );
+        let response = client
+            .post(url)
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Cloud-IDE-JWT {token}"))
+            .timeout(Duration::from_millis(1500))
+            .json(&json!({"session_id": user_message_id}))
+            .send()
+            .await;
+        let response = match response {
+            Ok(r) => r,
+            Err(_) => return Pending,
+        };
+        let status = response.status();
+        if status.as_u16() == 429 || status.is_server_error() {
+            return Pending;
+        }
+        if !status.is_success() {
+            return Unavailable(format!("HTTP {}", status.as_u16()));
+        }
+        let text = match response.text().await {
+            Ok(t) => t,
+            Err(_) => return Pending,
+        };
+        match parse_billing_payload(&text) {
+            Ok(Some(record)) if matches_billed_turn(&record, user_message_id) => Settled(record),
+            Ok(_) => Pending,
+            Err(e) => Unavailable(e),
+        }
+    }
+
+    pub async fn stream_native_v5(
+        &self,
+        request: &NativeRequest,
+        cred: &auth::Credential,
+    ) -> Result<(reqwest::Response, ChatTiming, NativeReceipt), GatewayError> {
+        let mut receipt = self
+            .prepare_native_v5(request, cred)
+            .map_err(|e| GatewayError::Other(e.message))?;
+        let headers = self.headers_for_v5(&receipt.sealed, &cred.token, &cred.user_id);
+        let url = format!("{}{}", receipt.base_url, agent_v5::V5_PATH);
+        let bytes = receipt.sealed.body.len();
+        let sent_at = Instant::now();
+        let resp = self
+            .send_with_retry(|client| {
+                let mut r = client.post(&url);
+                for (k, v) in &headers {
+                    r = r.header(k.as_str(), v.as_str());
+                }
+                r.body(receipt.sealed.body.clone())
+            })
+            .await?;
+        let headers_at = Instant::now();
+        let status = resp.status().as_u16();
+        if status >= 400 {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(GatewayError::Http {
+                status,
+                body: text.chars().take(400).collect(),
+            });
+        }
+        receipt.request_bytes = bytes;
+        receipt.sent_at = sent_at;
+        Ok((
+            resp,
+            ChatTiming {
+                request_bytes: bytes,
+                json_bytes: bytes,
+                gzip_time: Duration::ZERO,
+                sent_at,
+                headers_at,
+            },
+            receipt,
+        ))
+    }
+
+    pub fn send_v5_continuation(
+        self: Arc<Self>,
+        token: String,
+        uid: String,
+        base_url: String,
+        sealed: agent_native::SealedRequest,
+    ) -> futures_util::future::BoxFuture<'static, Result<reqwest::Response, ApiError>> {
+        Box::pin(async move {
+            let url = format!("{}{}", base_url, agent_v5::V5_PATH);
+            let headers = self.headers_for_v5(&sealed, &token, &uid);
+            let sent = self
+                .http
+                .post(&url)
+                .headers(Self::native_headers_from(&headers))
+                .body(sealed.body);
+            let response = sent
+                .send()
+                .await
+                .map_err(|e| ApiError::upstream(format!("Trae v5 工具轮次连接失败: {e}")))?;
+            let status = response.status();
+            if !status.is_success() {
+                let text = response.text().await.unwrap_or_default();
+                return Err(ApiError::upstream(format!(
+                    "Trae v5 工具轮次 HTTP {}: {}",
+                    status.as_u16(),
+                    text.chars().take(300).collect::<String>()
+                )));
+            }
+            Ok(response)
+        })
+    }
+
+    fn native_headers_from(headers: &[(String, String)]) -> reqwest::header::HeaderMap {
+        let mut map = reqwest::header::HeaderMap::new();
+        for (k, v) in headers {
+            if let (Ok(name), Ok(value)) = (
+                reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+                reqwest::header::HeaderValue::from_str(v),
+            ) {
+                map.insert(name, value);
+            }
+        }
+        map
+    }
+}
+
+type BillingMap = Map<String, Value>;
+
+/// Parse the native `get_session_usage` response without trusting HTTP 200
+/// alone. Trae may return an empty `user_usage_group_by_session` envelope first.
+/// The bill is keyed by the native user message; text previews are ignored.
+pub(super) fn parse_billing_payload(text: &str) -> Result<Option<SettledUsage>, String> {
+    let payload: Value =
+        serde_json::from_str(text).map_err(|_| "原生账单返回非 JSON。".to_string())?;
+    let root = payload
+        .get("data")
+        .filter(|v| v.is_object())
+        .unwrap_or(&payload);
+    if let Some(code) = root.get("code").or_else(|| payload.get("code")) {
+        let ok = code.as_i64() == Some(0) || code.as_str().map(str::trim) == Some("0");
+        if !ok {
+            return Err(format!("原生账单业务码拒绝: {code}"));
+        }
+    }
+    let bill = root
+        .get("user_usage_group_by_session")
+        .or_else(|| root.get("userUsageGroupBySession"))
+        .unwrap_or(root);
+    if !bill.is_object() {
+        return Err("原生账单缺少 user_usage_group_by_session。".into());
+    }
+    // The API can use an empty/zero placeholder while billing is not written.
+    let empty = bill
+        .get("session_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .is_empty();
+    if empty {
+        return Ok(None);
+    }
+    let info = bill
+        .get("extra_info")
+        .or_else(|| bill.get("extraInfo"))
+        .unwrap_or(&Value::Null);
+    let to_num = |v: Option<&Value>| -> Option<f64> {
+        match v? {
+            Value::Number(n) => n.as_f64().filter(|n| n.is_finite()),
+            Value::String(s) => s.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
+            _ => None,
+        }
+    };
+    let credits_float = to_num(
+        bill.get("credits_float")
+            .or_else(|| bill.get("creditsFloat")),
+    );
+    // Observed Trae CN response: the precise per-source amounts sit under
+    // usage_group_details[].credits_by_source; the top-level credits_float
+    // (and amount_float) round to two decimals. Some realms put the source map
+    // at top level, so read both, but never sum both levels for the same row.
+    let mut credits_by_source: BillingMap = bill
+        .get("credits_by_source")
+        .or_else(|| bill.get("creditsBySource"))
+        .and_then(Value::as_object)
+        .map(|sources| {
+            sources
+                .iter()
+                .filter_map(|(alias, raw)| {
+                    let amount = to_num(Some(raw)).filter(|n| *n >= 0.0)?;
+                    Some((alias.clone(), json!(amount)))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if credits_by_source.is_empty() {
+        for detail in bill
+            .get("usage_group_details")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            for (alias, raw) in detail
+                .get("credits_by_source")
+                .or_else(|| detail.get("creditsBySource"))
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+            {
+                let Some(amount) = to_num(Some(raw)).filter(|n| *n >= 0.0) else {
+                    continue;
+                };
+                if let Some(existing) = credits_by_source.get_mut(alias) {
+                    if let Some(sum) = existing.as_f64() {
+                        *existing = json!(sum + amount);
+                    }
+                } else {
+                    credits_by_source.insert(alias.clone(), json!(amount));
+                }
+            }
+        }
+    }
+    let credits = if !credits_by_source.is_empty() {
+        Some(credits_by_source.values().filter_map(Value::as_f64).sum())
+    } else {
+        credits_float
+    };
+    let pick_count = |keys: &[&str]| -> Option<u64> {
+        keys.iter().find_map(|k| {
+            to_num(info.get(*k))
+                .or_else(|| info.get(*k).and_then(Value::as_u64).map(|n| n as f64))
+                .filter(|n| *n >= 0.0 && n.fract() == 0.0)
+                .map(|n| n as u64)
+        })
+    };
+    let record = SettledUsage {
+        credits: credits.filter(|n| *n >= 0.0),
+        credits_float,
+        credits_by_source,
+        cache_read: pick_count(&["cache_read_token", "cacheReadToken"]),
+        cache_write: pick_count(&["cache_write_token", "cacheWriteToken"]),
+        input_tokens: pick_count(&["input_token", "inputToken"]),
+        output_tokens: pick_count(&["output_token", "outputToken"]),
+        source: bill
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+    };
+    let any_settled = record.credits.unwrap_or(0.0) > 0.0
+        || record.cache_read.unwrap_or(0) > 0
+        || record.input_tokens.unwrap_or(0) > 0
+        || record.output_tokens.unwrap_or(0) > 0;
+    Ok(any_settled.then_some(record))
+}
+
+/// A stale or foreign billing row must never be charged to this request.
+fn matches_billed_turn(record: &SettledUsage, user_message_id: &str) -> bool {
+    record.source == user_message_id
+}
+
+/// Poll a native turn's billing by the exact `turn.user_message_id` (same key
+/// as Trae CN's UI) after the upstream turn completed. The short wait only
+/// precedes the client's final metadata frame; answer text stays incremental.
+/// Timeout or refusal leaves credit unknown, never 0 and never a guessed value.
+pub async fn settle_native_turn(
+    gateway: &Gateway,
+    base_url: &str,
+    token: &str,
+    user_message_id: &str,
+) -> Result<Option<SettledUsage>, String> {
+    if user_message_id.trim().is_empty() {
+        return Err("missing_native_user_message_id".into());
+    }
+    let started = Instant::now();
+    let deadline = Duration::from_millis(3500);
+    let delays = [150u64, 300, 550, 800, 900];
+    let mut last_reason = String::from("native_billing_pending");
+    for (i, delay) in delays.iter().enumerate() {
+        if started.elapsed() >= deadline {
+            break;
+        }
+        let outcome = gateway
+            .native_turn_usage(&gateway.http, base_url, token, user_message_id)
+            .await;
+        match outcome {
+            BillingOutcome::Settled(record) => {
+                super::log::write(&format!(
+                    "trae native billing settled turn={user_message_id} credits={:?} credits_float={:?} credits_by_source={} input={:?} output={:?} cache_read={:?} cache_write={:?} polls={} elapsed_ms={}",
+                    record.credits, record.credits_float, json!(record.credits_by_source),
+                    record.input_tokens, record.output_tokens, record.cache_read, record.cache_write,
+                    i + 1, started.elapsed().as_millis(),
+                ));
+                return Ok(Some(record));
+            }
+            BillingOutcome::Unavailable(reason) => {
+                super::log::write(&format!(
+                    "trae native billing unavailable turn={user_message_id} reason={reason}"
+                ));
+                return Err(reason);
+            }
+            BillingOutcome::Pending => {
+                last_reason = "native_billing_pending".into();
+            }
+        }
+        let left = deadline.saturating_sub(started.elapsed());
+        let wait = (*delay).min(left.as_millis() as u64);
+        if wait > 0 {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+        }
+    }
+    super::log::write(&format!(
+        "trae native billing pending turn={user_message_id} elapsed_ms={} reason={last_reason}",
+        started.elapsed().as_millis()
+    ));
+    Err(last_reason)
 }
 
 #[cfg(test)]
@@ -219,7 +893,9 @@ async fn chat_encoding_preserves_json_and_reuses_bytes_only_for_supported_reques
                 assert_eq!(header.unwrap(), "gzip");
                 assert!(bytes.len() < expected.len());
                 let mut decoded = Vec::new();
-                flate2::read::GzDecoder::new(bytes).read_to_end(&mut decoded).unwrap();
+                flate2::read::GzDecoder::new(bytes)
+                    .read_to_end(&mut decoded)
+                    .unwrap();
                 assert_eq!(decoded, expected);
             } else {
                 assert!(header.is_none());
@@ -261,7 +937,11 @@ impl Gateway {
     ) -> Result<Value, GatewayError> {
         let base = CHECKIN_BASE;
         #[cfg(test)]
-        let base = if self.config.base_url.starts_with("http://127.0.0.1:") { &self.config.base_url } else { base };
+        let base = if self.config.base_url.starts_with("http://127.0.0.1:") {
+            &self.config.base_url
+        } else {
+            base
+        };
         let mut request = self
             .http
             .post(format!("{base}{path}"))
@@ -294,11 +974,7 @@ impl Gateway {
     }
 
     /// Whether today's check-in has already been claimed.
-    pub async fn checkin_status(
-        &self,
-        token: &str,
-        user_id: &str,
-    ) -> Result<Value, GatewayError> {
+    pub async fn checkin_status(&self, token: &str, user_id: &str) -> Result<Value, GatewayError> {
         self.commercial_post(
             "/trae/api/v2/ug/checkin_credits/status",
             token,
@@ -309,11 +985,7 @@ impl Gateway {
     }
 
     /// Claim today's check-in credits.
-    pub async fn checkin_claim(
-        &self,
-        token: &str,
-        user_id: &str,
-    ) -> Result<Value, GatewayError> {
+    pub async fn checkin_claim(&self, token: &str, user_id: &str) -> Result<Value, GatewayError> {
         self.commercial_post(
             "/trae/api/v2/ug/checkin_credits/claim",
             token,
@@ -332,6 +1004,55 @@ impl Gateway {
             Some(json!({"require_usage": true, "req_source": 1})),
         )
         .await
+    }
+
+    /// Official Trae CN paid-plan status (`ide_user_pay_status`) for the
+    /// signed-in account. Only a validated `user_pay_identity` makes the plan
+    /// known; transport/error responses leave caller's prior facts intact.
+    pub async fn membership(
+        &self,
+        token: &str,
+        user_id: &str,
+    ) -> Result<MembershipInfo, GatewayError> {
+        let value = self
+            .commercial_post(
+                "/trae/api/v2/pay/ide_user_pay_status",
+                token,
+                user_id,
+                Some(json!({"trae_client": "IDE"})),
+            )
+            .await?;
+        let data = value.get("data").unwrap_or(&value);
+        let root = data.get("data").filter(|v| v.is_object()).unwrap_or(data);
+        if let Some(code) = root.get("code").or_else(|| data.get("code")) {
+            let ok = code.as_i64() == Some(0) || code.as_str().map(str::trim) == Some("0");
+            if !ok {
+                return Err(GatewayError::Other(format!(
+                    "Trae 会员状态业务码拒绝: {code}"
+                )));
+            }
+        }
+        let identity = root
+            .get("user_pay_identity")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u16::try_from(v).ok())
+            .or_else(|| {
+                root.get("user_pay_identity")
+                    .and_then(|v| v.as_str()?.trim().parse::<u16>().ok())
+            })
+            .or_else(|| {
+                root.get("user_pay_identity_str")
+                    .and_then(Value::as_str)
+                    .and_then(identity_code_from_label)
+            })
+            .ok_or_else(|| {
+                GatewayError::Other("Trae 会员状态响应缺少可识别的 user_pay_identity。".into())
+            })?;
+        let name = root
+            .get("user_pay_identity_str")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        Ok(MembershipInfo::trae_identity(identity, name))
     }
 
     fn apply_headers(
@@ -437,7 +1158,9 @@ impl Gateway {
         }
         match data.get_mut("config_info_list").map(Value::take) {
             Some(Value::Array(entries)) => Ok(entries),
-            _ => Err(GatewayError::Other("模型目录缺少 config_info_list。".into())),
+            _ => Err(GatewayError::Other(
+                "模型目录缺少 config_info_list。".into(),
+            )),
         }
     }
 
@@ -505,6 +1228,41 @@ pub struct ModelInfo {
     pub context_source: &'static str,
     /// None means the catalog declares no list. An empty list disables effort.
     pub efforts: Option<Vec<Effort>>,
+    /// Official credit consumption multiplier for this model (e.g. 0.06 = 0.06x).
+    pub credit_multiplier: Option<f64>,
+    /// Official Trae `access.data.identity_list` membership identities allowed
+    /// to use this model. Empty means no identity restriction was published.
+    pub allowed_identities: Vec<u16>,
+}
+
+fn contact_config(entry: &Value) -> Option<Value> {
+    match entry.get("display_contact_config") {
+        Some(Value::String(text)) => serde_json::from_str(text).ok(),
+        Some(value @ Value::Object(_)) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn rate_from(container: &Value) -> Option<f64> {
+    let rate = &container["consumption_rate"];
+    if rate["enable"].as_bool() == Some(false) {
+        return None;
+    }
+    let raw = &rate["data"]["rate"];
+    let value = raw.as_f64().or_else(|| raw.as_str()?.trim().parse().ok())?;
+    (value.is_finite() && value >= 0.0).then_some(value)
+}
+
+/// The official Trae model catalog keeps its per-model consumption rate inside
+/// `display_contact_config`, serialized as a JSON string. Read both that and
+/// already-decoded objects so catalog format changes do not silently drop it.
+fn credit_multiplier(entry: &Value) -> Option<f64> {
+    let contact = contact_config(entry);
+    let found = [contact.as_ref(), entry.get("features"), Some(entry)]
+        .into_iter()
+        .flatten()
+        .find_map(rate_from);
+    found
 }
 
 fn detail_wires(entry: &Value) -> Vec<String> {
@@ -539,7 +1297,10 @@ pub fn preferred_wire(entry: &Value, profile: ContextProfile) -> Option<String> 
         ContextProfile::Dev => ["dev", "max"],
     };
     for want in order {
-        if let Some(w) = wires.iter().find(|w| profile_of(w).eq_ignore_ascii_case(want)) {
+        if let Some(w) = wires
+            .iter()
+            .find(|w| profile_of(w).eq_ignore_ascii_case(want))
+        {
             return Some(w.clone());
         }
     }
@@ -575,8 +1336,35 @@ pub fn wire_limits(entry: &Value, wire: &str) -> (Option<i64>, Option<i64>) {
             .and_then(|d| d.get("prompt_max_tokens"))
             .and_then(|v| v.as_i64());
     }
-    let max_output = detail.and_then(|d| d.get("max_tokens")).and_then(|v| v.as_i64());
+    let max_output = detail
+        .and_then(|d| d.get("max_tokens"))
+        .and_then(|v| v.as_i64());
     (context, max_output)
+}
+
+/// Trae model contract `access.data.identity_list`: a non-empty list names
+/// the pay identities allowed to use the model. Absent or empty means no
+/// membership restriction was declared, not that the account is disallowed.
+fn allowed_identities(entry: &Value) -> Vec<u16> {
+    contact_config(entry)
+        .and_then(|contact| {
+            contact
+                .get("access")?
+                .get("data")?
+                .get("identity_list")?
+                .as_array()
+                .cloned()
+        })
+        .or_else(|| {
+            entry
+                .pointer("/features/access/data/identity_list")?
+                .as_array()
+                .cloned()
+        })
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|item| item.as_u64().and_then(|n| u16::try_from(n).ok()))
+        .collect()
 }
 
 /// Public model list derived from a catalog.
@@ -613,7 +1401,10 @@ pub fn visible_models(entries: &[Value], profile: ContextProfile) -> Vec<ModelIn
             Some(Vec::new())
         } else {
             reasoning["options"].as_array().map(|options| {
-                options.iter().filter_map(|item| Effort::parse(item.as_str()?)).collect()
+                options
+                    .iter()
+                    .filter_map(|item| Effort::parse(item.as_str()?))
+                    .collect()
             })
         };
         result.push(ModelInfo {
@@ -624,6 +1415,8 @@ pub fn visible_models(entries: &[Value], profile: ContextProfile) -> Vec<ModelIn
             max_output,
             context_source: "catalog",
             efforts,
+            credit_multiplier: credit_multiplier(entry),
+            allowed_identities: allowed_identities(entry),
         });
     }
     result
@@ -635,7 +1428,12 @@ pub fn resolve_model(
     requested: &str,
     profile: ContextProfile,
 ) -> Result<(String, String), GatewayError> {
-    resolve_cached_model(entries, &visible_models(entries, profile), requested, profile)
+    resolve_cached_model(
+        entries,
+        &visible_models(entries, profile),
+        requested,
+        profile,
+    )
 }
 
 pub(super) fn resolve_cached_model(
@@ -662,14 +1460,20 @@ pub(super) fn resolve_cached_model(
         for entry in entries {
             for wire in detail_wires(entry) {
                 if wire.to_lowercase() == wanted_lower {
-                    let name = entry.get("config_name").and_then(Value::as_str).unwrap_or("");
+                    let name = entry
+                        .get("config_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     return Ok((name.to_owned(), wire));
                 }
             }
         }
     }
     for entry in entries {
-        let name = entry.get("config_name").and_then(|v| v.as_str()).unwrap_or("");
+        let name = entry
+            .get("config_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         if name.eq_ignore_ascii_case(wanted) {
             if let Some(wire) = preferred_wire(entry, profile) {
                 return Ok((name.to_string(), wire));
@@ -682,7 +1486,10 @@ pub(super) fn resolve_cached_model(
 pub fn config_source(entries: &[Value], config_name: &str) -> i64 {
     for entry in entries {
         if entry.get("config_name").and_then(|v| v.as_str()) == Some(config_name) {
-            return entry.get("config_source").and_then(|v| v.as_i64()).unwrap_or(1);
+            return entry
+                .get("config_source")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(1);
         }
     }
     1
@@ -822,9 +1629,7 @@ impl Default for SseReader {
 }
 
 /// Consume a Trae chat response, yielding parsed SSE events.
-pub fn read_events(
-    response: reqwest::Response,
-) -> impl futures_util::Stream<Item = SseEvent> {
+pub fn read_events(response: reqwest::Response) -> impl futures_util::Stream<Item = SseEvent> {
     let (tx, rx) = tokio::sync::mpsc::channel::<SseEvent>(64);
     tokio::spawn(async move {
         let mut stream = response.bytes_stream();
@@ -863,4 +1668,78 @@ pub fn read_events(
     futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
     })
+}
+
+#[cfg(test)]
+mod catalog_multiplier_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn visible_models_read_official_consumption_rate() {
+        let contact = json!({
+            "consumption_rate": {"enable": true, "data": {"rate": 0.06}}
+        });
+        let entries = vec![
+            json!({
+                "config_name": "string-contact",
+                "display_config": {"display_name": "String Contact"},
+                "display_contact_config": contact.to_string(),
+                "model_detail_list": [{"model_name": "string-contact__max"}]
+            }),
+            json!({
+                "config_name": "object-contact",
+                "display_config": {"display_name": "Object Contact"},
+                "display_contact_config": {
+                    "consumption_rate": {"enable": true, "data": {"rate": "1.91"}}
+                },
+                "model_detail_list": [{"model_name": "object-contact__max"}]
+            }),
+            json!({
+                "config_name": "disabled-rate",
+                "display_contact_config": {
+                    "consumption_rate": {"enable": false, "data": {"rate": 0.5}}
+                },
+                "model_detail_list": [{"model_name": "disabled-rate__max"}]
+            }),
+            json!({
+                "config_name": "no-rate",
+                "model_detail_list": [{"model_name": "no-rate__max"}]
+            }),
+        ];
+        let models = visible_models(&entries, ContextProfile::Max);
+        let rate = |id: &str| {
+            models
+                .iter()
+                .find(|model| model.config_name == id)
+                .unwrap()
+                .credit_multiplier
+        };
+        assert_eq!(rate("string-contact"), Some(0.06));
+        assert_eq!(rate("object-contact"), Some(1.91));
+        assert_eq!(rate("disabled-rate"), None);
+        assert_eq!(rate("no-rate"), None);
+    }
+    #[test]
+    fn membership_rules_follow_trae_identity_list_and_never_lock_free_models_for_pro_accounts() {
+        let free = MembershipInfo::trae_identity(0, None);
+        let pro = MembershipInfo::trae_identity(1, None);
+        let unknown = MembershipInfo::unknown();
+        let free_model = [0, 5, 1, 2, 3, 100];
+        let paid_model = [5, 1, 2, 3, 100];
+        for account in [&free, &pro] {
+            assert_eq!(model_membership(&free_model, account).locked, false);
+            assert_eq!(model_membership(&[], account).locked, false);
+        }
+        let denied = model_membership(&paid_model, &free);
+        assert!(denied.locked && denied.require_membership);
+        assert!(denied.reason.unwrap().contains("会员"));
+        let allowed = model_membership(&paid_model, &pro);
+        assert!(!allowed.locked && allowed.require_membership);
+        assert!(!model_membership(&paid_model, &unknown).locked);
+        assert_eq!(MembershipInfo::trae_identity(0, None).status, "free");
+        assert_eq!(MembershipInfo::trae_identity(2, None).plan, "Pro+");
+        assert_eq!(MembershipInfo::trae_identity(4, None).plan, "Pro 试用");
+        assert_eq!(MembershipInfo::trae_identity(100, None).plan, "Express");
+    }
 }

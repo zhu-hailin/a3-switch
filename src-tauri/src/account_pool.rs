@@ -32,20 +32,31 @@ async fn check(
     provider: &str,
     uid: &str,
     cleanup: bool,
+    probe_chat: bool,
 ) -> Result<Health, String> {
     let probe = async {
         match provider {
-            "workbuddy" => state.workbuddy.check_pool_account(uid, cleanup).await,
+            "workbuddy" => {
+                if probe_chat {
+                    state.workbuddy.check_pool_chat(uid).await
+                } else {
+                    state.workbuddy.check_pool_account(uid, cleanup).await
+                }
+            }
             "trae" => {
-                state
-                    .store
-                    .check_pool_account(&state.gateway, uid, cleanup)
-                    .await
+                if probe_chat {
+                    state.store.check_pool_chat(&state.gateway, uid).await
+                } else {
+                    state
+                        .store
+                        .check_pool_account(&state.gateway, uid, cleanup)
+                        .await
+                }
             }
             _ => Err("未知供应商".into()),
         }
     };
-    tokio::time::timeout(Duration::from_secs(45), probe)
+    tokio::time::timeout(Duration::from_secs(75), probe)
         .await
         .unwrap_or(Ok(Health::Network))
 }
@@ -65,6 +76,8 @@ pub async fn pool_check(
     let state = state.inner();
     let provider = provider.as_str();
     let cleanup = remove.is_some();
+    // Manual "check" verifies the real chat path; cleanup only needs auth.
+    let probe_chat = remove.is_none();
     let targets = accounts(state, provider)
         .await?
         .into_iter()
@@ -76,7 +89,7 @@ pub async fn pool_check(
         .collect::<Vec<_>>();
     let results = stream::iter(targets)
         .map(|(uid, _)| async move {
-            let result = check(state, provider, &uid, cleanup).await;
+            let result = check(state, provider, &uid, cleanup, probe_chat).await;
             (uid, result)
         })
         .buffer_unordered(4)
@@ -129,14 +142,16 @@ pub async fn monitor(state: &AppState, provider: &'static str) -> Result<(), Str
     };
     if pool.len() < 2
         || !(has_active_limit(state, provider, current).await
-            || check(state, provider, current, false).await?.needs_switch())
+            || check(state, provider, current, false, false)
+                .await?
+                .needs_switch())
     {
         return Ok(());
     }
     for (uid, active) in &pool {
         if *active
             || has_active_limit(state, provider, uid).await
-            || check(state, provider, uid, false).await? != Health::Ready
+            || check(state, provider, uid, false, true).await? != Health::Ready
         {
             continue;
         }

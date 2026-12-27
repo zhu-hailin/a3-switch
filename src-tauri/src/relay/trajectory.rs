@@ -121,7 +121,10 @@ fn input_text(inputs: &[(usize, &str)]) -> (String, usize) {
     let wrapper = |text: &str| {
         let trimmed = text.trim();
         trimmed.is_empty()
-            || matches!(trimmed, "<transcript>" | "</transcript>" | "[已隐藏]" | "[图片]")
+            || matches!(
+                trimmed,
+                "<transcript>" | "</transcript>" | "[已隐藏]" | "[图片]"
+            )
             || (trimmed.starts_with("<tools-used-before-summary>")
                 && trimmed.ends_with("</tools-used-before-summary>"))
     };
@@ -143,7 +146,10 @@ fn push_cell(turn: &mut TrajectoryTurn, index: &mut u32, cell: TrajectoryCell) {
     if turn.cells.is_empty() {
         turn.started_at = cell.started_at;
     }
-    turn.cells.push(TrajectoryCell { index: *index, ..cell });
+    turn.cells.push(TrajectoryCell {
+        index: *index,
+        ..cell
+    });
     *index += 1;
 }
 
@@ -628,7 +634,12 @@ mod tests {
             }
             assert!(page.turns.last().unwrap().turn < cursor);
             cursor = page.turns[0].turn;
-            collected.splice(0..0, page.turns.into_iter().filter(|t| t.turn < newest.turns[0].turn));
+            collected.splice(
+                0..0,
+                page.turns
+                    .into_iter()
+                    .filter(|t| t.turn < newest.turns[0].turn),
+            );
             if !page.has_older {
                 break;
             }
@@ -668,7 +679,9 @@ mod tests {
     fn oversized_turn_is_kept_whole_even_when_it_exceeds_the_limit() {
         let h = History::default();
         let mut big = Trace::new(1, "trae", "m1", "cc");
-        let input: Vec<_> = (0..5).map(|i| json!({"type":"text","text":format!("x{i}")})).collect();
+        let input: Vec<_> = (0..5)
+            .map(|i| json!({"type":"text","text":format!("x{i}")}))
+            .collect();
         big.request(
             &json!({"messages":[{"role":"user","content":input}]}),
             10,
@@ -687,7 +700,12 @@ mod tests {
         big.finish(None, Some(1));
         h.publish(&big);
         let mut second = Trace::new(2, "trae", "m1", "cc");
-        second.request(&json!({"messages":[{"role":"user","content":"next"}]}), 10, "m1", true);
+        second.request(
+            &json!({"messages":[{"role":"user","content":"next"}]}),
+            10,
+            "m1",
+            true,
+        );
         second.finish(None, Some(1));
         h.publish(&second);
         let page = build(&h, "trae", None, Some(2));
