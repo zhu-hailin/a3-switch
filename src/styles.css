@@ -1706,6 +1706,15 @@ code {
   color: var(--action-text);
 }
 
+.provider-tabs {
+  justify-self: start;
+  flex-wrap: wrap;
+}
+
+.provider-panel[hidden] {
+  display: none;
+}
+
 .settings-hint {
   display: block;
   margin-top: 1px;

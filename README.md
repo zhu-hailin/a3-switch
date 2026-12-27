@@ -37,6 +37,7 @@ Windows 本地转接工具：在本机提供 OpenAI / Anthropic 兼容接口，�
 
 - **本地供应商**（Trae、WorkBuddy）：使用本机已有授权，分别显示账号、额度、实时请求和限流冷却状态；签到集中在「账号签到」页。
 - **账号管理 → 账号切换**：管理 WorkBuddy 与 Trae 的云端账号池。
+- **供应商分页**：云端账号页按 WorkBuddy / Trae 分页管理；账号签到页按 WorkBuddy / Trae / 豆包分页；Auto 模式按 全部 / Trae / WorkBuddy 筛选。三处分页选择分别记住。
 
 #### 账号检测与自动切号
 

@@ -3,7 +3,16 @@ import { ArrowRight, Check, LockKeyhole, RefreshCw, Search } from "lucide-react"
 import type { ModelInfo, ProviderConfig } from "../bindings";
 import { creditMultiplierLabel, creditMultiplierTitle } from "../credit";
 import { CopyButton } from "./CopyButton";
-import { providerLabel, ProviderMark } from "./icons";
+import { ProviderMark } from "./icons";
+import { ProviderTabs, useStoredTab } from "./ProviderTabs";
+
+type ProviderFilter = "" | "trae" | "workbuddy";
+
+const providerFilters = [
+  { id: "", label: "全部" },
+  { id: "trae", label: "Trae" },
+  { id: "workbuddy", label: "WorkBuddy" },
+] as const satisfies readonly { id: ProviderFilter; label: string }[];
 
 type Props = {
   models: ModelInfo[];
@@ -16,7 +25,9 @@ type Props = {
 
 export function AutoPage({ models, providers, value, busy, onSelect, onRefresh }: Props) {
   const [query, setQuery] = useState("");
-  const [provider, setProvider] = useState("");
+  const [provider, setProvider] = useStoredTab<ProviderFilter>(
+    "a3switch.auto-provider-tab", "", ["", "trae", "workbuddy"]
+  );
   const enabled = new Set(providers.filter(p => p.enabled).map(p => p.id));
   const current = models.find(m => m.clientId === value);
   const needle = query.trim().toLowerCase();
@@ -50,14 +61,7 @@ export function AutoPage({ models, providers, value, busy, onSelect, onRefresh }
         </p>
       </section>
       <div className="section-heading model-toolbar">
-        <div role="group" className="choice-group" aria-label="筛选供应商">
-          {["", "trae", "workbuddy"].map(id => (
-            <button key={id} type="button" className="button" aria-pressed={provider === id}
-              onClick={() => setProvider(id)}>
-              {id ? providerLabel(id) : "全部"}
-            </button>
-          ))}
-        </div>
+        <ProviderTabs label="筛选供应商" value={provider} options={providerFilters} onChange={setProvider} />
         <label className="search-field">
           <Search size={14} aria-hidden="true" />
           <input type="search" value={query} onChange={e => setQuery(e.target.value)}

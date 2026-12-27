@@ -34,6 +34,7 @@ import {
 } from "../cloudUsageCache";
 import { quotaSortValue } from "../quota";
 import { ProviderMark } from "./icons";
+import { ProviderTabs, useStoredTab } from "./ProviderTabs";
 import { QuotaMeter } from "./QuotaMeter";
 
 import { useAccountSwitches } from "./ProviderActivity";
@@ -283,6 +284,9 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [editingUid, setEditingUid] = useState<string | null>(null);
+  const [providerTab, setProviderTab] = useStoredTab<"workbuddy" | "trae">(
+    "a3switch.cloud-provider-tab", "workbuddy", ["workbuddy", "trae"]
+  );
   const [draftName, setDraftName] = useState("");
   const [workbuddySort, setWorkbuddySort] = useState<AccountSort>(() => readAccountSort("workbuddy"));
   const [traeData, setTraeData] = useState<TraeCloudAccounts | null>(null);
@@ -731,7 +735,21 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
         </button>
       </header>
 
-      <section className="section" aria-labelledby="cloud-workbuddy-title">
+      <ProviderTabs
+        label="云端账号供应商分页"
+        value={providerTab}
+        options={[
+          { id: "workbuddy", label: "WorkBuddy" },
+          { id: "trae", label: "Trae" },
+        ]}
+        onChange={setProviderTab}
+      />
+
+      <section
+        className="section provider-panel"
+        aria-labelledby="cloud-workbuddy-title"
+        hidden={providerTab !== "workbuddy"}
+      >
         <div className="section-heading">
           <h2 id="cloud-workbuddy-title" className="cloud-name">
             <ProviderMark id="workbuddy" size={20} />
@@ -906,7 +924,11 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
         )}
       </section>
 
-      <section className="section" aria-labelledby="cloud-trae-title">
+      <section
+        className="section provider-panel"
+        aria-labelledby="cloud-trae-title"
+        hidden={providerTab !== "trae"}
+      >
         <div className="section-heading">
           <h2 id="cloud-trae-title" className="cloud-name">
             <ProviderMark id="trae" size={20} />

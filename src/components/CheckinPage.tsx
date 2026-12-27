@@ -11,6 +11,7 @@ import {
 } from "../bindings";
 import { refreshCloudUsage } from "../cloudUsageCache";
 import { ProviderMark } from "./icons";
+import { ProviderTabs, useStoredTab } from "./ProviderTabs";
 import "./checkin.css";
 
 const statusLabels: Record<string, string> = {
@@ -160,6 +161,9 @@ function ProviderCard({
 
 export function CheckinPage() {
   const demo = !inTauri();
+  const [providerTab, setProviderTab] = useStoredTab<"workbuddy" | "trae" | "doubao">(
+    "a3switch.checkin-provider-tab", "workbuddy", ["workbuddy", "trae", "doubao"]
+  );
   const [overview, setOverview] = useState<CheckinOverview | null>(demo ? demoOverview : null);
   const [loading, setLoading] = useState(!demo);
   const [running, setRunning] = useState(false);
@@ -239,11 +243,21 @@ export function CheckinPage() {
       </header>
 
       {error && <p className="cloud-error" role="alert">{error}</p>}
+      <ProviderTabs
+        label="签到供应商分页"
+        value={providerTab}
+        options={[
+          { id: "workbuddy", label: "WorkBuddy" },
+          { id: "trae", label: "Trae" },
+          { id: "doubao", label: "豆包" },
+        ]}
+        onChange={setProviderTab}
+      />
       {loading && !overview ? (
         <p className="empty">正在读取签到状态…</p>
       ) : overview ? (
         <div className="checkin-grid">
-          {overview.providers.map((provider) => (
+          {overview.providers.filter((provider) => provider.id === providerTab).map((provider) => (
             <ProviderCard
               key={provider.id}
               provider={provider}
