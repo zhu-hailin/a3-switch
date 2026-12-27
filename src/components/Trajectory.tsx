@@ -286,20 +286,22 @@ function ExtractSection({ title, value }: { title: string; value: string }) {
   );
 }
 
-export function CacheStats({ detail }: { detail: Pick<Interaction, "input" | "cache_read" | "cache_write" | "credit"> }) {
+export function CacheStats({ detail }: { detail: Pick<Interaction, "input" | "cache_read" | "cache_write" | "credit" | "cache_unknown"> }) {
   const { input, cache_read: read, cache_write: write } = detail;
-  const rate = input != null && input > 0 && read != null && read + (write ?? 0) <= input
+  const unknown = detail.cache_unknown === true;
+  const reported = (value: number | null | undefined) => (unknown ? "上游未上报" : (value?.toLocaleString("zh-CN") ?? "—"));
+  const rate = !unknown && input != null && input > 0 && read != null && read + (write ?? 0) <= input
     ? (read / input).toLocaleString("zh-CN", { style: "percent", maximumFractionDigits: 1 })
     : null;
   return (
     <>
       <div>
         <dt>缓存读取 Token</dt>
-        <dd>{read?.toLocaleString("zh-CN") ?? "—"}</dd>
+        <dd>{reported(read)}</dd>
       </div>
       <div>
         <dt>缓存写入 Token</dt>
-        <dd>{write?.toLocaleString("zh-CN") ?? "—"}</dd>
+        <dd>{reported(write)}</dd>
       </div>
       {detail.credit != null && (
         <div>
@@ -310,7 +312,7 @@ export function CacheStats({ detail }: { detail: Pick<Interaction, "input" | "ca
       <div className="traj-cache-rate">
         <dt>缓存命中率</dt>
         <dd>
-          {rate ?? "—"}
+          {rate ?? (unknown ? "上游未上报" : "—")}
           {rate && <progress aria-label="缓存命中率" max={input!} value={read!} />}
         </dd>
       </div>

@@ -40,9 +40,9 @@ Windows 本地转接工具：在本机提供 OpenAI / Anthropic 兼容接口，�
 
 #### 账号检测与自动切号
 
-- 「一键检测」按供应商检查登录和额度，每次最多并发检测 4 个账号。检测使用账号、模型目录或额度接口，无需发送模型对话。授权待确认、网络异常和限流会单独显示。
-- 「清理失效账号」只列出已确认登录失效的非当前账号。确认后逐个复检，只删除仍然失效的本机凭据。额度为零、请求超时、单次 401/403 均不会触发清理。
-- Trae 和 WorkBuddy 的「自动切号」分别保存，默认关闭。开启后，已启用的供应商在有多个账号时约每分钟检查一次当前账号。明确失效或余额为零时，按列表顺序检查同供应商的候选账号，转接空闲时切换到有余额且验证通过的账号。没有可用账号就保持原选择。切换影响后续请求，已发出的请求不会重放。
+- 「一键检测」按供应商检查登录和额度，每次最多并发检测 4 个账号。登录与额度检查通过后，还会实际发送一条「你好」短对话确认会话可用；每个账号会消耗少量积分。授权待确认、网络异常、限流和「会话被拒」会单独显示，避免出现检测显示可用但真实会话被拒的情况。
+- 「清理失效账号」只列出已确认登录失效的非当前账号。确认后逐个复检，只删除仍然失效的本机凭据。额度为零、请求超时、单次 401/403、限流或会话被拒均不会触发清理；清理复检不发送对话测活。
+- Trae 和 WorkBuddy 的「自动切号」分别保存，默认关闭。开启后，已启用的供应商在有多个账号时约每分钟检查一次当前账号。明确失效、余额为零或被限流时，按列表顺序检查同供应商的候选账号；候选账号需通过额度检查并用「你好」验证真实会话后才切换，转接空闲时生效。没有可用账号就保持原选择。切换影响后续请求，已发出的请求不会重放。
 - 自动切号与手动切换使用相同的账号存储。WorkBuddy 会更新 A3 当前使用的登录文件。Trae 正在运行时由客户端管理的登录，若暂时无法核实授权，会保留并提示确认。
 - 请求遇到 429 或上游限流时，会为失败账号记录按模型生效的冷却时间并显示在账号行；开启自动切号后，会验证并切换到同一供应商的可用备用账号，并重试当前请求一次。未开启自动切号或没有可用备用账号时直接返回错误，不删除账号，也不会无限重试。
 
@@ -69,17 +69,32 @@ Windows 本地转接工具：在本机提供 OpenAI / Anthropic 兼容接口，�
 - 刷新模型列表后选择带供应商标记的模型 ID（如 `deepseek-v4.1-flash（WorkBuddy）`）；未标记的模型默认使用 Trae，仅修改显示名无效。
 - 供应商停用或调用失败时不会自动转给另一家。
 
+### Trae 原生 v5 通道
+
+- A3Switch 默认把目录中已识别的文本模型请求送到 Trae 官方客户端的原生生成接口 `/api/agent/v5/generate`。它不再只是 Raw Chat 的字段转发：请求用原生 AES-GCM 封包，按模型实际目录函数（`solo_agent` / `solo_coder`）路由，历史压成与原生一致的单条会话输入，客户端工具走原生 MCP 的 `ToolSearch` / `DeferExecuteTool` 轮次后再还原成 OpenAI / Anthropic 工具调用。
+- 同一客户端会话在原生请求里保持固定的 `conversation_id`；A3 的会话账号绑定（内存级、最多 2048 条）让后续请求优先回到首轮实际成功的账号，不修改全局当前账号设置；账号失效或模型被限流时回退原选择。自动切号仍按原规则，最多重试一次。
+- 显式设置请求体 `"trae_channel":"raw"`、使用图片消息、使用未映射的新模型，或设置环境变量 `TRAE_NATIVE_CHANNEL=raw`，继续使用原 Raw Chat 通道。原生 v5 失败会直接返回错误，不会静默重复发送同一轮导致重复扣费。可用 `TRAE_NATIVE_GATEWAY` 覆盖 v5 主机（默认 `https://api5-normal.mchost.guru`）。
+- **原生积分与缓存回填**：v5 的 SSE `token_usage` 只提供流内 token，积分来自本机 Trae CN 客户端同款的 `POST /api/v1/commercial/get_session_usage` 接口，按本轮原生请求的 `turn.user_message_id`（而不是会话的 `conversation_id`、`context_id` 或 `agent_run_id`）查询。原生回合结束时 A3 等待该账单最多约 3.5 秒：取 `usage_group_details[].credits_by_source` 的精确来源金额（如 `trae`）合计，同时保留 `credits_float`；按账单的 `input_token` / `output_token` / `cache_read_token` / `cache_write_token` 回填精确计数。OpenAI 兼容 `usage` 增加 `credit`（精确来源合计）、`credits_float`、`credits_by_source` 与 `credit_source:"trae_native_billing"`；Anthropic 兼容响应同样附上这些积分字段，`input_tokens` 继续为未缓存的输入。轨迹的「本次消耗」取同一精确来源合计（例如 `0.4312`）；兼容响应同时返回与 Trae 客户端两位小数显示一致的 `credits_float`（例如 `0.43`）及 `credits_by_source` 细分。若账单未结算、被拒或查询失败，积分和缓存保持未知，不填 0；已结算且账单明确为 0 时才显示 0。
+- 旧 `create_agent_task` 协议自 2026-12-26 起被该服务的网关以 `4011 access_rejected [U002]` 拒绝，相关参考实现已改为 v5；A3 的默认真实通道随之改为 v5。
+
 ### Auto 模式
 
-- 侧栏「Auto 模式」中选择已启用供应商的模型。CC Switch 刷新模型列表后选用 `auto`，之后在 A3Switch 切换模型，下一次请求生效。
+- 侧栏「Auto 模式」中选择已启用供应商的模型。CC Switch 刷新模型列表后选用 `auto`，之后在 A3Switch 切换模型，下一次请求生效。模型列表同样显示官方积分倍率。
 - 正在生成的回复继续使用原模型。映射在重启后保留，独立于「管理模型」的显示设置。目标供应商停用时不会改走其他账号。
-- 「推荐模型」置顶，其余在「全部模型」；可按供应商筛选、按模型名或供应商搜索。推荐名单来自 [缓存实测](CACHE-TEST.md) 中有读取的较新型号。
+- 「推荐模型」置顶，其余在「全部模型」；可按供应商筛选、按模型名或供应商搜索。推荐名单来自 [缓存实测](CACHE-TEST.md) 中经原生 v5 实测有缓存读取的较新型号；WorkBuddy 保留各自的实测名单，Trae 当前 18 个有缓存读取的模型列入推荐，调用失败、过时或未测的模型不列入。
+
+### 模型会员锁
+
+- **Trae**：会员等级来自官方 `POST /trae/api/v2/pay/ide_user_pay_status` 的 `user_pay_identity` 与 `user_pay_identity_str`（0=Free、1=Pro、2=Pro+、3=Ultra、4=Pro 试用、5=Lite、100=Express）。每个模型再读取官方目录 `display_contact_config.access.data.identity_list`；列表非空且不含当前账号身份时，该模型标为「需要会员」并显示锁图标。免费账号当前实测锁定 `glm-5.4`、`minimax-m4-highspeed`、`kimi-k3.1-pro`、`kimi-k3.1-pro-highspeed`、`qwen4-max`（含各自 `[1m]` 变体）；其余目录模型可访问。此规则与 Trae CN 客户端 `ModelFeatureRestriction` 的 `identity-not-allowed` 分支一致（`!(user_pay_identity in identity_list)`），不是按模型名称或价格硬编码。
+- **WorkBuddy**：付费/免费状态来自当前账号的官方 `POST /billing/meter/get-user-resource-summary`：`IsPaidUser` 为假且 `SubscriptionPackageCode` 为空/免费码时显示为免费；付费码按客户端公开枚举映射到 Pro、Youth、Advanced、Flagship、BuddyOne VIP。模型限制来自 WorkBuddy 产品配置的 `modelTiers`；只有 `accessMode:"paywall"` 的会员层级才锁定不满足该层级的账号（等级顺序 free/youth < standard < advanced < flagship）。普通 `requiredUserType` 而无 `paywall` 的条目仅是「订阅优先」调度提示，不应当作完全不可用。截至 2026-12-27，本机 WorkBuddy 账号摘要为 `IsPaidUser=false`、套餐码空，当前正式产品目录的 `modelTiers` 只有上述「订阅优先」层级且各模型无 `accessMode:"paywall"`，因此当前目录不硬锁任何 WorkBuddy 模型；如果账号或官方目录以后声明付费墙，A3 会按同一规则上锁。
+- **锁标与拦截**：模型管理列表和 Auto 模式都会在不可用模型上显示锁图标和「需要会员」原因；不可用模型不能勾选、不能选作 Auto 映射、不能点测速。即使绕过界面直接请求 OpenAI/Anthropic 接口，`route_chat` 也会在发送任何上游请求前返回 HTTP 403（例如 `需要 Trae 会员（当前：Free）`），不会消耗积分。会员状态或目录无法获取时沿用上次已验证值；从未验证时为未知，不把未知误判为免费而未经依据封锁模型。
 - `/v1/models` 中 `auto` 的 `owned_by` 为「自动选择」，客户端会将其单独分组。带供应商标签的 `auto（WorkBuddy）` 仍由 WorkBuddy 自行选模。
 
 ### 管理模型与测速
 
 - 从「总览」或「设置」进入「管理模型」。可按供应商筛选，或同时搜索模型名和供应商（如 `deepseek trae`）。表头复选框只改动当前筛选结果，默认全部显示；取消勾选只让客户端刷新时看不到该模型，已有会话和手填 ID 的调用不受影响。
 - 普通条目与 `[1m]` 条目一起隐藏。要停止某供应商接收新请求，关闭「启用供应商」。
+- 模型行显示官方积分倍率徽标（如 `0.06×`），悬停可看说明：Trae 读取官方模型目录 `display_contact_config` 中的 `consumption_rate`；WorkBuddy 读取官方产品配置中的 `credits`（远端配置提供时优先）。未知倍率不显示徽标。`/v1/models` 同时通过 `credit_multiplier` 字段返回该倍率。
 - 「复制」复制带供应商的完整模型 ID；「刷新列表」重新获取上游目录；「测速」通过正在运行的 Messages 处理程序发送一条固定短请求（最多 64 个输出 token），显示首段正文时间与本次用量，消耗少量额度。
 
 ### 额度

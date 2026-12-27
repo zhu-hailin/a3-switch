@@ -54,7 +54,10 @@ pub fn local_status() -> LocalStatus {
             connected: true,
             note: format!("豆包桌面端已登录 · {}", session.native_version),
         },
-        Err(note) => LocalStatus { connected: false, note },
+        Err(note) => LocalStatus {
+            connected: false,
+            note,
+        },
     }
 }
 
@@ -127,7 +130,10 @@ fn load_session() -> Result<Session, String> {
     if !has_session || cookies.is_empty() {
         return Err("未检测到豆包登录会话，请先登录豆包电脑版".into());
     }
-    Ok(Session { cookies, native_version })
+    Ok(Session {
+        cookies,
+        native_version,
+    })
 }
 
 fn aes_key(encrypted_key: &str) -> Result<Vec<u8>, String> {
@@ -223,10 +229,7 @@ mod sqlite {
     }
 
     pub fn query(path: &Path) -> Result<Vec<(String, String, String, Vec<u8>)>, String> {
-        let path_text = path
-            .to_str()
-            .ok_or("Cookie 路径无效")?
-            .to_string();
+        let path_text = path.to_str().ok_or("Cookie 路径无效")?.to_string();
         let c_path = CString::new(path_text).map_err(|_| "Cookie 路径无效")?;
         let sql_text = "select host_key, name, value, encrypted_value from cookies where host_key like '%doubao.com'";
         let c_sql = CString::new(sql_text).unwrap();
@@ -392,7 +395,9 @@ async fn launch_browser() -> Result<Browser, String> {
     {
         command.creation_flags(0x0800_0000);
     }
-    let mut child = command.spawn().map_err(|_| "无法启动豆包签到浏览器".to_string())?;
+    let mut child = command
+        .spawn()
+        .map_err(|_| "无法启动豆包签到浏览器".to_string())?;
     let port_file = profile.path().join("DevToolsActivePort");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let mut ws_url = None;
@@ -409,7 +414,8 @@ async fn launch_browser() -> Result<Browser, String> {
         if let Ok(Some(status)) = child.try_wait() {
             // Windows Edge/Chrome can relaunch itself; keep polling briefly if
             // the launcher exits before DevToolsActivePort appears.
-            if !status.success() && tokio::time::Instant::now() + Duration::from_secs(2) > deadline {
+            if !status.success() && tokio::time::Instant::now() + Duration::from_secs(2) > deadline
+            {
                 break;
             }
         }
@@ -456,7 +462,11 @@ impl Cdp {
             .map_err(|_| "无法连接豆包签到浏览器".to_string())?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            if let Some(pos) = client.buf.windows(4).position(|window| window == b"\r\n\r\n") {
+            if let Some(pos) = client
+                .buf
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+            {
                 let headers = String::from_utf8_lossy(&client.buf[..pos]).to_string();
                 if !headers.starts_with("HTTP/1.1 101") {
                     return Err("豆包签到浏览器调试握手失败".into());
@@ -587,7 +597,8 @@ impl Cdp {
                 message["sessionId"] = json!(session);
             }
         }
-        self.write_frame(0x1, message.to_string().as_bytes()).await?;
+        self.write_frame(0x1, message.to_string().as_bytes())
+            .await?;
         loop {
             let text = self.read_text().await?;
             let value: Value = match serde_json::from_str(&text) {
@@ -733,7 +744,9 @@ fn response_log_entry(cdp_log: &str, needle: &str) -> Option<(u16, Value)> {
     let entries: Vec<Value> = serde_json::from_str(cdp_log).ok()?;
     let last = entries.iter().rev().find(|entry| {
         entry["kind"] == "response"
-            && entry["url"].as_str().is_some_and(|url| url.contains(needle))
+            && entry["url"]
+                .as_str()
+                .is_some_and(|url| url.contains(needle))
     })?;
     let status = last["status"].as_u64().unwrap_or(0) as u16;
     let mut payload: Value = serde_json::from_str(last["text"].as_str().unwrap_or("")).ok()?;
@@ -812,7 +825,10 @@ fn check_business(payload: &Value, http: u16, phase: &str) -> Result<(), String>
         } else {
             "尚未提交领取请求。"
         };
-        return Err(format!("豆包{phase}失败（{}）。{suffix}", detail.join("，")));
+        return Err(format!(
+            "豆包{phase}失败（{}）。{suffix}",
+            detail.join("，")
+        ));
     }
     Ok(())
 }
@@ -827,9 +843,7 @@ struct Activity {
 
 fn parse_activity(payload: &Value, http: u16) -> Result<Option<Activity>, String> {
     check_business(payload, http, "读取签到活动")?;
-    let data = payload
-        .get("data")
-        .ok_or("豆包签到活动响应缺少数据")?;
+    let data = payload.get("data").ok_or("豆包签到活动响应缺少数据")?;
     let group = data
         .get("campaign_group_code")
         .or_else(|| data.get("campaign_code"))
@@ -863,10 +877,7 @@ fn parse_activity(payload: &Value, http: u16) -> Result<Option<Activity>, String
         .get("continuous_days")
         .or_else(|| daily.get("continue_days"))
         .and_then(number_field);
-    let reward_failed = daily
-        .get("reward_status")
-        .and_then(number_field)
-        == Some(4);
+    let reward_failed = daily.get("reward_status").and_then(number_field) == Some(4);
     Ok(Some(Activity {
         checked,
         reward,
@@ -892,7 +903,11 @@ fn parse_claim(payload: &Value, http: u16) -> Result<Outcome, String> {
         .ok_or("豆包签到回执不完整，请先到官方页面核对。")?;
     let reward = data.get("reward_amount").and_then(number_field);
     Ok(Outcome {
-        status: if idempotent { "already".into() } else { "claimed".into() },
+        status: if idempotent {
+            "already".into()
+        } else {
+            "claimed".into()
+        },
         message: if idempotent {
             "今日已签到".into()
         } else {
@@ -964,7 +979,8 @@ async fn run_browser(browser: &mut Browser, session: &Session) -> Result<Outcome
             })
         })
         .collect();
-    cdp.call_page("Network.setCookies", json!({ "cookies": cookies })).await?;
+    cdp.call_page("Network.setCookies", json!({ "cookies": cookies }))
+        .await?;
     cdp.call_page(
         "Emulation.setUserAgentOverride",
         json!({
@@ -979,12 +995,15 @@ async fn run_browser(browser: &mut Browser, session: &Session) -> Result<Outcome
         json!({ "source": INSTRUMENT_JS }),
     )
     .await?;
-    let nav = cdp.call_page("Page.navigate", json!({ "url": PAGE_URL })).await?;
+    let nav = cdp
+        .call_page("Page.navigate", json!({ "url": PAGE_URL }))
+        .await?;
     if nav.get("errorText").and_then(Value::as_str).is_some() {
         return Err("豆包活动页面未能打开，请检查网络后重试。".into());
     }
     wait_page_ready(cdp).await?;
-    let Some((http, payload)) = wait_log(cdp, "/alice/ug/campaign/v3/detail", Duration::from_secs(25)).await
+    let Some((http, payload)) =
+        wait_log(cdp, "/alice/ug/campaign/v3/detail", Duration::from_secs(25)).await
     else {
         return Err("未能读取豆包签到活动，请确认豆包客户端已登录后重试。".into());
     };
@@ -1035,7 +1054,8 @@ async fn run_browser(browser: &mut Browser, session: &Session) -> Result<Outcome
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let (x, y) = loop {
         let raw = cdp.evaluate(&button_js(false)).await.unwrap_or(Value::Null);
-        let state: Value = serde_json::from_str(raw.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
+        let state: Value =
+            serde_json::from_str(raw.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
         if state.get("wrong").and_then(Value::as_bool) == Some(true) {
             return Err("豆包活动页面发生跳转，请在官方页面核对后再试。".into());
         }
@@ -1045,7 +1065,8 @@ async fn run_browser(browser: &mut Browser, session: &Session) -> Result<Outcome
         }
         if count == 1 {
             let raw = cdp.evaluate(&button_js(true)).await.unwrap_or(Value::Null);
-            let point: Value = serde_json::from_str(raw.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
+            let point: Value =
+                serde_json::from_str(raw.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
             if point.get("blocked").and_then(Value::as_bool) == Some(true) {
                 return Err("无法确认豆包签到按钮的可点击位置，已停止签到。".into());
             }
@@ -1065,7 +1086,11 @@ async fn run_browser(browser: &mut Browser, session: &Session) -> Result<Outcome
     // below can only accept a response to this single click.
     let before_claims = {
         let expression = "(()=>{const l=window.__a3CheckinLog||[];return l.filter(e=>e.kind==='response'&&typeof e.url==='string'&&e.url.includes('/alice/ug/campaign/landing/checkin')).length;})()";
-        cdp.evaluate(expression).await.ok().and_then(|v| v.as_i64()).unwrap_or(0)
+        cdp.evaluate(expression)
+            .await
+            .ok()
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
     };
     cdp.call_page(
         "Input.dispatchMouseEvent",
@@ -1092,7 +1117,8 @@ async fn run_browser(browser: &mut Browser, session: &Session) -> Result<Outcome
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
         if count > before_claims {
-            if let Some((http, payload)) = get_log(cdp, "/alice/ug/campaign/landing/checkin").await {
+            if let Some((http, payload)) = get_log(cdp, "/alice/ug/campaign/landing/checkin").await
+            {
                 let mut outcome = parse_claim(&payload, http)?;
                 outcome.streak = activity.streak;
                 if outcome.reward.is_none() {
@@ -1164,14 +1190,22 @@ mod tests {
     #[ignore = "submits the one real daily Doubao check-in when not already checked in"]
     async fn live_doubao_checkin_runs() {
         let outcome = run().await.expect("doubao checkin should complete");
-        println!("status={} message={} reward={:?}", outcome.status, outcome.message, outcome.reward);
-        assert!(matches!(outcome.status.as_str(), "claimed" | "already" | "unavailable"));
+        println!(
+            "status={} message={} reward={:?}",
+            outcome.status, outcome.message, outcome.reward
+        );
+        assert!(matches!(
+            outcome.status.as_str(),
+            "claimed" | "already" | "unavailable"
+        ));
     }
 
     #[test]
     fn expired_session_and_missing_task_are_reported_plainly() {
         let expired = json!({"code": 710012001, "msg": "登录已过期"});
-        assert!(parse_activity(&expired, 200).unwrap_err().contains("登录已过期"));
+        assert!(parse_activity(&expired, 200)
+            .unwrap_err()
+            .contains("登录已过期"));
         let empty = json!({"code": 0, "data": {"campaign_group_code": "pc_incentive_task_mvp_v3", "tasks": []}});
         assert!(parse_activity(&empty, 200).unwrap().is_none());
     }

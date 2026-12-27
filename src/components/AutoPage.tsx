@@ -1,6 +1,7 @@
 import { useState } from "react";
-import { ArrowRight, Check, RefreshCw, Search } from "lucide-react";
+import { ArrowRight, Check, LockKeyhole, RefreshCw, Search } from "lucide-react";
 import type { ModelInfo, ProviderConfig } from "../bindings";
+import { creditMultiplierLabel, creditMultiplierTitle } from "../credit";
 import { CopyButton } from "./CopyButton";
 import { providerLabel, ProviderMark } from "./icons";
 
@@ -44,6 +45,7 @@ export function AutoPage({ models, providers, value, busy, onSelect, onRefresh }
         <p className="muted">
           {!current ? "未找到映射模型，请刷新列表或重新选择。" :
             !enabled.has(current.provider) ? "映射的供应商未启用，请启用或切换模型。" :
+            current.locked ? (current.lockReason || "当前账号的会员等级无法使用此模型，请切换其他模型。") :
             "在 CC Switch 选择 auto。在这里切换模型，下一次请求生效。"}
         </p>
       </section>
@@ -71,14 +73,28 @@ export function AutoPage({ models, providers, value, busy, onSelect, onRefresh }
           <div className="auto-options">
             {rows.map(m => {
               const selected = m.clientId === value;
-              const disabled = !enabled.has(m.provider);
+              const providerDisabled = !enabled.has(m.provider);
+              const lockTitle = m.lockReason || "当前账号的会员等级无法使用此模型";
+              const multiplier = creditMultiplierLabel(m.creditMultiplier);
               return (
                 <button key={m.clientId} type="button" aria-pressed={selected}
-                  disabled={busy || disabled} onClick={() => !selected && onSelect(m.clientId)}>
+                  disabled={busy || providerDisabled || m.locked} title={m.locked ? lockTitle : undefined}
+                  onClick={() => !selected && !m.locked && onSelect(m.clientId)}>
                   <ProviderMark id={m.provider} size={18} />
-                  <span>{m.clientId}</span>
-                  {m.cacheRecommended && <small>{m.id === "minimax-m4" ? "实测命中较少" : "实测有缓存"}</small>}
-                  {disabled ? <span className="muted">未启用</span> : selected && <Check size={17} />}
+                  <span className="auto-name">{m.clientId}</span>
+                  {m.locked && (
+                    <span className="model-lock auto-lock" role="img" aria-label={lockTitle} title={lockTitle}>
+                      <LockKeyhole size={14} aria-hidden="true" />
+                    </span>
+                  )}
+                  {multiplier && (
+                    <span className="model-ratio" title={creditMultiplierTitle(m.creditMultiplier)}>
+                      {multiplier}
+                    </span>
+                  )}
+                  {m.locked ? <small>需要会员</small>
+                    : m.cacheRecommended && <small>{m.id === "minimax-m4" ? "实测命中较少" : "实测有缓存"}</small>}
+                  {providerDisabled ? <span className="muted">未启用</span> : selected && !m.locked && <Check size={17} />}
                 </button>
               );
             })}

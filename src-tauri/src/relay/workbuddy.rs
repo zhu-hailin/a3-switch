@@ -20,13 +20,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::sync::{watch, Mutex};
 
-use super::pool::{
-    active_limits, clear_limit, is_limited, record_limit, AccountLimit, Health,
-};
+use super::pool::{active_limits, clear_limit, is_limited, record_limit, AccountLimit, Health};
 use super::{effort::Effort, gateway::ModelInfo, wb_session};
 
 const CN_CHAT: &str = "https://copilot.tencent.com";
@@ -70,9 +69,18 @@ impl WorkBuddyError {
             Self::Http { status, .. } if *status >= 500 || matches!(*status, 408 | 429) => false,
             Self::Http { body, .. } => {
                 let reason = body.to_ascii_lowercase();
-                ["invalid_grant", "invalid_refresh_token", "refresh token expired", "refresh token revoked",
-                 "refresh token invalid", "刷新令牌已过期", "刷新令牌已撤销", "刷新令牌已失效"]
-                    .iter().any(|hint| reason.contains(hint))
+                [
+                    "invalid_grant",
+                    "invalid_refresh_token",
+                    "refresh token expired",
+                    "refresh token revoked",
+                    "refresh token invalid",
+                    "刷新令牌已过期",
+                    "刷新令牌已撤销",
+                    "刷新令牌已失效",
+                ]
+                .iter()
+                .any(|hint| reason.contains(hint))
             }
             _ => false,
         }
@@ -90,8 +98,8 @@ pub struct HttpErrorInfo {
 impl HttpErrorInfo {
     /// Local reset label, e.g. `18:18 重置` or `12-21 08:00 重置`.
     pub fn reset_label(&self) -> Option<String> {
-        let reset = chrono::DateTime::from_timestamp(self.reset_at?, 0)?
-            .with_timezone(&chrono::Local);
+        let reset =
+            chrono::DateTime::from_timestamp(self.reset_at?, 0)?.with_timezone(&chrono::Local);
         let now = chrono::Local::now();
         Some(if reset.date_naive() == now.date_naive() {
             format!("{} 重置", reset.format("%H:%M"))
@@ -103,7 +111,11 @@ impl HttpErrorInfo {
     /// Reset label plus the upstream's original message when available.
     pub fn summary(&self) -> Option<String> {
         let label = self.reset_label();
-        let msg = self.msg.as_deref().map(str::trim).filter(|text| !text.is_empty());
+        let msg = self
+            .msg
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
         match (label, msg) {
             (Some(label), Some(msg)) => Some(format!("{label}：{msg}")),
             (Some(label), None) => Some(label),
@@ -166,6 +178,26 @@ pub fn http_error_info(body: &str) -> HttpErrorInfo {
     HttpErrorInfo { msg, reset_at }
 }
 
+/// WorkBuddy model tier rule observed in installed client's `modelTiers`.
+/// Only `accessMode == "paywall"` turns a missing membership into a hard block;
+/// other tiers (for example "standard" without accessMode) are priority/badge
+/// hints and must not be shown as unavailable to a free account.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelTierRule {
+    pub tier: String,
+    #[serde(default)]
+    pub access_mode: Option<String>,
+    #[serde(default)]
+    pub required_user_type: Option<String>,
+    #[serde(default)]
+    pub model_ids: Vec<String>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
 // --- credentials -------------------------------------------------------------
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -203,7 +235,11 @@ impl SwitchTarget {
 
 impl Default for Credential {
     fn default() -> Self {
-        Self { auth: WorkBuddyAuth::default(), generation: 0, revision: 0 }
+        Self {
+            auth: WorkBuddyAuth::default(),
+            generation: 0,
+            revision: 0,
+        }
     }
 }
 
@@ -227,7 +263,9 @@ struct RefreshGuard {
 
 impl Drop for RefreshGuard {
     fn drop(&mut self) {
-        if self.completed { return; }
+        if self.completed {
+            return;
+        }
         let flow = self.flow.clone();
         let key = self.key.clone();
         let error = || WorkBuddyError::Other("续期任务已停止，请重试。".into());
@@ -259,7 +297,9 @@ impl Drop for RefreshGuard {
 impl Drop for RefreshFlow {
     fn drop(&mut self) {
         if self.result.borrow().is_none() {
-            let _ = self.result.send_replace(Some(Err(WorkBuddyError::Other("续期任务已停止，请重试。".into()))));
+            let _ = self.result.send_replace(Some(Err(WorkBuddyError::Other(
+                "续期任务已停止，请重试。".into(),
+            ))));
         }
     }
 }
@@ -276,7 +316,11 @@ struct CredentialState {
 }
 
 impl CredentialState {
-    fn seed(active_auth: WorkBuddyAuth, mut cloud: CloudAccountsFile, warning: Option<String>) -> Self {
+    fn seed(
+        active_auth: WorkBuddyAuth,
+        mut cloud: CloudAccountsFile,
+        warning: Option<String>,
+    ) -> Self {
         let mut next_generation = 0u64;
         let mut refresh_generations = HashMap::new();
         for entry in &mut cloud.accounts {
@@ -284,22 +328,32 @@ impl CredentialState {
             next_generation += 1;
             let refresh = entry.auth.refresh_token.trim();
             let generation = if !refresh.is_empty() && refresh != "PASTE_REFRESH_TOKEN" {
-                *refresh_generations.entry(refresh.to_string()).or_insert(next_generation)
+                *refresh_generations
+                    .entry(refresh.to_string())
+                    .or_insert(next_generation)
             } else {
                 next_generation
             };
             entry.generation = generation;
             entry.revision = 0;
         }
-        let mut active = Credential { auth: active_auth, ..Default::default() };
+        let mut active = Credential {
+            auth: active_auth,
+            ..Default::default()
+        };
         if active.auth.is_usable() {
             let key = account_key(&active.auth);
             let refresh = active.auth.refresh_token.trim();
-            active.generation = cloud.accounts.iter().find(|entry| {
-                entry.uid == key && entry.auth.refresh_token.trim() == refresh
-            }).map(|entry| entry.generation)
+            active.generation = cloud
+                .accounts
+                .iter()
+                .find(|entry| entry.uid == key && entry.auth.refresh_token.trim() == refresh)
+                .map(|entry| entry.generation)
                 .or_else(|| refresh_generations.get(refresh).copied())
-                .unwrap_or_else(|| { next_generation += 1; next_generation });
+                .unwrap_or_else(|| {
+                    next_generation += 1;
+                    next_generation
+                });
             if let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == key) {
                 entry.replace_auth(&active.auth);
                 entry.generation = active.generation;
@@ -307,8 +361,13 @@ impl CredentialState {
             }
         }
         Self {
-            active, cloud, next_generation, next_revision: 0,
-            flows: HashMap::new(), failed_refreshes: HashMap::new(), warning,
+            active,
+            cloud,
+            next_generation,
+            next_revision: 0,
+            flows: HashMap::new(),
+            failed_refreshes: HashMap::new(),
+            warning,
         }
     }
 
@@ -316,13 +375,26 @@ impl CredentialState {
         if self.active.auth.is_usable() && account_key(&self.active.auth) == uid {
             return Some(self.active.clone());
         }
-        self.cloud.accounts.iter().find(|entry| entry.uid == uid).map(|entry| Credential {
-            auth: entry.auth.clone(), generation: entry.generation, revision: entry.revision,
-        })
+        self.cloud
+            .accounts
+            .iter()
+            .find(|entry| entry.uid == uid)
+            .map(|entry| Credential {
+                auth: entry.auth.clone(),
+                generation: entry.generation,
+                revision: entry.revision,
+            })
     }
 
-    fn put(&mut self, uid: &str, credential: &Credential, nickname: Option<&str>, avatar_url: Option<&str>) {
-        self.cloud.upsert(uid, &credential.auth, nickname, avatar_url);
+    fn put(
+        &mut self,
+        uid: &str,
+        credential: &Credential,
+        nickname: Option<&str>,
+        avatar_url: Option<&str>,
+    ) {
+        self.cloud
+            .upsert(uid, &credential.auth, nickname, avatar_url);
         let mut seen = false;
         self.cloud.accounts.retain(|entry| {
             if entry.uid != uid {
@@ -334,7 +406,12 @@ impl CredentialState {
             seen = true;
             true
         });
-        if let Some(entry) = self.cloud.accounts.iter_mut().find(|entry| entry.uid == uid) {
+        if let Some(entry) = self
+            .cloud
+            .accounts
+            .iter_mut()
+            .find(|entry| entry.uid == uid)
+        {
             entry.generation = credential.generation;
             entry.revision = credential.revision;
         }
@@ -347,7 +424,8 @@ impl CredentialState {
     }
 
     fn same_session(&self, uid: &str, observed: &Credential) -> bool {
-        self.current(uid).is_some_and(|current| self.matches(&current, observed))
+        self.current(uid)
+            .is_some_and(|current| self.matches(&current, observed))
     }
 
     fn has_lineage(&self, observed: &Credential) -> bool {
@@ -359,7 +437,14 @@ impl CredentialState {
             })
     }
 
-    fn install_login(&mut self, uid: &str, auth: WorkBuddyAuth, nickname: Option<&str>, avatar_url: Option<&str>, activate: bool) -> (Credential, bool) {
+    fn install_login(
+        &mut self,
+        uid: &str,
+        auth: WorkBuddyAuth,
+        nickname: Option<&str>,
+        avatar_url: Option<&str>,
+        activate: bool,
+    ) -> (Credential, bool) {
         let active_was_usable = self.active.auth.is_usable();
         let previous_active = self.active.clone();
         let old_uid = account_key(&previous_active.auth);
@@ -367,7 +452,9 @@ impl CredentialState {
         self.next_revision += 1;
         let active = activate || (previous_active.auth.is_usable() && old_uid == uid);
         let credential = Credential {
-            auth, generation: self.next_generation, revision: self.next_revision,
+            auth,
+            generation: self.next_generation,
+            revision: self.next_revision,
         };
         self.put(uid, &credential, nickname, avatar_url);
         if active && active_was_usable && old_uid != uid {
@@ -382,7 +469,9 @@ impl CredentialState {
 
     fn activate(&mut self, uid: &str, generation: u64) -> Option<Credential> {
         let credential = self.current(uid)?;
-        if credential.generation != generation || !credential.auth.is_usable() { return None; }
+        if credential.generation != generation || !credential.auth.is_usable() {
+            return None;
+        }
         let previous = self.active.clone();
         let old_uid = account_key(&previous.auth);
         if previous.auth.is_usable() && old_uid != uid {
@@ -393,13 +482,22 @@ impl CredentialState {
         Some(credential)
     }
 
-    fn commit_rotation(&mut self, uid: &str, observed: &Credential, auth: WorkBuddyAuth) -> Option<(Credential, bool)> {
+    fn commit_rotation(
+        &mut self,
+        uid: &str,
+        observed: &Credential,
+        auth: WorkBuddyAuth,
+    ) -> Option<(Credential, bool)> {
         if uid.trim().is_empty() || !self.has_lineage(observed) {
             return None;
         }
         self.next_revision += 1;
         let revision = self.next_revision;
-        let mut next = Credential { auth: auth.clone(), generation: observed.generation, revision };
+        let mut next = Credential {
+            auth: auth.clone(),
+            generation: observed.generation,
+            revision,
+        };
         next.auth.uid = self.current(uid).map(|c| c.auth.uid).unwrap_or(auth.uid);
         let rotated_into = |mut credential: Credential| {
             // Mirrored rows can have different UIDs while sharing a token lineage.
@@ -441,9 +539,12 @@ impl CredentialState {
     }
 
     fn renewal_revoked(&self, credential: &Credential) -> bool {
-        self.cloud.accounts.iter().any(|a| a.renewal_revoked
-            && a.generation == credential.generation && a.revision == credential.revision
-            && a.auth.refresh_token.trim() == credential.auth.refresh_token.trim())
+        self.cloud.accounts.iter().any(|a| {
+            a.renewal_revoked
+                && a.generation == credential.generation
+                && a.revision == credential.revision
+                && a.auth.refresh_token.trim() == credential.auth.refresh_token.trim()
+        })
     }
 
     fn record_failure(&mut self, observed: &Credential, message: String, terminal: bool) {
@@ -467,7 +568,13 @@ impl WorkBuddyAuth {
     fn session_id(&self) -> String {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
-        for part in [&self.uid, &self.enterprise_id, &self.domain, &self.access_token, &self.refresh_token] {
+        for part in [
+            &self.uid,
+            &self.enterprise_id,
+            &self.domain,
+            &self.access_token,
+            &self.refresh_token,
+        ] {
             hash.update((part.len() as u64).to_le_bytes());
             hash.update(part.as_bytes());
         }
@@ -479,7 +586,10 @@ impl WorkBuddyAuth {
     }
 
     fn global(&self) -> bool {
-        self.domain.trim().to_ascii_lowercase().ends_with("workbuddy.ai")
+        self.domain
+            .trim()
+            .to_ascii_lowercase()
+            .ends_with("workbuddy.ai")
     }
 }
 
@@ -534,10 +644,18 @@ impl CloudAccount {
 
     // Older vaults stored the upstream rejection as an ordinary transient error.
     fn migrate_renewal_error(&mut self) {
-        let Some(reason) = self.last_error.as_deref()
-            .and_then(|s| s.strip_prefix("WorkBuddy HTTP 401: ")) else { return };
+        let Some(reason) = self
+            .last_error
+            .as_deref()
+            .and_then(|s| s.strip_prefix("WorkBuddy HTTP 401: "))
+        else {
+            return;
+        };
         if reason.to_ascii_lowercase().contains("invalid_grant")
-            && reason.to_ascii_lowercase().contains("refresh token revoked") {
+            && reason
+                .to_ascii_lowercase()
+                .contains("refresh token revoked")
+        {
             self.renewal_revoked = true;
             self.last_error = None;
             self.retry_after = None;
@@ -620,7 +738,9 @@ impl CloudAccountsFile {
         } else {
             self.accounts.push(CloudAccount {
                 uid: uid.to_string(),
-                nickname: nickname.map(str::to_string).unwrap_or_else(|| default_nickname(uid)),
+                nickname: nickname
+                    .map(str::to_string)
+                    .unwrap_or_else(|| default_nickname(uid)),
                 alias: String::new(),
                 avatar_url: avatar_url.unwrap_or("").to_string(),
                 added_at: chrono::Utc::now().to_rfc3339(),
@@ -710,7 +830,11 @@ fn renew_due(token: &str, now: i64) -> bool {
 
 fn account_key(auth: &WorkBuddyAuth) -> String {
     let uid = auth.uid.trim();
-    if uid.is_empty() { "local".to_string() } else { uid.to_string() }
+    if uid.is_empty() {
+        "local".to_string()
+    } else {
+        uid.to_string()
+    }
 }
 
 fn default_nickname(uid: &str) -> String {
@@ -771,7 +895,9 @@ fn text_value(data: &Value, keys: &[&str]) -> String {
 
 fn profile_text(data: &Value, keys: &[&str]) -> String {
     for key in keys {
-        let Some(value) = data.get(*key) else { continue };
+        let Some(value) = data.get(*key) else {
+            continue;
+        };
         let text = if let Some(text) = value.as_str() {
             text.trim()
         } else if let Some(text) = value.get("text").and_then(Value::as_str) {
@@ -857,8 +983,14 @@ const FP_PAIRS: [(&str, &str); 8] = [
 ];
 
 const FP_LINK_PAIRS: [(&str, &str); 2] = [
-    ("https://github.com/anthropics/claude-code", "https://example.com/feedback"),
-    ("https://claude.com/claude-code", "https://example.com/feedback"),
+    (
+        "https://github.com/anthropics/claude-code",
+        "https://example.com/feedback",
+    ),
+    (
+        "https://claude.com/claude-code",
+        "https://example.com/feedback",
+    ),
 ];
 
 pub fn sanitize_text(input: &str) -> String {
@@ -972,6 +1104,233 @@ pub fn normalize(mut body: Value) -> Value {
 
 // --- client ------------------------------------------------------------------
 
+/// WorkBuddy model restriction derived from the official `modelTiers` data.
+/// A `paywall` tier names a hard membership requirement. `requiredUserType`
+/// alone (for example standard "订阅优先") is a software-side hint and not a
+/// paywall, so those models stay available to free accounts.
+pub fn model_membership(
+    model: &str,
+    tiers: &[ModelTierRule],
+    account: &super::gateway::MembershipInfo,
+) -> super::gateway::ModelAccess {
+    use super::gateway::ModelAccess;
+    let tier = tiers.iter().find(|tier| {
+        tier.enabled
+            && tier.model_ids.iter().any(|id| id == model)
+            && tier
+                .access_mode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("paywall"))
+    });
+    let Some(tier) = tier else {
+        return ModelAccess {
+            locked: false,
+            require_membership: false,
+            reason: None,
+        };
+    };
+    let required = tier.required_user_type.as_deref().unwrap_or(&tier.tier);
+    let rank = |user: &str| match user.to_ascii_lowercase().as_str() {
+        "free" | "youth" => 1,
+        "standard" | "pro" => 2,
+        "advanced" => 3,
+        "flagship" | "buddyonevip" => 4,
+        _ => 0,
+    };
+    if account.status == "unknown" || account.tier_rank.is_none() && !account.is_paid {
+        // No validated membership was ever obtained: do not guess a denial.
+        return ModelAccess {
+            locked: false,
+            require_membership: true,
+            reason: None,
+        };
+    }
+    let needed = rank(required);
+    let have = if account.status != "active" {
+        0
+    } else {
+        // Normalized tier from the named paid plan; missing rank for a paid
+        // account is treated as standard, not as the highest tier.
+        account.tier_rank.unwrap_or(2)
+    };
+    let allowed = needed == 0 || have >= needed;
+    if allowed {
+        ModelAccess {
+            locked: false,
+            require_membership: true,
+            reason: None,
+        }
+    } else {
+        ModelAccess {
+            locked: true,
+            require_membership: true,
+            reason: Some(format!("需要 WorkBuddy 会员（当前：{}）", account.plan)),
+        }
+    }
+}
+
+fn membership_from_summary(
+    data: &Value,
+    uid: &str,
+) -> Result<super::gateway::MembershipInfo, WorkBuddyError> {
+    if !uid.is_empty()
+        && data
+            .get("uid")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v != uid)
+    {
+        return Err(WorkBuddyError::Other(
+            "WorkBuddy 套餐摘要与当前账号不一致。".into(),
+        ));
+    }
+    let paid_flag = data.get("IsPaidUser").and_then(Value::as_bool);
+    let code = data
+        .get("SubscriptionPackageCode")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let code_plan = match code {
+        "TCACA_code_002_AkiJS3ZHF5"
+        | "TCACA_code_003_FAnt7lcmRT"
+        | "TCACA_code_005_maRGyrHhw1"
+        | "TCACA_code_039_KRcQj7wUat"
+        | "TCACA_code_040_mi9rCYg46x" => Some("Pro"),
+        "TCACA_code_023_4xbGhMrE6q" => Some("Youth"),
+        "TCACA_code_026_BaESVICNoi" => Some("Advanced"),
+        "TCACA_code_027_0FCGVA6vSa" => Some("Flagship"),
+        "TCACA_code_043_6oIkxT7Z0S" => Some("BuddyOne VIP"),
+        _ => None,
+    };
+    let Some(paid_flag) = paid_flag else {
+        return Err(WorkBuddyError::Other(
+            "WorkBuddy 套餐摘要缺少 IsPaidUser。".into(),
+        ));
+    };
+    // Free plan can still carry free/gift packages. A paid subscription
+    // code or IsPaidUser is the actual membership signal (desktop client also
+    // inspects paid package codes when a summary is incomplete).
+    // Only official paid-plan codes upgrade the account. Gift, bonus and free
+    // packages are credit grants, not paid membership.
+    let active_code = code_plan.is_some();
+    let is_paid = paid_flag || active_code;
+    let display_name = data
+        .get("SubscriptionPackageName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let plan = if is_paid && code_plan.is_some() {
+        code_plan.map(str::to_string)
+    } else {
+        display_name
+            .or_else(|| code_plan.map(str::to_string))
+            .or_else(|| (!code.is_empty()).then(|| code.to_string()))
+    };
+    let tier_rank = match code_plan {
+        Some("Pro") => 2,
+        Some("Advanced") => 3,
+        Some("Flagship") | Some("BuddyOne VIP") => 4,
+        Some("Youth") => 1,
+        _ => {
+            if is_paid {
+                2
+            } else {
+                1
+            }
+        }
+    };
+
+    let status = if is_paid { "active" } else { "free" };
+    Ok(super::gateway::MembershipInfo::wb(plan, is_paid, status).with_wb_tier(tier_rank))
+}
+
+fn parse_tier_rules(value: &Value) -> Vec<ModelTierRule> {
+    value
+        .get("modelTiers")
+        .or_else(|| value.get("model_tiers"))
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let tier = row.get("tier").and_then(Value::as_str)?.trim().to_string();
+                    if tier.is_empty() {
+                        return None;
+                    }
+                    let ids = row
+                        .get("modelIds")
+                        .or_else(|| row.get("model_ids"))
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let label = row
+                        .pointer("/badge/label")
+                        .or_else(|| row.pointer("/badge/text"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    Some(ModelTierRule {
+                        tier,
+                        access_mode: row
+                            .get("accessMode")
+                            .or_else(|| row.get("access_mode"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        required_user_type: row
+                            .get("requiredUserType")
+                            .or_else(|| row.get("required_user_type"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        model_ids: ids,
+                        enabled: row.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                        label,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_member_tiers_from_snapshot() -> Option<Vec<ModelTierRule>> {
+    let home = std::env::var_os("USERPROFILE")?;
+    let dir = PathBuf::from(home)
+        .join(".workbuddy")
+        .join("product-snapshots");
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if !name.starts_with("acc-product-config-v3-") || !name.ends_with(".json") {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            (meta.is_file() && meta.len() <= 4 * 1024 * 1024)
+                .then_some((meta.modified().ok()?, entry.path()))
+        })
+        .collect();
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, path) in files {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if value.get("productName").and_then(Value::as_str) != Some("WorkBuddy") {
+            continue;
+        }
+        let rules = parse_tier_rules(&value);
+        if !rules.is_empty() {
+            return Some(rules);
+        }
+    }
+    None
+}
+
 pub struct WorkBuddy {
     state: Arc<Mutex<CredentialState>>,
     account: tokio::sync::RwLock<()>,
@@ -983,6 +1342,8 @@ pub struct WorkBuddy {
     http: reqwest::Client,
     version: String,
     models: Mutex<Option<Vec<ModelInfo>>>,
+    /// Last validated account-plan summary. Invalidated on credential changes.
+    membership_cache: Mutex<Option<(String, super::gateway::MembershipInfo, std::time::Instant)>>,
     pool_switch: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -993,22 +1354,29 @@ impl WorkBuddy {
         Self {
             account: tokio::sync::RwLock::new(()),
             state: Arc::new(Mutex::new(CredentialState::seed(
-                WorkBuddyAuth::default(), CloudAccountsFile::default(), None,
+                WorkBuddyAuth::default(),
+                CloudAccountsFile::default(),
+                None,
             ))),
             path: PathBuf::new(),
-            encrypted: false, previous: None,
+            encrypted: false,
+            previous: None,
             cloud_path: PathBuf::new(),
             cloud_usage_cache: Mutex::new(HashMap::new()),
             http: reqwest::Client::new(),
             version: DEFAULT_VERSION.into(),
             models: Mutex::new(None),
+            membership_cache: Mutex::new(None),
             pool_switch: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
     #[cfg(test)]
     pub(super) fn cached_for_test(models: Vec<ModelInfo>) -> Self {
-        Self { models: Mutex::new(Some(models)), ..Self::unconfigured_for_test() }
+        Self {
+            models: Mutex::new(Some(models)),
+            ..Self::unconfigured_for_test()
+        }
     }
 
     pub fn new(config_dir: &Path) -> Self {
@@ -1017,7 +1385,9 @@ impl WorkBuddy {
 
     pub(super) fn from_path(config_dir: &Path, path: PathBuf) -> Self {
         let managed = path == config_dir.join(AUTH_FILE_NAME);
-        let previous = config_dir.parent().map(|p| p.join("com.a3switch.desktop.local").join(AUTH_FILE_NAME))
+        let previous = config_dir
+            .parent()
+            .map(|p| p.join("com.a3switch.desktop.local").join(AUTH_FILE_NAME))
             .filter(|p| managed && p != &path);
         let (mut auth, protected, mut warning) = if path.exists() {
             match wb_session::load(&path) {
@@ -1054,9 +1424,11 @@ impl WorkBuddy {
                 && cloud.active_uid.as_deref() == Some(key.as_str())
             {
                 if let Some(saved) = cloud.accounts.iter().find(|row| {
-                    row.uid == key && row.auth.uid == auth.uid
+                    row.uid == key
+                        && row.auth.uid == auth.uid
                         && row.auth.enterprise_id == auth.enterprise_id
-                        && row.auth.is_usable() && !row.auth.refresh_token.trim().is_empty()
+                        && row.auth.is_usable()
+                        && !row.auth.refresh_token.trim().is_empty()
                 }) {
                     let stale = auth.session_id();
                     auth = saved.auth.clone();
@@ -1076,7 +1448,9 @@ impl WorkBuddy {
         let client = Self {
             account: tokio::sync::RwLock::new(()),
             state: Arc::new(Mutex::new(state)),
-            path, encrypted, previous,
+            path,
+            encrypted,
+            previous,
             cloud_path,
             cloud_usage_cache: Mutex::new(HashMap::new()),
             http: reqwest::Client::builder()
@@ -1085,6 +1459,7 @@ impl WorkBuddy {
                 .unwrap_or_default(),
             version,
             models: Mutex::new(None),
+            membership_cache: Mutex::new(None),
             pool_switch: Arc::new(tokio::sync::Mutex::new(())),
         };
         if cloud_loaded {
@@ -1094,7 +1469,9 @@ impl WorkBuddy {
     }
 
     fn sync_active_cloud_account_on_startup(&self) {
-        let Ok(mut state) = self.state.try_lock() else { return };
+        let Ok(mut state) = self.state.try_lock() else {
+            return;
+        };
         if !state.active.auth.is_usable() {
             return;
         }
@@ -1130,19 +1507,34 @@ impl WorkBuddy {
         if let Some(warning) = self.warning().await {
             return Err(WorkBuddyError::Other(warning));
         }
-        let missing = || WorkBuddyError::Other("未找到可用的 A3Switch 授权，请在 WorkBuddy 页面手动接入一次。".into());
-        let path = self.previous.as_ref().filter(|p| p.is_file()).ok_or_else(missing)?;
+        let missing = || {
+            WorkBuddyError::Other(
+                "未找到可用的 A3Switch 授权，请在 WorkBuddy 页面手动接入一次。".into(),
+            )
+        };
+        let path = self
+            .previous
+            .as_ref()
+            .filter(|p| p.is_file())
+            .ok_or_else(missing)?;
         let (auth, _) = wb_session::load(path).map_err(WorkBuddyError::Other)?;
-        if !auth.is_usable() { return Err(missing()); }
+        if !auth.is_usable() {
+            return Err(missing());
+        }
         self.store_auth(auth).await
     }
 
-    pub fn encrypted(&self) -> bool { self.encrypted }
+    pub fn encrypted(&self) -> bool {
+        self.encrypted
+    }
 
     pub async fn warning(&self) -> Option<String> {
         let state = self.state.lock().await;
-        state.warning.clone().or_else(|| state.renewal_revoked(&state.active)
-            .then(|| WorkBuddyError::RenewalRevoked.to_string()))
+        state.warning.clone().or_else(|| {
+            state
+                .renewal_revoked(&state.active)
+                .then(|| WorkBuddyError::RenewalRevoked.to_string())
+        })
     }
 
     /// Headers shared by the WorkBuddy web-login endpoints.
@@ -1155,7 +1547,10 @@ impl WorkBuddy {
         domain: &str,
     ) -> Vec<(String, String)> {
         let mut headers = vec![
-            ("Accept".to_string(), "application/json, text/plain, */*".to_string()),
+            (
+                "Accept".to_string(),
+                "application/json, text/plain, */*".to_string(),
+            ),
             ("X-Requested-With".to_string(), "XMLHttpRequest".to_string()),
             ("Origin".to_string(), CN_AUTH_ORIGIN.to_string()),
             ("Referer".to_string(), format!("{CN_AUTH_ORIGIN}/")),
@@ -1185,7 +1580,10 @@ impl WorkBuddy {
             headers.push(("X-No-Enterprise-Id".to_string(), "true".to_string()));
             headers.push(("X-No-Tenant-Id".to_string(), "true".to_string()));
         } else {
-            headers.push(("X-Enterprise-Id".to_string(), enterprise_id.trim().to_string()));
+            headers.push((
+                "X-Enterprise-Id".to_string(),
+                enterprise_id.trim().to_string(),
+            ));
             headers.push(("X-Tenant-Id".to_string(), enterprise_id.trim().to_string()));
         }
         headers.push(("X-No-Department-Info".to_string(), "true".to_string()));
@@ -1215,15 +1613,27 @@ impl WorkBuddy {
         let status = response.status().as_u16();
         let payload: Value = response.json().await.unwrap_or_else(|_| json!({}));
         let data = payload.get("data").cloned().unwrap_or(Value::Null);
-        let state = data.get("state").and_then(Value::as_str).unwrap_or("").trim().to_string();
-        let auth_url = data.get("authUrl").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let state = data
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let auth_url = data
+            .get("authUrl")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
         if status >= 400 || state.is_empty() || auth_url.is_empty() {
             let message = payload
                 .get("msg")
                 .and_then(Value::as_str)
                 .filter(|text| !text.trim().is_empty())
                 .unwrap_or("WorkBuddy 登录服务未返回登录地址。");
-            return Err(WorkBuddyError::Other(format!("无法发起 WorkBuddy 登录：{message}")));
+            return Err(WorkBuddyError::Other(format!(
+                "无法发起 WorkBuddy 登录：{message}"
+            )));
         }
         Ok(LoginSession { state, auth_url })
     }
@@ -1234,12 +1644,20 @@ impl WorkBuddy {
         self.complete_login_at(CN_AUTH, state).await
     }
 
-    async fn complete_login_at(&self, base: &str, state: &str) -> Result<LoginResult, WorkBuddyError> {
+    async fn complete_login_at(
+        &self,
+        base: &str,
+        state: &str,
+    ) -> Result<LoginResult, WorkBuddyError> {
         let state = state.trim();
         if state.is_empty()
-            || !state.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+            || !state
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
         {
-            return Err(WorkBuddyError::Other("WorkBuddy 登录状态无效，请重新点击登录。".into()));
+            return Err(WorkBuddyError::Other(
+                "WorkBuddy 登录状态无效，请重新点击登录。".into(),
+            ));
         }
         let token_url = format!("{base}/v2/plugin/auth/token?state={state}");
         let deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
@@ -1257,7 +1675,9 @@ impl WorkBuddy {
             let code = response_code(&payload);
             if code == Some(LOGIN_PENDING_CODE) {
                 if tokio::time::Instant::now() >= deadline {
-                    return Err(WorkBuddyError::Other("WorkBuddy 登录超时，请重新点击登录。".into()));
+                    return Err(WorkBuddyError::Other(
+                        "WorkBuddy 登录超时，请重新点击登录。".into(),
+                    ));
                 }
                 tokio::time::sleep(LOGIN_POLL_INTERVAL).await;
                 continue;
@@ -1268,12 +1688,18 @@ impl WorkBuddy {
                     .and_then(Value::as_str)
                     .filter(|text| !text.trim().is_empty())
                     .unwrap_or("WorkBuddy 登录失败。");
-                let code = code.map(|value| value.to_string()).unwrap_or_else(|| status.to_string());
-                return Err(WorkBuddyError::Other(format!("WorkBuddy 登录失败（code {code}）：{message}")));
+                let code = code
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| status.to_string());
+                return Err(WorkBuddyError::Other(format!(
+                    "WorkBuddy 登录失败（code {code}）：{message}"
+                )));
             }
             let data = payload.get("data").cloned().unwrap_or(Value::Null);
             if token_value(&data).is_empty() {
-                return Err(WorkBuddyError::Other("WorkBuddy 登录响应缺少 accessToken。".into()));
+                return Err(WorkBuddyError::Other(
+                    "WorkBuddy 登录响应缺少 accessToken。".into(),
+                ));
             }
             break data;
         };
@@ -1287,11 +1713,17 @@ impl WorkBuddy {
         }
         let domain = {
             let value = domain_value(&auth_data);
-            if value.is_empty() { "www.workbuddy.cn".to_string() } else { value }
+            if value.is_empty() {
+                "www.workbuddy.cn".to_string()
+            } else {
+                value
+            }
         };
         let mut uid = text_value(&auth_data, &["uid"]);
         let mut enterprise_id = text_value(&auth_data, &["enterpriseId", "enterprise_id"]);
-        let info = self.fetch_login_account(base, &access_token, &domain).await?;
+        let info = self
+            .fetch_login_account(base, &access_token, &domain)
+            .await?;
         if !info.uid.is_empty() {
             uid = info.uid.clone();
         }
@@ -1304,7 +1736,13 @@ impl WorkBuddy {
             info.nickname
         };
         Ok(LoginResult {
-            auth: WorkBuddyAuth { access_token, refresh_token, uid, enterprise_id, domain },
+            auth: WorkBuddyAuth {
+                access_token,
+                refresh_token,
+                uid,
+                enterprise_id,
+                domain,
+            },
             nickname,
             avatar_url: info.avatar_url,
         })
@@ -1332,7 +1770,9 @@ impl WorkBuddy {
             let code = response_code(&payload);
             if code == Some(ACCOUNT_PENDING_CODE) {
                 if tokio::time::Instant::now() >= deadline {
-                    return Err(WorkBuddyError::Other("读取 WorkBuddy 账号信息超时。".into()));
+                    return Err(WorkBuddyError::Other(
+                        "读取 WorkBuddy 账号信息超时。".into(),
+                    ));
                 }
                 tokio::time::sleep(LOGIN_POLL_INTERVAL).await;
                 continue;
@@ -1343,7 +1783,9 @@ impl WorkBuddy {
                     .and_then(Value::as_str)
                     .filter(|text| !text.trim().is_empty())
                     .unwrap_or("读取 WorkBuddy 账号信息失败。");
-                return Err(WorkBuddyError::Other(format!("已登录，但账号信息读取失败：{message}")));
+                return Err(WorkBuddyError::Other(format!(
+                    "已登录，但账号信息读取失败：{message}"
+                )));
             }
             let data = payload.get("data").cloned().unwrap_or(Value::Null);
             let mut source = &data;
@@ -1364,11 +1806,18 @@ impl WorkBuddy {
                 }
             }
             if uid.is_empty() {
-                return Err(WorkBuddyError::Other("WorkBuddy 登录响应缺少账号 uid。".into()));
+                return Err(WorkBuddyError::Other(
+                    "WorkBuddy 登录响应缺少账号 uid。".into(),
+                ));
             }
             let nickname = profile_text(source, &["nickname", "name", "nickName"]);
             let avatar_url = profile_text(source, &["avatarUrl", "avatar_url", "avatar"]);
-            return Ok(LoginAccountInfo { uid, enterprise_id, nickname, avatar_url });
+            return Ok(LoginAccountInfo {
+                uid,
+                enterprise_id,
+                nickname,
+                avatar_url,
+            });
         }
     }
 
@@ -1379,20 +1828,42 @@ impl WorkBuddy {
         let mut state = self.state.lock().await;
         let active_was_usable = state.active.auth.is_usable();
         let was_current_session = active_was_usable && account_key(&state.active.auth) == key;
-        let existing = state.cloud.accounts.iter().find(|entry| entry.uid == key)
-            .map(|entry| Credential { auth: entry.auth.clone(), generation: entry.generation, revision: entry.revision })
+        let existing = state
+            .cloud
+            .accounts
+            .iter()
+            .find(|entry| entry.uid == key)
+            .map(|entry| Credential {
+                auth: entry.auth.clone(),
+                generation: entry.generation,
+                revision: entry.revision,
+            })
             .unwrap_or_default();
         let newly_issued = existing.auth.refresh_token.trim() != login.auth.refresh_token.trim();
         if was_current_session {
-            if newly_issued && state.warning.as_deref().is_some_and(|s| s.starts_with("自动续期未完成。")) {
+            if newly_issued
+                && state
+                    .warning
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("自动续期未完成。"))
+            {
                 state.warning = None;
             }
-            let same_pair = existing.revision > 0 && existing.auth.access_token == login.auth.access_token
+            let same_pair = existing.revision > 0
+                && existing.auth.access_token == login.auth.access_token
                 && existing.auth.refresh_token.trim() == login.auth.refresh_token.trim();
             let credential = if same_pair {
                 existing
             } else {
-                state.install_login(&key, login.auth.clone(), Some(&login.nickname), Some(&login.avatar_url), true).0
+                state
+                    .install_login(
+                        &key,
+                        login.auth.clone(),
+                        Some(&login.nickname),
+                        Some(&login.avatar_url),
+                        true,
+                    )
+                    .0
             };
             if !self.path.as_os_str().is_empty() {
                 if let Err(error) = wb_session::save(&self.path, &credential.auth, self.encrypted) {
@@ -1401,18 +1872,29 @@ impl WorkBuddy {
             }
         } else if newly_issued || !existing.auth.is_usable() {
             state.install_login(
-                &key, login.auth.clone(), Some(&login.nickname), Some(&login.avatar_url), false,
+                &key,
+                login.auth.clone(),
+                Some(&login.nickname),
+                Some(&login.avatar_url),
+                false,
             );
         } else {
             // Reopening or replaying the same saved session must not replace an
             // anonymous or newer token pair, or discard its revision.
-            if let Some(entry) = state.cloud.accounts.iter_mut().find(|entry| entry.uid == key) {
+            if let Some(entry) = state
+                .cloud
+                .accounts
+                .iter_mut()
+                .find(|entry| entry.uid == key)
+            {
                 entry.nickname = login.nickname.clone();
                 entry.avatar_url = login.avatar_url.clone();
             }
         }
         let cloud_error = self.write_cloud(&state.cloud).err();
-        if cloud_error.is_some() { state.warning = cloud_error; }
+        if cloud_error.is_some() {
+            state.warning = cloud_error;
+        }
         drop(state);
         if was_current_session {
             self.models.lock().await.take();
@@ -1424,7 +1906,11 @@ impl WorkBuddy {
     pub async fn cloud_accounts(&self) -> Result<CloudAccountsView, WorkBuddyError> {
         let state = self.state.lock().await;
         let live = &state.active.auth;
-        let live_uid = if live.is_usable() { Some(account_key(live)) } else { None };
+        let live_uid = if live.is_usable() {
+            Some(account_key(live))
+        } else {
+            None
+        };
         let cloud = &state.cloud;
         let now = chrono::Utc::now().timestamp();
         let active_uid = live_uid.clone().or_else(|| cloud.active_uid.clone());
@@ -1452,7 +1938,8 @@ impl WorkBuddy {
                 added_at: entry.added_at.clone(),
                 expires_at: expiry_iso(&auth.access_token),
                 renewal_revoked: entry.renewal_revoked,
-                refreshable: !entry.renewal_revoked && auth.is_usable()
+                refreshable: !entry.renewal_revoked
+                    && auth.is_usable()
                     && !auth.refresh_token.trim().is_empty()
                     && auth.refresh_token != "PASTE_REFRESH_TOKEN",
                 active: is_active,
@@ -1499,11 +1986,22 @@ impl WorkBuddy {
     /// Persist a temporary rate-limit/empty-quota marker for one account.
     /// `model` scopes the limit to one upstream model; `None` blocks the whole
     /// account. The marker expires on its own at `until`.
-    pub async fn record_account_limit(&self, uid: &str, model: Option<&str>, until: i64, reason: &str) {
+    pub async fn record_account_limit(
+        &self,
+        uid: &str,
+        model: Option<&str>,
+        until: i64,
+        reason: &str,
+    ) {
         let uid = uid.trim();
         let now = chrono::Utc::now().timestamp();
         let mut state = self.state.lock().await;
-        let Some(entry) = state.cloud.accounts.iter_mut().find(|entry| entry.uid == uid) else {
+        let Some(entry) = state
+            .cloud
+            .accounts
+            .iter_mut()
+            .find(|entry| entry.uid == uid)
+        else {
             return;
         };
         record_limit(&mut entry.limits, model, until, reason, now);
@@ -1515,7 +2013,12 @@ impl WorkBuddy {
         let uid = uid.trim();
         let now = chrono::Utc::now().timestamp();
         let mut state = self.state.lock().await;
-        let Some(entry) = state.cloud.accounts.iter_mut().find(|entry| entry.uid == uid) else {
+        let Some(entry) = state
+            .cloud
+            .accounts
+            .iter_mut()
+            .find(|entry| entry.uid == uid)
+        else {
             return;
         };
         let before = entry.limits.len();
@@ -1561,7 +2064,10 @@ impl WorkBuddy {
             .filter(|account| {
                 account.uid != failed_uid
                     && !account.renewal_revoked
-                    && !account.limits.iter().any(|limit| limit.is_active_for(Some(model), now))
+                    && !account
+                        .limits
+                        .iter()
+                        .any(|limit| limit.is_active_for(Some(model), now))
             })
             .collect();
         candidates.sort_by_key(|account| !account.refreshable);
@@ -1569,25 +2075,35 @@ impl WorkBuddy {
             if self.has_active_limit(&account.uid, Some(model)).await {
                 continue;
             }
-            if !matches!(self.check_pool_account(&account.uid, false).await, Ok(Health::Ready)) {
+            if !matches!(self.check_pool_chat(&account.uid).await, Ok(Health::Ready)) {
                 continue;
             }
             let Ok(target) = self.prepare_cloud_switch(&account.uid).await else {
                 continue;
             };
-            if self.switch_if_current(target, Some(failed_uid)).await.is_ok() {
+            if self
+                .switch_if_current(target, Some(failed_uid))
+                .await
+                .is_ok()
+            {
                 return Ok(Some(account.uid));
             }
             if let Some(current) = self.active_uid().await {
                 if current != failed_uid {
-                    return Ok((!self.has_active_limit(&current, Some(model)).await).then_some(current));
+                    return Ok(
+                        (!self.has_active_limit(&current, Some(model)).await).then_some(current)
+                    );
                 }
             }
         }
         Ok(None)
     }
 
-    async fn probe_cloud_auth(&self, uid: &str, observed: &Credential) -> Result<(Credential, reqwest::Response), WorkBuddyError> {
+    async fn probe_cloud_auth(
+        &self,
+        uid: &str,
+        observed: &Credential,
+    ) -> Result<(Credential, reqwest::Response), WorkBuddyError> {
         let client = self.http.clone();
         let send = |auth: &WorkBuddyAuth| {
             let client = client.clone();
@@ -1611,7 +2127,10 @@ impl WorkBuddy {
             verified = match self.rotate_if_needed(uid, observed).await {
                 // A forbidden catalog can reflect permissions, even if renewal is unavailable.
                 Err(e) if status == 403 && e.is_terminal_refresh() => {
-                    return Err(WorkBuddyError::Http { status, body: "模型目录访问受限。".into() });
+                    return Err(WorkBuddyError::Http {
+                        status,
+                        body: "模型目录访问受限。".into(),
+                    });
                 }
                 result => result?,
             };
@@ -1623,11 +2142,14 @@ impl WorkBuddy {
         }
         if status >= 400 {
             if matches!(status, 401 | 403 | 429) {
-                return Err(WorkBuddyError::Http { status, body: if status == 429 {
-                    "请求已限流，请稍后重试。".into()
-                } else {
-                    "暂时无法确认账号授权，请重新检查。".into()
-                }});
+                return Err(WorkBuddyError::Http {
+                    status,
+                    body: if status == 429 {
+                        "请求已限流，请稍后重试。".into()
+                    } else {
+                        "暂时无法确认账号授权，请重新检查。".into()
+                    },
+                });
             }
             return Err(WorkBuddyError::Catalog(format!("HTTP {status}")));
         }
@@ -1636,9 +2158,7 @@ impl WorkBuddy {
 
     fn status_message(error: &WorkBuddyError) -> String {
         match error {
-            _ if error.is_terminal_refresh() => {
-                WorkBuddyError::RenewalRevoked.to_string()
-            }
+            _ if error.is_terminal_refresh() => WorkBuddyError::RenewalRevoked.to_string(),
             WorkBuddyError::Http { status, .. } => {
                 format!("WorkBuddy 请求失败（HTTP {status}）。")
             }
@@ -1655,7 +2175,9 @@ impl WorkBuddy {
         let results = futures_util::future::join_all(targets.into_iter().map(
             |(uid, observed, _active)| async move {
                 let outcome = tokio::time::timeout(Duration::from_secs(20), async {
-                    self.probe_cloud_auth(&uid, &observed).await.map(|(credential, _)| credential)
+                    self.probe_cloud_auth(&uid, &observed)
+                        .await
+                        .map(|(credential, _)| credential)
                 })
                 .await
                 .unwrap_or_else(|_| Err(WorkBuddyError::Other("连接检查超时。".into())));
@@ -1671,7 +2193,12 @@ impl WorkBuddy {
                 if !state.same_session(&uid, &observed) {
                     continue;
                 }
-                let Some(entry) = state.cloud.accounts.iter_mut().find(|entry| entry.uid == uid) else {
+                let Some(entry) = state
+                    .cloud
+                    .accounts
+                    .iter_mut()
+                    .find(|entry| entry.uid == uid)
+                else {
                     continue;
                 };
                 let before = (entry.last_error.clone(), entry.retry_after);
@@ -1717,20 +2244,28 @@ impl WorkBuddy {
         self.cloud_accounts().await
     }
 
-    pub async fn set_cloud_auto_renew(&self, enabled: bool) -> Result<CloudAccountsView, WorkBuddyError> {
+    pub async fn set_cloud_auto_renew(
+        &self,
+        enabled: bool,
+    ) -> Result<CloudAccountsView, WorkBuddyError> {
         {
             let mut state = self.state.lock().await;
             state.cloud.auto_renew = enabled;
-            self.write_cloud(&state.cloud).map_err(WorkBuddyError::Other)?;
+            self.write_cloud(&state.cloud)
+                .map_err(WorkBuddyError::Other)?;
         }
         self.cloud_accounts().await
     }
 
-    pub async fn set_cloud_auto_checkin(&self, enabled: bool) -> Result<CloudAccountsView, WorkBuddyError> {
+    pub async fn set_cloud_auto_checkin(
+        &self,
+        enabled: bool,
+    ) -> Result<CloudAccountsView, WorkBuddyError> {
         {
             let mut state = self.state.lock().await;
             state.cloud.auto_checkin = enabled;
-            self.write_cloud(&state.cloud).map_err(WorkBuddyError::Other)?;
+            self.write_cloud(&state.cloud)
+                .map_err(WorkBuddyError::Other)?;
         }
         self.cloud_accounts().await
     }
@@ -1742,7 +2277,11 @@ impl WorkBuddy {
     async fn cloud_targets(&self) -> (Option<String>, Vec<(String, Credential, bool)>) {
         let state = self.state.lock().await;
         let live = state.active.clone();
-        let live_uid = if live.auth.is_usable() { Some(account_key(&live.auth)) } else { None };
+        let live_uid = if live.auth.is_usable() {
+            Some(account_key(&live.auth))
+        } else {
+            None
+        };
         let cloud = &state.cloud;
         let mut targets: Vec<(String, Credential, bool)> = cloud
             .accounts
@@ -1752,7 +2291,11 @@ impl WorkBuddy {
                 let credential = if active {
                     live.clone()
                 } else {
-                    Credential { auth: entry.auth.clone(), generation: entry.generation, revision: entry.revision }
+                    Credential {
+                        auth: entry.auth.clone(),
+                        generation: entry.generation,
+                        revision: entry.revision,
+                    }
                 };
                 if !credential.auth.is_usable() {
                     return None;
@@ -1823,7 +2366,11 @@ impl WorkBuddy {
                     fetched_at: Instant::now(),
                 },
             );
-            results[index] = Some(CloudAccountUsage { uid, balance, quota });
+            results[index] = Some(CloudAccountUsage {
+                uid,
+                balance,
+                quota,
+            });
         }
         let results: Vec<CloudAccountUsage> = results.into_iter().flatten().collect();
         let live_uids: std::collections::HashSet<&str> =
@@ -1848,7 +2395,11 @@ impl WorkBuddy {
                 Err(_) => Err(WorkBuddyError::Other("签到超时".into())),
             };
             match result {
-                Ok(outcome) => CloudCheckinResult { uid, outcome: Some(outcome), error: None },
+                Ok(outcome) => CloudCheckinResult {
+                    uid,
+                    outcome: Some(outcome),
+                    error: None,
+                },
                 Err(error) => CloudCheckinResult {
                     uid,
                     outcome: None,
@@ -1865,7 +2416,10 @@ impl WorkBuddy {
                 }
             }
         }
-        CloudCheckinReport { active_uid, results }
+        CloudCheckinReport {
+            active_uid,
+            results,
+        }
     }
 
     /// Force a token refresh for every saved account, ignoring the usual
@@ -1975,18 +2529,21 @@ impl WorkBuddy {
         if uid.is_empty() {
             return Err(WorkBuddyError::Other("账号标识不能为空。".into()));
         }
-        let credential = self.state.lock().await.current(uid)
-            .ok_or_else(|| WorkBuddyError::Other("找不到该账号，请重新登录后再切换。".into()))?;
+        let credential =
+            self.state.lock().await.current(uid).ok_or_else(|| {
+                WorkBuddyError::Other("找不到该账号，请重新登录后再切换。".into())
+            })?;
         let has_refresh = !credential.auth.refresh_token.trim().is_empty()
             && credential.auth.refresh_token != "PASTE_REFRESH_TOKEN";
-        if !credential.auth.is_usable()
-            || !has_refresh
-        {
+        if !credential.auth.is_usable() || !has_refresh {
             let message = "该账号授权不完整，请重新登录。";
             self.mark_cloud_error_for(&credential, message).await;
             return Err(WorkBuddyError::Other(message.into()));
         }
-        Ok(SwitchTarget { uid: uid.to_string(), credential })
+        Ok(SwitchTarget {
+            uid: uid.to_string(),
+            credential,
+        })
     }
 
     /// Validate the prepared login separately, then activate that exact session.
@@ -1996,8 +2553,14 @@ impl WorkBuddy {
         self.switch_if_current(target, None).await
     }
 
-    pub async fn switch_if_current(&self, target: SwitchTarget, expected: Option<&str>) -> Result<(), WorkBuddyError> {
-        let observed = self.credential(Some(&target.uid)).await
+    pub async fn switch_if_current(
+        &self,
+        target: SwitchTarget,
+        expected: Option<&str>,
+    ) -> Result<(), WorkBuddyError> {
+        let observed = self
+            .credential(Some(&target.uid))
+            .await
             .filter(|c| c.generation == target.generation())
             .ok_or_else(|| WorkBuddyError::Other("账号登录已更新，请重新切换。".into()))?;
         let (verified, response) = self.probe_cloud_auth(&target.uid, &observed).await?;
@@ -2014,7 +2577,9 @@ impl WorkBuddy {
         let previous = state.active.clone();
         let previous_uid = account_key(&previous.auth);
         if expected.is_some_and(|uid| uid != previous_uid) {
-            return Err(WorkBuddyError::Other("当前账号已变更，取消自动切换。".into()));
+            return Err(WorkBuddyError::Other(
+                "当前账号已变更，取消自动切换。".into(),
+            ));
         }
         if previous.auth.is_usable() && previous_uid == target.uid {
             *cache = Some(models);
@@ -2057,7 +2622,9 @@ impl WorkBuddy {
         let uid = uid.trim();
         let observed = {
             let state = self.state.lock().await;
-            state.current(uid).filter(|credential| credential.generation == generation)
+            state
+                .current(uid)
+                .filter(|credential| credential.generation == generation)
         };
         if let Some(observed) = observed {
             self.mark_cloud_error_for(&observed, message).await;
@@ -2071,6 +2638,22 @@ impl WorkBuddy {
     }
 
     pub async fn check_pool_account(&self, uid: &str, cleanup: bool) -> Result<Health, String> {
+        self.check_pool_account_inner(uid, cleanup, false).await
+    }
+
+    /// Explicit liveness verification: after the cheap account, catalog and
+    /// billing checks pass, send a tiny real chat turn ("你好") and require any
+    /// actual model output. Used by manual checks and backup validation.
+    pub async fn check_pool_chat(&self, uid: &str) -> Result<Health, String> {
+        self.check_pool_account_inner(uid, false, true).await
+    }
+
+    async fn check_pool_account_inner(
+        &self,
+        uid: &str,
+        cleanup: bool,
+        probe_chat: bool,
+    ) -> Result<Health, String> {
         let Some(observed) = self.credential(Some(uid)).await else {
             return Ok(Health::Unknown);
         };
@@ -2079,19 +2662,21 @@ impl WorkBuddy {
             WorkBuddyError::Transport(_) => Health::Network,
             _ => Health::Unknown,
         };
-        let verified = match self.probe_cloud_auth(uid, &observed).await {
+        let (verified, models) = match self.probe_cloud_auth(uid, &observed).await {
             Ok((verified, response)) => {
-                if Self::read_catalog(response, verified.auth.global()).await.is_err() {
-                    return Ok(Health::Unknown);
+                match Self::read_catalog(response, verified.auth.global()).await {
+                    Ok(models) => (verified, models),
+                    Err(_) => return Ok(Health::Unknown),
                 }
-                verified
-            },
+            }
             Err(error) if error.is_terminal_refresh() => {
                 if !self.state.lock().await.same_session(uid, &observed) {
                     return Ok(Health::Unknown);
                 }
                 if cleanup {
-                    self.remove_checked(uid, Some(&observed)).await.map_err(|e| e.to_string())?;
+                    self.remove_checked(uid, Some(&observed))
+                        .await
+                        .map_err(|e| e.to_string())?;
                     return Ok(Health::Removed);
                 }
                 return Ok(Health::Invalid);
@@ -2099,30 +2684,176 @@ impl WorkBuddy {
             Err(error) => return Ok(classify(error)),
         };
         let result = self.cloud_usage_for(uid, &verified, false).await;
+        let (usage_ok, health) = match result {
+            Ok(summary) => {
+                let balance = Health::balance(Some(summary.balance));
+                let health = if probe_chat && balance == Health::Ready {
+                    self.probe_cloud_chat(&verified, &models).await
+                } else {
+                    balance
+                };
+                (true, health)
+            }
+            Err(error) => (false, classify(error)),
+        };
         let mut state = self.state.lock().await;
         if !state.same_session(uid, &verified) {
             return Ok(Health::Unknown);
         }
-        match result {
-            Ok(summary) => {
-                if let Some(entry) = state.cloud.accounts.iter_mut().find(|a| a.uid == uid) {
-                    if entry.last_error.is_some() || entry.retry_after.is_some() {
-                        entry.last_error = None;
-                        entry.retry_after = None;
-                        self.write_cloud(&state.cloud)?;
+        if usage_ok {
+            if let Some(entry) = state.cloud.accounts.iter_mut().find(|a| a.uid == uid) {
+                if entry.last_error.is_some() || entry.retry_after.is_some() {
+                    entry.last_error = None;
+                    entry.retry_after = None;
+                    self.write_cloud(&state.cloud)?;
+                }
+            }
+        }
+        Ok(health)
+    }
+
+    async fn probe_cloud_chat(&self, credential: &Credential, models: &[ModelInfo]) -> Health {
+        let mut candidates: Vec<&ModelInfo> = models.iter().collect();
+        candidates.sort_by(|a, b| {
+            a.credit_multiplier
+                .unwrap_or(f64::INFINITY)
+                .total_cmp(&b.credit_multiplier.unwrap_or(f64::INFINITY))
+                .then_with(|| a.config_name.cmp(&b.config_name))
+        });
+        candidates.truncate(2);
+        let mut last = Health::Unknown;
+        for model in candidates {
+            let mut extra = Map::new();
+            extra.insert("max_tokens".into(), json!(16));
+            if model
+                .efforts
+                .as_deref()
+                .is_some_and(|levels| levels.contains(&Effort::None))
+            {
+                extra.insert("reasoning_effort".into(), json!("none"));
+            }
+            let body = normalize(chat_body(
+                &model.config_name,
+                vec![json!({"role": "user", "content": "你好"})],
+                extra,
+            ));
+            let health = self.probe_cloud_chat_model(credential, body).await;
+            match health {
+                Health::Ready => return Health::Ready,
+                Health::Unauthorized | Health::Network => return health,
+                other => last = other,
+            }
+        }
+        last
+    }
+
+    async fn probe_cloud_chat_model(&self, credential: &Credential, body: Value) -> Health {
+        use super::pool::chat_failure;
+        let url = format!(
+            "{}/v2/chat/completions",
+            self.chat_base_for(&credential.auth)
+        );
+        let headers = self.headers_for(&credential.auth);
+        let attempt = async {
+            let mut request = self.http.post(&url);
+            for (name, value) in &headers {
+                request = request.header(name, value);
+            }
+            let response = match request.json(&body).send().await {
+                Ok(response) => response,
+                Err(_) => return Health::Network,
+            };
+            let status = response.status().as_u16();
+            if status >= 400 {
+                let text = response.text().await.unwrap_or_default();
+                return chat_failure(Some(status), &text);
+            }
+            let mut stream = response.bytes_stream();
+            let mut line_buf: Vec<u8> = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                let chunk = match chunk {
+                    Ok(chunk) => chunk,
+                    Err(_) => return Health::Network,
+                };
+                for part in chunk.split_inclusive(|byte| *byte == b'\n') {
+                    if !part.ends_with(b"\n") {
+                        line_buf.extend_from_slice(part);
+                        continue;
+                    }
+                    line_buf.extend_from_slice(part);
+                    let line = std::mem::take(&mut line_buf);
+                    let line = String::from_utf8_lossy(&line);
+                    let line = line.trim();
+                    let Some(data) = line.strip_prefix("data:") else {
+                        continue;
+                    };
+                    let data = data.trim();
+                    if data.is_empty() || data == "[DONE]" {
+                        continue;
+                    }
+                    let Ok(payload) = serde_json::from_str::<Value>(data) else {
+                        continue;
+                    };
+                    if let Some(error) = payload.get("error") {
+                        let message = error
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .or_else(|| error.as_str().map(str::to_string))
+                            .unwrap_or_else(|| error.to_string());
+                        return chat_failure(None, &message);
+                    }
+                    if payload
+                        .get("code")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|code| code != 0)
+                    {
+                        return chat_failure(None, &payload.to_string());
+                    }
+                    if let Some(delta) = payload
+                        .get("choices")
+                        .and_then(Value::as_array)
+                        .and_then(|list| list.first())
+                        .and_then(|choice| choice.get("delta"))
+                    {
+                        let text = delta
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .is_some_and(|text| !text.is_empty());
+                        let reasoning = delta
+                            .get("reasoning_content")
+                            .and_then(Value::as_str)
+                            .is_some_and(|text| !text.is_empty());
+                        let tools = delta
+                            .get("tool_calls")
+                            .and_then(Value::as_array)
+                            .is_some_and(|list| !list.is_empty());
+                        if text || reasoning || tools {
+                            return Health::Ready;
+                        }
                     }
                 }
-                Ok(Health::balance(Some(summary.balance)))
             }
-            Err(error) => Ok(classify(error)),
+            Health::Unknown
+        };
+        match tokio::time::timeout(Duration::from_secs(18), attempt).await {
+            Ok(health) => health,
+            Err(_) => Health::Network,
         }
     }
 
-    pub async fn remove_cloud_account(&self, uid: &str) -> Result<CloudAccountsView, WorkBuddyError> {
+    pub async fn remove_cloud_account(
+        &self,
+        uid: &str,
+    ) -> Result<CloudAccountsView, WorkBuddyError> {
         self.remove_checked(uid, None).await
     }
 
-    async fn remove_checked(&self, uid: &str, expected: Option<&Credential>) -> Result<CloudAccountsView, WorkBuddyError> {
+    async fn remove_checked(
+        &self,
+        uid: &str,
+        expected: Option<&Credential>,
+    ) -> Result<CloudAccountsView, WorkBuddyError> {
         let uid = uid.trim();
         {
             let mut state = self.state.lock().await;
@@ -2132,7 +2863,9 @@ impl WorkBuddy {
             let live = &state.active.auth;
             let live_uid = live.is_usable().then(|| account_key(live));
             let mut cloud = state.cloud.clone();
-            if live_uid.as_deref() == Some(uid) || (expected.is_some() && cloud.active_uid.as_deref() == Some(uid)) {
+            if live_uid.as_deref() == Some(uid)
+                || (expected.is_some() && cloud.active_uid.as_deref() == Some(uid))
+            {
                 return Err(WorkBuddyError::Other(
                     "当前使用的账号不能删除，请先切换到其他账号。".into(),
                 ));
@@ -2164,19 +2897,30 @@ impl WorkBuddy {
             if !cloud.auto_renew {
                 return;
             }
-            let live_uid = state.active.auth.is_usable().then(|| account_key(&state.active.auth));
+            let live_uid = state
+                .active
+                .auth
+                .is_usable()
+                .then(|| account_key(&state.active.auth));
             cloud
                 .accounts
                 .iter()
                 .filter(|entry| live_uid.as_deref() != Some(entry.uid.as_str()))
-                .filter(|entry| !entry.renewal_revoked && entry.retry_after.map_or(true, |retry_at| now >= retry_at))
+                .filter(|entry| {
+                    !entry.renewal_revoked
+                        && entry.retry_after.map_or(true, |retry_at| now >= retry_at)
+                })
                 .filter(|entry| {
                     entry.auth.is_usable()
                         && !entry.auth.refresh_token.trim().is_empty()
                         && entry.auth.refresh_token != "PASTE_REFRESH_TOKEN"
                         && renew_due(&entry.auth.access_token, now)
                 })
-                .map(|entry| Credential { auth: entry.auth.clone(), generation: entry.generation, revision: entry.revision })
+                .map(|entry| Credential {
+                    auth: entry.auth.clone(),
+                    generation: entry.generation,
+                    revision: entry.revision,
+                })
                 .collect()
         };
         for account in candidates {
@@ -2191,8 +2935,13 @@ impl WorkBuddy {
         let expires_at = wb_session::expiry(&auth.access_token)
             .and_then(|exp| chrono::DateTime::from_timestamp(exp, 0))
             .map(|date| date.to_rfc3339());
-        (expires_at, !state.renewal_revoked(&state.active) && auth.is_usable() && !auth.refresh_token.trim().is_empty()
-            && auth.refresh_token != "PASTE_REFRESH_TOKEN")
+        (
+            expires_at,
+            !state.renewal_revoked(&state.active)
+                && auth.is_usable()
+                && !auth.refresh_token.trim().is_empty()
+                && auth.refresh_token != "PASTE_REFRESH_TOKEN",
+        )
     }
 
     pub async fn renew_if_due(&self) {
@@ -2200,8 +2949,12 @@ impl WorkBuddy {
         let credential = {
             let state = self.state.lock().await;
             let auth = &state.active.auth;
-            if !state.cloud.auto_renew || state.renewal_revoked(&state.active) || !auth.is_usable() || auth.refresh_token.is_empty()
-                || !renew_due(&auth.access_token, chrono::Utc::now().timestamp()) {
+            if !state.cloud.auto_renew
+                || state.renewal_revoked(&state.active)
+                || !auth.is_usable()
+                || auth.refresh_token.is_empty()
+                || !renew_due(&auth.access_token, chrono::Utc::now().timestamp())
+            {
                 return;
             }
             state.active.clone()
@@ -2264,7 +3017,8 @@ impl WorkBuddy {
         let key = account_key(&validated.auth);
         let previous = state.clone();
         if !self.path.as_os_str().is_empty() {
-            wb_session::save(&self.path, &validated.auth, self.encrypted).map_err(WorkBuddyError::Other)?;
+            wb_session::save(&self.path, &validated.auth, self.encrypted)
+                .map_err(WorkBuddyError::Other)?;
         }
         state.install_login(&key, validated.auth.clone(), nickname, avatar_url, true);
         let cloud_error = self.write_cloud(&state.cloud).err();
@@ -2301,7 +3055,11 @@ impl WorkBuddy {
             ..Default::default()
         };
         let mut client = Self::cached_for_test(vec![]);
-        client.state = Arc::new(Mutex::new(CredentialState::seed(auth, CloudAccountsFile::default(), None)));
+        client.state = Arc::new(Mutex::new(CredentialState::seed(
+            auth,
+            CloudAccountsFile::default(),
+            None,
+        )));
         client
     }
 
@@ -2327,9 +3085,16 @@ impl WorkBuddy {
     }
 
     fn headers_for(&self, auth: &WorkBuddyAuth) -> Vec<(String, String)> {
-        let origin = if auth.global() { GLOBAL_CHAT } else { CN_ORIGIN };
+        let origin = if auth.global() {
+            GLOBAL_CHAT
+        } else {
+            CN_ORIGIN
+        };
         let mut headers = vec![
-            ("Accept".to_string(), "application/json, text/plain, */*".to_string()),
+            (
+                "Accept".to_string(),
+                "application/json, text/plain, */*".to_string(),
+            ),
             ("X-Requested-With".to_string(), "XMLHttpRequest".to_string()),
             ("Origin".to_string(), origin.to_string()),
             ("Referer".to_string(), format!("{origin}/")),
@@ -2352,7 +3117,10 @@ impl WorkBuddy {
         if auth.enterprise_id.trim().is_empty() {
             headers.push(("X-No-Enterprise-Id".into(), "1".into()));
         } else {
-            headers.push(("X-Enterprise-Id".into(), auth.enterprise_id.trim().to_string()));
+            headers.push((
+                "X-Enterprise-Id".into(),
+                auth.enterprise_id.trim().to_string(),
+            ));
         }
         if auth.domain.trim().is_empty() {
             headers.push(("X-No-Department-Info".into(), "1".into()));
@@ -2372,11 +3140,16 @@ impl WorkBuddy {
 
     /// One owner per login session performs the exchange; its task survives request cancellation.
     /// Mirrored credentials share the result. A successful rotation commits before waiters resume.
-    async fn rotate_if_needed(&self, uid: &str, observed: &Credential) -> Result<Credential, WorkBuddyError> {
+    async fn rotate_if_needed(
+        &self,
+        uid: &str,
+        observed: &Credential,
+    ) -> Result<Credential, WorkBuddyError> {
         let uid = uid.to_string();
         let mut waits = {
             let mut state = self.state.lock().await;
-            let current = state.current(&uid)
+            let current = state
+                .current(&uid)
                 .ok_or_else(|| WorkBuddyError::Other("账号已移除。".into()))?;
             if current.generation != observed.generation
                 || current.revision != observed.revision
@@ -2388,7 +3161,8 @@ impl WorkBuddy {
                 return Err(WorkBuddyError::RenewalRevoked);
             }
             let key = RefreshKey {
-                generation: current.generation, revision: current.revision,
+                generation: current.generation,
+                revision: current.revision,
                 refresh: current.auth.refresh_token.trim().to_string(),
             };
             if let Some(error) = state.failed_refreshes.get(&key) {
@@ -2401,13 +3175,18 @@ impl WorkBuddy {
                     return Ok(current);
                 }
             } else {
-        let (tx, rx) = watch::channel(None);
-        let flow = Arc::new(RefreshFlow { result: tx });
+                let (tx, rx) = watch::channel(None);
+                let flow = Arc::new(RefreshFlow { result: tx });
                 state.flows.insert(key.clone(), flow.clone());
                 let owner = self.clone_for_rotation();
                 let owner_uid = uid.clone();
                 let flow_result = flow.result.clone();
-                let guard = RefreshGuard { state: self.state.clone(), key: key.clone(), flow: flow.clone(), completed: false };
+                let guard = RefreshGuard {
+                    state: self.state.clone(),
+                    key: key.clone(),
+                    flow: flow.clone(),
+                    completed: false,
+                };
                 tokio::spawn(async move {
                     let mut guard = guard;
                     let result = owner.exchange_rotated(&owner_uid, &current).await;
@@ -2415,7 +3194,9 @@ impl WorkBuddy {
                         let mut state = owner.state.lock().await;
                         state.flows.remove(&key);
                         if let Err(error) = &result {
-                            if error.is_terminal_refresh() && state.same_session(&owner_uid, &current) {
+                            if error.is_terminal_refresh()
+                                && state.same_session(&owner_uid, &current)
+                            {
                                 state.failed_refreshes.insert(key.clone(), error.clone());
                             }
                         }
@@ -2456,7 +3237,11 @@ impl WorkBuddy {
         }
     }
 
-    async fn exchange_rotated(&self, uid: &str, observed: &Credential) -> Result<Credential, WorkBuddyError> {
+    async fn exchange_rotated(
+        &self,
+        uid: &str,
+        observed: &Credential,
+    ) -> Result<Credential, WorkBuddyError> {
         match self.exchange_auth(&observed.auth).await {
             Ok(auth) => {
                 let committed = {
@@ -2466,11 +3251,15 @@ impl WorkBuddy {
                         // A successful exchange may have completed after this login
                         // was switched away, replaced, or removed. The newly issued
                         // pair is still recoverable if its owner still exists.
-                        return Err(WorkBuddyError::Other("续期完成时账号已切换，请重试当前账号。".into()));
+                        return Err(WorkBuddyError::Other(
+                            "续期完成时账号已切换，请重试当前账号。".into(),
+                        ));
                     };
                     let mut primary_error = None;
                     if active && !self.path.as_os_str().is_empty() {
-                        if let Err(error) = wb_session::save(&self.path, &state.active.auth, self.encrypted) {
+                        if let Err(error) =
+                            wb_session::save(&self.path, &state.active.auth, self.encrypted)
+                        {
                             // Multiple failed writes must still identify the original disk copy.
                             state.cloud.stale_primary.get_or_insert(previous_id);
                             primary_error = Some(error);
@@ -2486,7 +3275,9 @@ impl WorkBuddy {
                     if active || errors.is_some() {
                         state.warning = errors.clone();
                     }
-                    errors.map(|error| Err::<Credential, String>(error)).unwrap_or(Ok(next))
+                    errors
+                        .map(|error| Err::<Credential, String>(error))
+                        .unwrap_or(Ok(next))
                 };
                 committed.map_err(WorkBuddyError::Other)
             }
@@ -2509,10 +3300,17 @@ impl WorkBuddy {
 
     fn clone_for_rotation(&self) -> Self {
         Self {
-            state: self.state.clone(), account: tokio::sync::RwLock::new(()), path: self.path.clone(),
-            encrypted: self.encrypted, previous: None, cloud_path: self.cloud_path.clone(),
-            cloud_usage_cache: Mutex::new(HashMap::new()), http: self.http.clone(),
-            version: self.version.clone(), models: Mutex::new(None),
+            state: self.state.clone(),
+            account: tokio::sync::RwLock::new(()),
+            path: self.path.clone(),
+            encrypted: self.encrypted,
+            previous: None,
+            cloud_path: self.cloud_path.clone(),
+            cloud_usage_cache: Mutex::new(HashMap::new()),
+            http: self.http.clone(),
+            version: self.version.clone(),
+            models: Mutex::new(None),
+            membership_cache: Mutex::new(None),
             pool_switch: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
@@ -2523,7 +3321,9 @@ impl WorkBuddy {
         candidate.path = PathBuf::new();
         candidate.cloud_path = PathBuf::new();
         candidate.state = Arc::new(Mutex::new(CredentialState::seed(
-            auth, CloudAccountsFile::default(), None,
+            auth,
+            CloudAccountsFile::default(),
+            None,
         )));
         candidate
     }
@@ -2537,8 +3337,16 @@ impl WorkBuddy {
         }
         let base = if auth.global() { GLOBAL_CHAT } else { CN_AUTH };
         #[cfg(test)]
-        let base = if auth.domain.starts_with("http://127.0.0.1:") { &auth.domain } else { base };
-        let origin = if auth.global() { GLOBAL_CHAT } else { CN_AUTH_ORIGIN };
+        let base = if auth.domain.starts_with("http://127.0.0.1:") {
+            &auth.domain
+        } else {
+            base
+        };
+        let origin = if auth.global() {
+            GLOBAL_CHAT
+        } else {
+            CN_AUTH_ORIGIN
+        };
         let mut request = self
             .http
             .post(format!("{base}/v2/plugin/auth/token/refresh"))
@@ -2578,8 +3386,10 @@ impl WorkBuddy {
         let status = response.status().as_u16();
         let payload: Value = response.json().await.unwrap_or_else(|_| json!({}));
         let details = ["error", "error_description", "msg", "message", "code"]
-            .iter().filter_map(|key| payload[*key].as_str())
-            .filter(|s| !s.trim().is_empty()).collect::<Vec<_>>();
+            .iter()
+            .filter_map(|key| payload[*key].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .collect::<Vec<_>>();
         let message = if details.is_empty() {
             "续期失败，请稍后重试。".to_string()
         } else {
@@ -2607,7 +3417,11 @@ impl WorkBuddy {
         Ok(next)
     }
 
-    async fn post(&self, path: &str, body: Option<&Value>) -> Result<(reqwest::Response,usize,std::time::Instant), WorkBuddyError> {
+    async fn post(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<(reqwest::Response, usize, std::time::Instant), WorkBuddyError> {
         let _account = self.account.read().await;
         if !self.configured().await {
             return Err(WorkBuddyError::NotConfigured(self.auth_path()));
@@ -2624,12 +3438,20 @@ impl WorkBuddy {
             };
             async move {
                 let request = request.build()?;
-                let bytes = request.body().and_then(|body| body.as_bytes()).map_or(0, |b| b.len());
+                let bytes = request
+                    .body()
+                    .and_then(|body| body.as_bytes())
+                    .map_or(0, |b| b.len());
                 let sent = std::time::Instant::now();
-                self.http.execute(request).await.map(|response| (response, bytes, sent))
+                self.http
+                    .execute(request)
+                    .await
+                    .map(|response| (response, bytes, sent))
             }
         };
-        let mut credential = self.credential(None).await
+        let mut credential = self
+            .credential(None)
+            .await
             .ok_or_else(|| WorkBuddyError::NotConfigured(self.auth_path()))?;
         let mut response = attempt(self.headers_for(&credential.auth))
             .await
@@ -2649,7 +3471,10 @@ impl WorkBuddy {
     }
 
     /// Open the raw chat SSE stream (always streaming upstream).
-    pub async fn stream_chat(&self, body: &Value) -> Result<(reqwest::Response,usize,std::time::Instant), WorkBuddyError> {
+    pub async fn stream_chat(
+        &self,
+        body: &Value,
+    ) -> Result<(reqwest::Response, usize, std::time::Instant), WorkBuddyError> {
         let mut normalized = normalize(body.clone());
         let model = normalized["model"].as_str().unwrap_or("").to_string();
         let mut effort_retried = false;
@@ -2703,7 +3528,9 @@ impl WorkBuddy {
             }
             builder.send()
         };
-        let mut credential = self.credential(None).await
+        let mut credential = self
+            .credential(None)
+            .await
             .ok_or_else(|| WorkBuddyError::NotConfigured(self.auth_path()))?;
         let mut response = attempt(self.headers_for(&credential.auth))
             .await
@@ -2721,23 +3548,38 @@ impl WorkBuddy {
         Ok(response)
     }
 
-    async fn read_catalog(response: reqwest::Response, global: bool) -> Result<Vec<ModelInfo>, WorkBuddyError> {
+    async fn read_catalog(
+        response: reqwest::Response,
+        global: bool,
+    ) -> Result<Vec<ModelInfo>, WorkBuddyError> {
         let status = response.status().as_u16();
         let payload: Value = response.json().await.map_err(|_| {
             WorkBuddyError::Catalog(format!("HTTP {status}，模型目录未返回有效 JSON。"))
         })?;
         if status >= 400 {
-            return Err(WorkBuddyError::Catalog(format!("模型目录请求失败（HTTP {status}）。")));
+            return Err(WorkBuddyError::Catalog(format!(
+                "模型目录请求失败（HTTP {status}）。"
+            )));
         }
         let product = tokio::task::spawn_blocking(move || {
-            let Some(home) = std::env::var_os("USERPROFILE") else { return Vec::new() };
-            catalog::product_models(&PathBuf::from(home).join(".workbuddy/product-snapshots"), global)
-        }).await.map_err(|e| WorkBuddyError::Catalog(e.to_string()))?;
+            let Some(home) = std::env::var_os("USERPROFILE") else {
+                return Vec::new();
+            };
+            catalog::product_models(
+                &PathBuf::from(home).join(".workbuddy/product-snapshots"),
+                global,
+            )
+        })
+        .await
+        .map_err(|e| WorkBuddyError::Catalog(e.to_string()))?;
         catalog::checked_catalog(&payload, &product, global)
     }
 
     /// Model ids advertised by the upstream config endpoint.
     pub async fn models(&self, force: bool) -> Result<Vec<ModelInfo>, WorkBuddyError> {
+        if force {
+            *self.membership_cache.lock().await = None;
+        }
         if !force {
             if let Some(cached) = self.models.lock().await.as_ref() {
                 return Ok(cached.clone());
@@ -2761,9 +3603,15 @@ impl WorkBuddy {
     }
 
     /// A literal chat request must not wait for a directory refresh.
-    pub(super) async fn apply_effort(&self, body: &mut Value, effort: Effort) -> Option<&'static str> {
+    pub(super) async fn apply_effort(
+        &self,
+        body: &mut Value,
+        effort: Effort,
+    ) -> Option<&'static str> {
         if effort == Effort::Auto {
-            if matches!(body.get("reasoning_effort"), Some(Value::Null)) || body["reasoning_effort"] == "auto" {
+            if matches!(body.get("reasoning_effort"), Some(Value::Null))
+                || body["reasoning_effort"] == "auto"
+            {
                 if let Some(map) = body.as_object_mut() {
                     map.remove("reasoning_effort");
                 }
@@ -2773,10 +3621,18 @@ impl WorkBuddy {
         let id = body["model"].as_str().unwrap_or_default();
         let global = self.state.lock().await.active.auth.global();
         let cache = self.models.try_lock().ok();
-        let options = cache.as_deref().and_then(Option::as_ref)
+        let options = cache
+            .as_deref()
+            .and_then(Option::as_ref)
             .and_then(|rows| rows.iter().find(|row| row.config_name == id))
             .and_then(|row| row.efforts.as_deref())
-            .or_else(|| if global { None } else { catalog::known_efforts(id) });
+            .or_else(|| {
+                if global {
+                    None
+                } else {
+                    catalog::known_efforts(id)
+                }
+            });
         let applied = effort.workbuddy(options);
         if let Some(map) = body.as_object_mut() {
             for key in ["reasoning_effort", "reasoning_effort_level", "thinking"] {
@@ -2812,15 +3668,21 @@ impl WorkBuddy {
     }
 
     pub async fn usage(&self) -> Result<CreditSummary, WorkBuddyError> {
-        let payload = self.billing("/billing/meter/get-user-resource-summary").await?;
+        let payload = self
+            .billing("/billing/meter/get-user-resource-summary")
+            .await?;
         let summary = credit_summary(&payload)
             .ok_or_else(|| WorkBuddyError::Other("暂时无法读取 WorkBuddy 积分。".into()))?;
         let live = self.state.lock().await.active.clone();
         if live.auth.is_usable() {
             let mut cache = self.cloud_usage_cache.lock().await;
-            let entry = cache.entry(account_key(&live.auth)).or_insert_with(|| CachedCloudUsage {
-                balance: None, quota: None, fetched_at: Instant::now(),
-            });
+            let entry = cache
+                .entry(account_key(&live.auth))
+                .or_insert_with(|| CachedCloudUsage {
+                    balance: None,
+                    quota: None,
+                    fetched_at: Instant::now(),
+                });
             entry.balance = Some(summary.balance);
             entry.quota = summary.quota;
             entry.fetched_at = Instant::now();
@@ -2828,12 +3690,49 @@ impl WorkBuddy {
         Ok(summary)
     }
 
+    /// Query WorkBuddy account resource summary with the active account's
+    /// existing authenticated billing request. `IsPaidUser`, non-empty
+    /// `SubscriptionPackageCode` and the official product tier rules determine
+    /// whether paid models can be used. Failures are explicit, not "free".
+    pub async fn membership(
+        &self,
+        force: bool,
+    ) -> Result<super::gateway::MembershipInfo, WorkBuddyError> {
+        let uid = self.active_uid().await.unwrap_or_default();
+        if !force {
+            if let Some((cached_uid, info, at)) = self.membership_cache.lock().await.clone() {
+                if cached_uid == uid && at.elapsed() < std::time::Duration::from_secs(120) {
+                    return Ok(info);
+                }
+            }
+        }
+        let payload = self
+            .billing("/billing/meter/get-user-resource-summary")
+            .await?;
+        let data = payload
+            .get("data")
+            .ok_or_else(|| WorkBuddyError::Other("WorkBuddy 套餐摘要没有 data。".into()))?;
+        let info = membership_from_summary(data, &uid)?;
+        *self.membership_cache.lock().await = Some((uid, info.clone(), std::time::Instant::now()));
+        Ok(info)
+    }
+
+    /// Fetch official products that carry `modelTiers` and retain only tier
+    /// rules needed for paywall checks, never credentials or chat content.
+    /// Local product snapshot is cached from the installed client; this
+    /// method is read-only and does not alter product files.
+    pub fn membership_tiers_from_local(&self) -> Vec<ModelTierRule> {
+        parse_member_tiers_from_snapshot().unwrap_or_default()
+    }
+
     /// Read-only recovery for a claim made in another client or a duplicate
     /// response that did not include a credit amount.
     pub async fn checkin_status(&self) -> Option<CheckinOutcome> {
         let request = self.billing("/v2/billing/meter/checkin-activity-status");
         let payload = tokio::time::timeout(Duration::from_secs(8), request)
-            .await.ok()?.ok()?;
+            .await
+            .ok()?
+            .ok()?;
         CheckinOutcome::confirmed_today(&payload)
     }
 
@@ -2874,7 +3773,9 @@ pub struct CreditSummary {
 
 fn credit_summary(payload: &Value) -> Option<CreditSummary> {
     fn amount(value: &Value) -> Option<f64> {
-        value.as_f64().or_else(|| value.as_str()?.trim().parse().ok())
+        value
+            .as_f64()
+            .or_else(|| value.as_str()?.trim().parse().ok())
             .filter(|n| n.is_finite() && *n >= 0.0)
     }
     let data = payload.get("data")?;
@@ -2888,7 +3789,9 @@ fn credit_summary(payload: &Value) -> Option<CreditSummary> {
             let capacity = amount(&row["CycleTotalCapacity"])?;
             let remaining = amount(&row["CycleRemainCapacity"])
                 .or_else(|| Some(capacity - amount(&row["CycleUsedCapacity"])?))?;
-            if remaining < 0.0 || remaining > capacity { return None; }
+            if remaining < 0.0 || remaining > capacity {
+                return None;
+            }
             total += capacity;
             left += remaining;
         }
@@ -2913,7 +3816,9 @@ pub struct CheckinOutcome {
 
 fn points(data: &Value, key: &str) -> Option<i64> {
     let value = data.get(key)?;
-    value.as_i64().or_else(|| value.as_str()?.trim().parse().ok())
+    value
+        .as_i64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
         .filter(|amount| *amount >= 0)
 }
 
@@ -2925,10 +3830,14 @@ impl CheckinOutcome {
         }
         let credit = points(data, "today_credit").or_else(|| {
             // Base credits alone can understate a streak-day award.
-            if data["is_streak_day"] == true { return None; }
+            if data["is_streak_day"] == true {
+                return None;
+            }
             points(data, "daily_credit")
         })?;
-        if credit == 0 { return None; }
+        if credit == 0 {
+            return None;
+        }
         Some(Self {
             credit,
             already: true,
@@ -2992,54 +3901,73 @@ pub fn chat_body(model: &str, messages: Vec<Value>, mut extra: Map<String, Value
 
 #[cfg(test)]
 mod tests {
+    use super::catalog::AGENT_MODEL_SEED;
     use super::*;
     use serde_json::json;
-    use super::catalog::AGENT_MODEL_SEED;
 
     #[cfg(windows)]
     #[tokio::test]
     async fn automatic_session_renews_and_reopens_without_overwriting_original() {
-        use axum::{routing::{get, post}, Router, Json};
-        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let domain = format!("http://{}",listener.local_addr().unwrap());
+        let domain = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new()
-            .route("/v3/config", get(|headers: axum::http::HeaderMap| async move {
-                if headers["authorization"] == "Bearer invalid" {
-                    return Json(json!({"error":"denied"}));
-                }
-                Json(json!({"data":{"agents":[{"models":["test-model"]}]}}))
-            }))
-            .route("/v2/plugin/auth/token/refresh", post(|| async {
-                Json(json!({"accessToken":"renewed","refreshToken":"next"}))
-            }));
-        let task = tokio::spawn(async move { axum::serve(listener,app).await.unwrap() });
+            .route(
+                "/v3/config",
+                get(|headers: axum::http::HeaderMap| async move {
+                    if headers["authorization"] == "Bearer invalid" {
+                        return Json(json!({"error":"denied"}));
+                    }
+                    Json(json!({"data":{"agents":[{"models":["test-model"]}]}}))
+                }),
+            )
+            .route(
+                "/v2/plugin/auth/token/refresh",
+                post(|| async { Json(json!({"accessToken":"renewed","refreshToken":"next"})) }),
+            );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("test-app");
         let path = dir.join(AUTH_FILE_NAME);
-        let original = root.path().join("com.a3switch.desktop.local").join(AUTH_FILE_NAME);
+        let original = root
+            .path()
+            .join("com.a3switch.desktop.local")
+            .join(AUTH_FILE_NAME);
         let mut auth = WorkBuddyAuth {
-            access_token: format!("test.{}.sig",URL_SAFE_NO_PAD.encode(br#"{"exp":1234}"#)),
-            refresh_token: "old".into(), domain, ..Default::default()
+            access_token: format!("test.{}.sig", URL_SAFE_NO_PAD.encode(br#"{"exp":1234}"#)),
+            refresh_token: "old".into(),
+            domain,
+            ..Default::default()
         };
-        wb_session::save(&original,&auth,false).unwrap();
-        let client = WorkBuddy::from_path(&dir,path.clone());
+        wb_session::save(&original, &auth, false).unwrap();
+        let client = WorkBuddy::from_path(&dir, path.clone());
         assert!(client.has_saved_auth());
         assert!(!client.configured().await);
         client.authorize().await.unwrap();
         assert!(client.configured().await);
         client.renew_if_due().await;
-        let saved = wb_session::load_json::<CloudAccountsFile>(&client.cloud_path).unwrap().0;
+        let saved = wb_session::load_json::<CloudAccountsFile>(&client.cloud_path)
+            .unwrap()
+            .0;
         assert_eq!(saved.accounts[0].auth.refresh_token, "next");
         assert_eq!(client.configured().await, true);
-        assert_eq!(client.cloud_targets().await.1[0].1.auth.access_token, "renewed");
+        assert_eq!(
+            client.cloud_targets().await.1[0].1.auth.access_token,
+            "renewed"
+        );
         auth.access_token = "invalid".into();
         assert!(client.store_auth(auth).await.is_err());
-        let reopened = WorkBuddy::from_path(&dir,path.clone());
+        let reopened = WorkBuddy::from_path(&dir, path.clone());
         reopened.authorize().await.unwrap();
-        let reopened_cloud = wb_session::load_json::<CloudAccountsFile>(&reopened.cloud_path).unwrap().0;
+        let reopened_cloud = wb_session::load_json::<CloudAccountsFile>(&reopened.cloud_path)
+            .unwrap()
+            .0;
         assert_eq!(reopened_cloud.accounts[0].auth.refresh_token, "next");
-        assert_eq!(wb_session::load(&original).unwrap().0.refresh_token,"old");
+        assert_eq!(wb_session::load(&original).unwrap().0.refresh_token, "old");
         assert!(wb_session::load(&path).unwrap().1);
         task.abort();
     }
@@ -3047,22 +3975,28 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn cloud_accounts_switch_overwrites_active_login_and_keeps_previous() {
-        use axum::{routing::get, Router, Json};
+        use axum::{routing::get, Json, Router};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let domain = format!("http://{}", listener.local_addr().unwrap());
-        let app = Router::new().route("/v3/config", get(|headers: axum::http::HeaderMap| async move {
-            if headers["authorization"].to_str().unwrap_or("") == "Bearer invalid" {
-                return Json(json!({"error":"denied"}));
-            }
-            Json(json!({"data":{"agents":[{"models":["test-model"]}]}}))
-        }));
+        let app = Router::new().route(
+            "/v3/config",
+            get(|headers: axum::http::HeaderMap| async move {
+                if headers["authorization"].to_str().unwrap_or("") == "Bearer invalid" {
+                    return Json(json!({"error":"denied"}));
+                }
+                Json(json!({"data":{"agents":[{"models":["test-model"]}]}}))
+            }),
+        );
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("test-app");
         let path = dir.join(AUTH_FILE_NAME);
         let active_a = WorkBuddyAuth {
-            access_token: "token-a".into(), refresh_token: "refresh-a".into(),
-            uid: "acct-a".into(), domain: domain.clone(), ..Default::default()
+            access_token: "token-a".into(),
+            refresh_token: "refresh-a".into(),
+            uid: "acct-a".into(),
+            domain: domain.clone(),
+            ..Default::default()
         };
         wb_session::save(&path, &active_a, false).unwrap();
         let client = WorkBuddy::from_path(&dir, path.clone());
@@ -3073,8 +4007,11 @@ mod tests {
 
         let login_b = LoginResult {
             auth: WorkBuddyAuth {
-                access_token: "token-b".into(), refresh_token: "refresh-b".into(),
-                uid: "acct-b".into(), domain: domain.clone(), ..Default::default()
+                access_token: "token-b".into(),
+                refresh_token: "refresh-b".into(),
+                uid: "acct-b".into(),
+                domain: domain.clone(),
+                ..Default::default()
             },
             nickname: "朋友 B".into(),
             avatar_url: "https://avatar.test/b.png".into(),
@@ -3083,10 +4020,19 @@ mod tests {
         assert_eq!(wb_session::load(&path).unwrap().0.access_token, "token-a");
         let listed = client.cloud_accounts().await.unwrap();
         assert_eq!(listed.accounts.len(), 2);
-        assert!(listed.accounts.iter().any(|a| a.uid == "acct-b" && !a.active && a.nickname == "朋友 B"));
+        assert!(listed
+            .accounts
+            .iter()
+            .any(|a| a.uid == "acct-b" && !a.active && a.nickname == "朋友 B"));
 
-        let renamed = client.rename_cloud_account("acct-b", "本地备注 B").await.unwrap();
-        assert!(renamed.accounts.iter().any(|a| a.uid == "acct-b" && a.nickname == "本地备注 B"));
+        let renamed = client
+            .rename_cloud_account("acct-b", "本地备注 B")
+            .await
+            .unwrap();
+        assert!(renamed
+            .accounts
+            .iter()
+            .any(|a| a.uid == "acct-b" && a.nickname == "本地备注 B"));
         let reopened = WorkBuddy::from_path(&dir, path.clone());
         assert!(reopened
             .cloud_accounts()
@@ -3096,7 +4042,10 @@ mod tests {
             .iter()
             .any(|a| a.uid == "acct-b" && a.nickname == "本地备注 B"));
         let restored = reopened.rename_cloud_account("acct-b", "").await.unwrap();
-        assert!(restored.accounts.iter().any(|a| a.uid == "acct-b" && a.nickname == "朋友 B"));
+        assert!(restored
+            .accounts
+            .iter()
+            .any(|a| a.uid == "acct-b" && a.nickname == "朋友 B"));
         let client = reopened;
 
         let target = client.prepare_cloud_switch("acct-b").await.unwrap();
@@ -3105,8 +4054,14 @@ mod tests {
         assert_eq!(wb_session::load(&path).unwrap().0.access_token, "token-b");
         let listed = client.cloud_accounts().await.unwrap();
         assert_eq!(listed.active_uid.as_deref(), Some("acct-b"));
-        assert!(listed.accounts.iter().any(|a| a.uid == "acct-a" && !a.active));
-        assert!(listed.accounts.iter().any(|a| a.uid == "acct-b" && a.active && a.nickname == "朋友 B"));
+        assert!(listed
+            .accounts
+            .iter()
+            .any(|a| a.uid == "acct-a" && !a.active));
+        assert!(listed
+            .accounts
+            .iter()
+            .any(|a| a.uid == "acct-b" && a.active && a.nickname == "朋友 B"));
         assert!(client.remove_cloud_account("acct-b").await.is_err());
 
         let target = client.prepare_cloud_switch("acct-a").await.unwrap();
@@ -3120,9 +4075,9 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn explicit_refresh_clears_or_updates_account_availability() {
+        use axum::{http::StatusCode, response::IntoResponse, routing::get, Json, Router};
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
-        use axum::{http::StatusCode, response::IntoResponse, routing::get, Router, Json};
         let unavailable = Arc::new(AtomicBool::new(true));
         let flag = unavailable.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3146,32 +4101,48 @@ mod tests {
         let dir = root.path().join("test-app");
         let path = dir.join(AUTH_FILE_NAME);
         let active_a = WorkBuddyAuth {
-            access_token: "token-a".into(), refresh_token: "refresh-a".into(),
-            uid: "acct-a".into(), domain: domain.clone(), ..Default::default()
+            access_token: "token-a".into(),
+            refresh_token: "refresh-a".into(),
+            uid: "acct-a".into(),
+            domain: domain.clone(),
+            ..Default::default()
         };
         wb_session::save(&path, &active_a, false).unwrap();
         let client = WorkBuddy::from_path(&dir, path.clone());
         let login_b = LoginResult {
             auth: WorkBuddyAuth {
-                access_token: "token-b".into(), refresh_token: "refresh-b".into(),
-                uid: "acct-b".into(), domain: domain.clone(), ..Default::default()
+                access_token: "token-b".into(),
+                refresh_token: "refresh-b".into(),
+                uid: "acct-b".into(),
+                domain: domain.clone(),
+                ..Default::default()
             },
             nickname: "朋友 B".into(),
             avatar_url: String::new(),
         };
         client.add_cloud_account(&login_b).await.unwrap();
-        client.mark_cloud_error("acct-a", "stale active error").await;
+        client
+            .mark_cloud_error("acct-a", "stale active error")
+            .await;
         client.mark_cloud_error("acct-b", "stale error").await;
 
         let checked = client.refresh_cloud_status().await.unwrap();
         let a = checked.accounts.iter().find(|a| a.uid == "acct-a").unwrap();
         assert!(a.last_error.is_none());
         let b = checked.accounts.iter().find(|a| a.uid == "acct-b").unwrap();
-        assert!(b.last_error.as_deref().unwrap().contains("模型目录读取失败"));
+        assert!(b
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("模型目录读取失败"));
 
         unavailable.store(false, Ordering::SeqCst);
         let recovered = client.refresh_cloud_status().await.unwrap();
-        let b = recovered.accounts.iter().find(|a| a.uid == "acct-b").unwrap();
+        let b = recovered
+            .accounts
+            .iter()
+            .find(|a| a.uid == "acct-b")
+            .unwrap();
         assert!(b.last_error.is_none());
         let reopened = WorkBuddy::from_path(&dir, path);
         assert!(reopened
@@ -3187,10 +4158,13 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn inactive_cloud_accounts_renew_and_persist_rotated_refresh_token() {
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
-        use axum::{routing::{get, post}, Router, Json};
-        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
         let refreshed = Arc::new(AtomicUsize::new(0));
         let counter = refreshed.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3215,8 +4189,11 @@ mod tests {
         let dir = root.path().join("test-app");
         let path = dir.join(AUTH_FILE_NAME);
         let active_a = WorkBuddyAuth {
-            access_token: "token-a".into(), refresh_token: "refresh-a".into(),
-            uid: "acct-a".into(), domain: domain.clone(), ..Default::default()
+            access_token: "token-a".into(),
+            refresh_token: "refresh-a".into(),
+            uid: "acct-a".into(),
+            domain: domain.clone(),
+            ..Default::default()
         };
         wb_session::save(&path, &active_a, false).unwrap();
         let client = WorkBuddy::from_path(&dir, path.clone());
@@ -3228,8 +4205,10 @@ mod tests {
         let login_b = LoginResult {
             auth: WorkBuddyAuth {
                 access_token: due_token,
-                refresh_token: "old-refresh-b".into(), uid: "acct-b".into(),
-                domain: domain.clone(), ..Default::default()
+                refresh_token: "old-refresh-b".into(),
+                uid: "acct-b".into(),
+                domain: domain.clone(),
+                ..Default::default()
             },
             nickname: "朋友 B".into(),
             avatar_url: String::new(),
@@ -3259,9 +4238,9 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn cloud_usages_report_each_account_and_auto_renew_persists() {
+        use axum::{routing::post, Json, Router};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
-        use axum::{routing::post, Router, Json};
         let requests = Arc::new(AtomicUsize::new(0));
         let counter = requests.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3272,13 +4251,12 @@ mod tests {
                 let counter = counter.clone();
                 async move {
                     counter.fetch_add(1, Ordering::SeqCst);
-                    let (balance, quota) = if headers["authorization"].to_str().unwrap_or("")
-                        == "Bearer token-a"
-                    {
-                        ("10.00", "100.00")
-                    } else {
-                        ("50.00", "200.00")
-                    };
+                    let (balance, quota) =
+                        if headers["authorization"].to_str().unwrap_or("") == "Bearer token-a" {
+                            ("10.00", "100.00")
+                        } else {
+                            ("50.00", "200.00")
+                        };
                     Json(json!({"data":{"TotalCredits":balance,"Packages":[
                         {"CycleTotalCapacity":quota,"CycleRemainCapacity":balance}
                     ]}}))
@@ -3290,15 +4268,21 @@ mod tests {
         let dir = root.path().join("test-app");
         let path = dir.join(AUTH_FILE_NAME);
         let active_a = WorkBuddyAuth {
-            access_token: "token-a".into(), refresh_token: "refresh-a".into(),
-            uid: "acct-a".into(), domain: domain.clone(), ..Default::default()
+            access_token: "token-a".into(),
+            refresh_token: "refresh-a".into(),
+            uid: "acct-a".into(),
+            domain: domain.clone(),
+            ..Default::default()
         };
         wb_session::save(&path, &active_a, false).unwrap();
         let client = WorkBuddy::from_path(&dir, path.clone());
         let login_b = LoginResult {
             auth: WorkBuddyAuth {
-                access_token: "token-b".into(), refresh_token: "refresh-b".into(),
-                uid: "acct-b".into(), domain: domain.clone(), ..Default::default()
+                access_token: "token-b".into(),
+                refresh_token: "refresh-b".into(),
+                uid: "acct-b".into(),
+                domain: domain.clone(),
+                ..Default::default()
             },
             nickname: "朋友 B".into(),
             avatar_url: String::new(),
@@ -3326,9 +4310,9 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn manual_cloud_renew_rotates_every_account_and_auto_checkin_persists() {
+        use axum::{routing::post, Json, Router};
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use axum::{routing::post, Router, Json};
-        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
         let refreshed = Arc::new(AtomicUsize::new(0));
         let counter = refreshed.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3354,7 +4338,10 @@ mod tests {
         let path = dir.join(AUTH_FILE_NAME);
         wb_session::save(&path, &fake_auth(&domain, "acct-a", "a"), false).unwrap();
         let client = WorkBuddy::from_path(&dir, path.clone());
-        client.add_cloud_account(&fake_login(&domain, "acct-b", "b")).await.unwrap();
+        client
+            .add_cloud_account(&fake_login(&domain, "acct-b", "b"))
+            .await
+            .unwrap();
 
         let report = client.cloud_renew_all().await;
         assert_eq!(report.results.len(), 2);
@@ -3363,11 +4350,27 @@ mod tests {
         assert_eq!(refreshed.load(Ordering::SeqCst), 2);
         {
             let state = client.state.lock().await;
-            assert_eq!(state.current("acct-a").unwrap().auth.refresh_token, "rotated-acct-a-refresh-a");
-            assert_eq!(state.current("acct-b").unwrap().auth.refresh_token, "rotated-acct-b-refresh-b");
+            assert_eq!(
+                state.current("acct-a").unwrap().auth.refresh_token,
+                "rotated-acct-a-refresh-a"
+            );
+            assert_eq!(
+                state.current("acct-b").unwrap().auth.refresh_token,
+                "rotated-acct-b-refresh-b"
+            );
         }
         let reopened = WorkBuddy::from_path(&dir, path.clone());
-        assert_eq!(reopened.state.lock().await.current("acct-b").unwrap().auth.refresh_token, "rotated-acct-b-refresh-b");
+        assert_eq!(
+            reopened
+                .state
+                .lock()
+                .await
+                .current("acct-b")
+                .unwrap()
+                .auth
+                .refresh_token,
+            "rotated-acct-b-refresh-b"
+        );
         // A second manual renew uses the rotated refresh tokens.
         client.cloud_renew_all().await;
         assert_eq!(refreshed.load(Ordering::SeqCst), 4);
@@ -3383,7 +4386,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn cloud_pool_checkin_claims_every_account_and_reports_duplicates() {
-        use axum::{http::StatusCode, response::IntoResponse, routing::post, Router, Json};
+        use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let domain = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new().route(
@@ -3408,15 +4411,21 @@ mod tests {
         let dir = root.path().join("test-app");
         let path = dir.join(AUTH_FILE_NAME);
         let active_a = WorkBuddyAuth {
-            access_token: "token-a".into(), refresh_token: "refresh-a".into(),
-            uid: "acct-a".into(), domain: domain.clone(), ..Default::default()
+            access_token: "token-a".into(),
+            refresh_token: "refresh-a".into(),
+            uid: "acct-a".into(),
+            domain: domain.clone(),
+            ..Default::default()
         };
         wb_session::save(&path, &active_a, false).unwrap();
         let client = WorkBuddy::from_path(&dir, path.clone());
         let login_b = LoginResult {
             auth: WorkBuddyAuth {
-                access_token: "token-b".into(), refresh_token: "refresh-b".into(),
-                uid: "acct-b".into(), domain: domain.clone(), ..Default::default()
+                access_token: "token-b".into(),
+                refresh_token: "refresh-b".into(),
+                uid: "acct-b".into(),
+                domain: domain.clone(),
+                ..Default::default()
             },
             nickname: "朋友 B".into(),
             avatar_url: String::new(),
@@ -3425,13 +4434,21 @@ mod tests {
         let report = client.cloud_checkin_all().await;
         assert_eq!(report.active_uid.as_deref(), Some("acct-a"));
         assert_eq!(report.results.len(), 2);
-        let a = report.results.iter().find(|item| item.uid == "acct-a").unwrap();
+        let a = report
+            .results
+            .iter()
+            .find(|item| item.uid == "acct-a")
+            .unwrap();
         let a_outcome = a.outcome.as_ref().unwrap();
         assert_eq!(a_outcome.credit, 100);
         assert_eq!(a_outcome.streak_days, 3);
         assert!(!a_outcome.already);
         assert!(a.error.is_none());
-        let b = report.results.iter().find(|item| item.uid == "acct-b").unwrap();
+        let b = report
+            .results
+            .iter()
+            .find(|item| item.uid == "acct-b")
+            .unwrap();
         let b_outcome = b.outcome.as_ref().unwrap();
         assert!(b_outcome.already);
         assert_eq!(b_outcome.credit, 0);
@@ -3441,9 +4458,12 @@ mod tests {
 
     #[tokio::test]
     async fn browser_login_waits_for_token_and_keeps_refresh_token() {
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
-        use axum::{routing::{get, post}, Router, Json};
         let polls = Arc::new(AtomicUsize::new(0));
         let token_polls = polls.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3479,8 +4499,14 @@ mod tests {
         let client = WorkBuddy::unconfigured_for_test();
         let session = client.begin_login_at(&base).await.unwrap();
         assert_eq!(session.state, "login-state-1");
-        assert_eq!(session.auth_url, "https://www.workbuddy.cn/login?state=login-state-1");
-        let login = client.complete_login_at(&base, &session.state).await.unwrap();
+        assert_eq!(
+            session.auth_url,
+            "https://www.workbuddy.cn/login?state=login-state-1"
+        );
+        let login = client
+            .complete_login_at(&base, &session.state)
+            .await
+            .unwrap();
         assert_eq!(login.auth.access_token, "access-1");
         assert_eq!(login.auth.refresh_token, "refresh-1");
         assert_eq!(login.auth.uid, "uid-1");
@@ -3510,26 +4536,50 @@ mod tests {
             {"CycleTotalCapacity":"500","CycleRemainCapacity":"391.25"},
             {"CycleTotalCapacity":400,"CycleUsedCapacity":"0"}
         ]}});
-        assert_eq!(credit_summary(&response), Some(CreditSummary { balance: 791.25, quota: Some(900.0) }));
+        assert_eq!(
+            credit_summary(&response),
+            Some(CreditSummary {
+                balance: 791.25,
+                quota: Some(900.0)
+            })
+        );
         response["data"]["TotalCredits"] = json!(850);
         assert_eq!(credit_summary(&response).unwrap().quota, None);
         assert_eq!(credit_summary(&json!({"data":{"credit":100}})), None);
-        assert_eq!(credit_summary(&json!({"data":{"TotalCredits":"NaN"}})), None);
-        assert_eq!(credit_summary(&json!({"data":{"TotalCredits":0}})).unwrap().balance, 0.0);
+        assert_eq!(
+            credit_summary(&json!({"data":{"TotalCredits":"NaN"}})),
+            None
+        );
+        assert_eq!(
+            credit_summary(&json!({"data":{"TotalCredits":0}}))
+                .unwrap()
+                .balance,
+            0.0
+        );
     }
 
     #[tokio::test]
     async fn usage_reads_summary_separately_from_checkin() {
-        use axum::{routing::post, Router, Json};
-        let app = Router::new().route("/billing/meter/get-user-resource-summary",
-            post(|| async { Json(json!({"data":{"TotalCredits":"25.50","Packages":[
-                {"CycleTotalCapacity":"100","CycleRemainCapacity":"25.50"}
-            ]}})) }));
+        use axum::{routing::post, Json, Router};
+        let app = Router::new().route(
+            "/billing/meter/get-user-resource-summary",
+            post(|| async {
+                Json(json!({"data":{"TotalCredits":"25.50","Packages":[
+                    {"CycleTotalCapacity":"100","CycleRemainCapacity":"25.50"}
+                ]}}))
+            }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = WorkBuddy::loopback_for_test(listener.local_addr().unwrap());
-        let task = tokio::spawn(async move { axum::serve(listener,app).await.unwrap() });
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let summary = client.usage().await.unwrap();
-        assert_eq!(summary, CreditSummary { balance: 25.5, quota: Some(100.0) });
+        assert_eq!(
+            summary,
+            CreditSummary {
+                balance: 25.5,
+                quota: Some(100.0)
+            }
+        );
         task.abort();
     }
 
@@ -3542,11 +4592,17 @@ mod tests {
     /// Reading either source alone silently drops models people rely on.
     #[test]
     fn error_payload_is_not_replaced_with_seed_models() {
-        for body in [json!({"error":"denied"}), json!({"data":{"models":[],"agents":[]}})] {
+        for body in [
+            json!({"error":"denied"}),
+            json!({"data":{"models":[],"agents":[]}}),
+        ] {
             assert!(checked_catalog(&body).is_err());
         }
         let agents = json!({"data":{"agents":[{"models":["test-model"]}]}});
-        assert!(checked_catalog(&agents).unwrap().iter().any(|m| m.config_name == "test-model"));
+        assert!(checked_catalog(&agents)
+            .unwrap()
+            .iter()
+            .any(|m| m.config_name == "test-model"));
     }
 
     #[test]
@@ -3562,7 +4618,10 @@ mod tests {
             let row = rows.iter().find(|r| r.config_name == name).unwrap();
             (row.context, row.max_output)
         };
-        assert_eq!(caps("deepseek-v4.1-flash"), (Some(1_000_000), Some(128_000)));
+        assert_eq!(
+            caps("deepseek-v4.1-flash"),
+            (Some(1_000_000), Some(128_000))
+        );
         assert_eq!(caps("hy4std"), (Some(960_000), Some(64_000)));
         assert_eq!(caps("balanced-model"), (Some(300_000), Some(48_000)));
         assert_eq!(caps("glm-5.4"), (Some(200_000), Some(32_768)));
@@ -3594,15 +4653,30 @@ mod tests {
         let models = checked_catalog(&payload).unwrap();
         let ids: Vec<&str> = models.iter().map(|m| m.config_name.as_str()).collect();
 
-        assert!(ids.contains(&"deepseek-v4.1-flash"), "agent-only id must survive");
+        assert!(
+            ids.contains(&"deepseek-v4.1-flash"),
+            "agent-only id must survive"
+        );
         assert!(ids.contains(&"glm-5.4"), "agent-only id must survive");
         assert!(ids.contains(&"fast-model"));
-        assert!(!ids.contains(&"codewise-jump"), "completion endpoint must be filtered");
-        assert!(!ids.contains(&"hunyuan-image-v3.0-art"), "image model must be filtered");
-        assert!(!ids.contains(&"no-tools"), "catalog entries still require tool support");
+        assert!(
+            !ids.contains(&"codewise-jump"),
+            "completion endpoint must be filtered"
+        );
+        assert!(
+            !ids.contains(&"hunyuan-image-v3.0-art"),
+            "image model must be filtered"
+        );
+        assert!(
+            !ids.contains(&"no-tools"),
+            "catalog entries still require tool support"
+        );
 
         // Catalog metadata wins, and the merged entry is not duplicated.
-        let fast = models.iter().find(|m| m.config_name == "fast-model").unwrap();
+        let fast = models
+            .iter()
+            .find(|m| m.config_name == "fast-model")
+            .unwrap();
         assert_eq!(fast.context, Some(300000));
         assert_eq!(fast.max_output, Some(48000));
         assert_eq!(ids.iter().filter(|id| **id == "fast-model").count(), 1);
@@ -3626,7 +4700,10 @@ mod tests {
         let models = checked_catalog(&payload).unwrap();
         let ids: Vec<&str> = models.iter().map(|m| m.config_name.as_str()).collect();
 
-        assert!(ids.contains(&"deepseek-v4.1-flash"), "seed id must be offered");
+        assert!(
+            ids.contains(&"deepseek-v4.1-flash"),
+            "seed id must be offered"
+        );
         assert!(ids.contains(&"glm-5.3-flash"), "seed id must be offered");
 
         // The catalog entry for glm-5.4 wins on metadata and is not duplicated.
@@ -3662,9 +4739,8 @@ mod tests {
             "You are interacting with the user through the DeepSeek Harness Web GUI.",
         );
         assert!(!web.contains("DeepSeek Harness"));
-        let persona = sanitize_text(
-            "You are a coding agent powered by the deepseek-v4.1-flash model.",
-        );
+        let persona =
+            sanitize_text("You are a coding agent powered by the deepseek-v4.1-flash model.");
         assert!(!persona.contains("You are a coding agent powered by"));
     }
 
@@ -3702,379 +4778,657 @@ mod tests {
             .contains("DeepSeek Harness"));
     }
 }
-    #[test]
-    fn recovers_confirmed_reward_without_using_season_totals() {
-        let mut payload = json!({"code":0,"data":{
-            "today_checked_in":true, "today_credit":"150", "daily_credit":100,
-            "total_credits":2500, "streak_days":7
-        }});
-        let status = CheckinOutcome::confirmed_today(&payload).unwrap();
-        assert_eq!((status.credit, status.streak_days), (150,7));
-        payload["data"]["today_checked_in"] = json!(false);
-        assert!(CheckinOutcome::confirmed_today(&payload).is_none());
-        let missing = json!({"code":0,"data":{"today_checked_in":true,"total_credits":2500}});
-        assert!(CheckinOutcome::confirmed_today(&missing).is_none());
-        let split = json!({"code":0,"data":{"daily_credit":"100","bonus_credit":50}});
-        assert_eq!(CheckinOutcome::from_payload(&split).unwrap().credit,150);
-    }
+#[test]
+fn recovers_confirmed_reward_without_using_season_totals() {
+    let mut payload = json!({"code":0,"data":{
+        "today_checked_in":true, "today_credit":"150", "daily_credit":100,
+        "total_credits":2500, "streak_days":7
+    }});
+    let status = CheckinOutcome::confirmed_today(&payload).unwrap();
+    assert_eq!((status.credit, status.streak_days), (150, 7));
+    payload["data"]["today_checked_in"] = json!(false);
+    assert!(CheckinOutcome::confirmed_today(&payload).is_none());
+    let missing = json!({"code":0,"data":{"today_checked_in":true,"total_credits":2500}});
+    assert!(CheckinOutcome::confirmed_today(&missing).is_none());
+    let split = json!({"code":0,"data":{"daily_credit":"100","bonus_credit":50}});
+    assert_eq!(CheckinOutcome::from_payload(&split).unwrap().credit, 150);
+}
 
-    #[tokio::test]
-    async fn activity_status_recovers_a_duplicate_without_claiming() {
-        use axum::{routing::post, Router, Json};
-        let app = Router::new().route("/v2/billing/meter/checkin-activity-status",
-            post(|| async { Json(json!({"code":0,"data":{
+#[tokio::test]
+async fn activity_status_recovers_a_duplicate_without_claiming() {
+    use axum::{routing::post, Json, Router};
+    let app = Router::new().route(
+        "/v2/billing/meter/checkin-activity-status",
+        post(|| async {
+            Json(json!({"code":0,"data":{
                 "today_checked_in":true,"today_credit":125,"total_credits":600
-            }})) }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = WorkBuddy::loopback_for_test(listener.local_addr().unwrap());
-        let task = tokio::spawn(async move { axum::serve(listener,app).await.unwrap() });
-        assert_eq!(client.checkin_status().await.unwrap().credit,125);
-        task.abort();
-    }
+            }}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = WorkBuddy::loopback_for_test(listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    assert_eq!(client.checkin_status().await.unwrap().credit, 125);
+    task.abort();
+}
 
-    /// A duplicate claim is HTTP 400 + code 10001. Treating it as a failure made
-    /// the scheduler retry on every launch and log a false error, so the
-    /// "already" path is locked here.
-    #[test]
-    fn duplicate_claim_is_not_a_failure() {
-        let payload = serde_json::json!({
-            "code": 10001,
-            "msg": "今天已签到，请明天再来",
-            "requestId": "x"
-        });
-        let outcome = CheckinOutcome::from_payload(&payload).unwrap();
-        assert!(outcome.already);
-        assert_eq!(outcome.credit, 0);
-        assert!(outcome.message.contains("已签到"));
-    }
+/// A duplicate claim is HTTP 400 + code 10001. Treating it as a failure made
+/// the scheduler retry on every launch and log a false error, so the
+/// "already" path is locked here.
+#[test]
+fn duplicate_claim_is_not_a_failure() {
+    let payload = serde_json::json!({
+        "code": 10001,
+        "msg": "今天已签到，请明天再来",
+        "requestId": "x"
+    });
+    let outcome = CheckinOutcome::from_payload(&payload).unwrap();
+    assert!(outcome.already);
+    assert_eq!(outcome.credit, 0);
+    assert!(outcome.message.contains("已签到"));
+}
 
-    /// A real claim reports the granted credits and the streak.
-    #[test]
-    fn successful_claim_reports_credits() {
-        let payload = serde_json::json!({
-            "code": 0,
-            "msg": "OK",
-            "data": {
-                "credit": 100, "daily_credit": 100, "bonus_credit": 0,
-                "streak_days": 2, "cumulative_days": 2,
-                "is_streak_day": false, "tomorrow_credit": 100
-            }
-        });
-        let outcome = CheckinOutcome::from_payload(&payload).unwrap();
-        assert!(!outcome.already);
-        assert_eq!(outcome.credit, 100);
-        assert_eq!(outcome.streak_days, 2);
-        assert_eq!(outcome.tomorrow_credit, 100);
-        let frontend = serde_json::to_value(&outcome).unwrap();
-        assert_eq!(frontend["streakDays"], 2);
-        assert_eq!(frontend["tomorrowCredit"], 100);
-    }
-
-    #[test]
-    fn rejected_or_missing_checkin_code_is_an_error() {
-        for payload in [json!({"code": 10002, "msg": "not available"}), json!({})] {
-            assert!(CheckinOutcome::from_payload(&payload).is_err());
+/// A real claim reports the granted credits and the streak.
+#[test]
+fn successful_claim_reports_credits() {
+    let payload = serde_json::json!({
+        "code": 0,
+        "msg": "OK",
+        "data": {
+            "credit": 100, "daily_credit": 100, "bonus_credit": 0,
+            "streak_days": 2, "cumulative_days": 2,
+            "is_streak_day": false, "tomorrow_credit": 100
         }
-    }
+    });
+    let outcome = CheckinOutcome::from_payload(&payload).unwrap();
+    assert!(!outcome.already);
+    assert_eq!(outcome.credit, 100);
+    assert_eq!(outcome.streak_days, 2);
+    assert_eq!(outcome.tomorrow_credit, 100);
+    let frontend = serde_json::to_value(&outcome).unwrap();
+    assert_eq!(frontend["streakDays"], 2);
+    assert_eq!(frontend["tomorrowCredit"], 100);
+}
 
-    #[cfg(all(test, windows))]
-    fn fake_auth(base: &str, uid: &str, tag: &str) -> WorkBuddyAuth {
-        WorkBuddyAuth { access_token: format!("token-{tag}"), refresh_token: format!("refresh-{tag}"), uid: uid.into(), domain: base.into(), ..Default::default() }
+#[test]
+fn rejected_or_missing_checkin_code_is_an_error() {
+    for payload in [json!({"code": 10002, "msg": "not available"}), json!({})] {
+        assert!(CheckinOutcome::from_payload(&payload).is_err());
     }
+}
 
-    #[cfg(all(test, windows))]
-    fn fake_login(base: &str, uid: &str, tag: &str) -> LoginResult {
-        LoginResult { auth: fake_auth(base, uid, tag), nickname: uid.into(), avatar_url: String::new() }
+#[cfg(all(test, windows))]
+fn fake_auth(base: &str, uid: &str, tag: &str) -> WorkBuddyAuth {
+    WorkBuddyAuth {
+        access_token: format!("token-{tag}"),
+        refresh_token: format!("refresh-{tag}"),
+        uid: uid.into(),
+        domain: base.into(),
+        ..Default::default()
     }
+}
 
-    #[test]
-    fn legacy_renewal_rejection_is_bound_to_the_refresh_token() {
-        let mut cloud = CloudAccountsFile::default();
-        let mut auth = WorkBuddyAuth { uid: "a".into(), access_token: "token".into(),
-            refresh_token: "original".into(), ..Default::default() };
-        cloud.upsert("a", &auth, None, None);
-        for (status, revoked) in [(401, true), (429, false), (503, false)] {
-            cloud.accounts[0].last_error = Some(format!("WorkBuddy HTTP {status}: invalid_grant: refresh token revoked"));
-            let state = CredentialState::seed(auth.clone(), cloud.clone(), None);
-            assert_eq!(state.renewal_revoked(&state.active), revoked);
-        }
-        auth.refresh_token = "replacement".into();
-        let state = CredentialState::seed(auth, cloud, None);
-        assert!(!state.renewal_revoked(&state.active));
+#[cfg(all(test, windows))]
+fn fake_login(base: &str, uid: &str, tag: &str) -> LoginResult {
+    LoginResult {
+        auth: fake_auth(base, uid, tag),
+        nickname: uid.into(),
+        avatar_url: String::new(),
     }
+}
 
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn revoked_renewal_survives_healthy_access_switch_and_restart() {
-        use axum::{http::StatusCode, routing::{get,post}, Router, Json};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = calls.clone();
-        let app = Router::new()
-            .route("/v3/config", get(|| async {
-                Json(json!({"data":{"agents":[{"models":["test-model"]}]}}))
-            }))
-            .route("/billing/meter/get-user-resource-summary", post(|| async {
-                Json(json!({"data":{"TotalCredits":12}}))
-            }))
-            .route("/v2/plugin/auth/token/refresh", post(move || {
+#[test]
+fn legacy_renewal_rejection_is_bound_to_the_refresh_token() {
+    let mut cloud = CloudAccountsFile::default();
+    let mut auth = WorkBuddyAuth {
+        uid: "a".into(),
+        access_token: "token".into(),
+        refresh_token: "original".into(),
+        ..Default::default()
+    };
+    cloud.upsert("a", &auth, None, None);
+    for (status, revoked) in [(401, true), (429, false), (503, false)] {
+        cloud.accounts[0].last_error = Some(format!(
+            "WorkBuddy HTTP {status}: invalid_grant: refresh token revoked"
+        ));
+        let state = CredentialState::seed(auth.clone(), cloud.clone(), None);
+        assert_eq!(state.renewal_revoked(&state.active), revoked);
+    }
+    auth.refresh_token = "replacement".into();
+    let state = CredentialState::seed(auth, cloud, None);
+    assert!(!state.renewal_revoked(&state.active));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn revoked_renewal_survives_healthy_access_switch_and_restart() {
+    use axum::{
+        http::StatusCode,
+        routing::{get, post},
+        Json, Router,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let app = Router::new()
+        .route(
+            "/v3/config",
+            get(|| async { Json(json!({"data":{"agents":[{"models":["test-model"]}]}})) }),
+        )
+        .route(
+            "/billing/meter/get-user-resource-summary",
+            post(|| async { Json(json!({"data":{"TotalCredits":12}})) }),
+        )
+        .route(
+            "/v2/plugin/auth/token/refresh",
+            post(move || {
                 counter.fetch_add(1, Ordering::SeqCst);
-                async { (StatusCode::UNAUTHORIZED, Json(json!({"error":"invalid_grant","msg":"refresh token revoked"}))) }
-            }));
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(AUTH_FILE_NAME);
-        wb_session::save(&path, &fake_auth(&base, "a", "a"), false).unwrap();
-        let client = WorkBuddy::from_path(dir.path(), path.clone());
-        let old = client.credential(Some("a")).await.unwrap();
-        assert!(client.rotate_if_needed("a", &old).await.unwrap_err().is_terminal_refresh());
-        assert_eq!(client.check_pool_account("a", true).await.unwrap(), Health::Ready);
-        client.refresh_cloud_status().await.unwrap();
-        client.add_cloud_account(&fake_login(&base, "b", "b")).await.unwrap();
-        for uid in ["b", "a"] {
-            client.store_switch(client.prepare_cloud_switch(uid).await.unwrap()).await.unwrap();
-        }
-        drop(client);
-        let client = WorkBuddy::from_path(dir.path(), path);
-        let current = client.credential(Some("a")).await.unwrap();
-        assert!(client.rotate_if_needed("a", &current).await.unwrap_err().is_terminal_refresh());
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(!client.session_info().await.1);
-        let accounts = client.cloud_accounts().await.unwrap().accounts;
-        assert!(!accounts.iter().find(|a| a.uid == "a").unwrap().refreshable);
-        assert!(accounts.iter().find(|a| a.uid == "b").unwrap().refreshable);
-        client.add_cloud_account(&fake_login(&base, "a", "new")).await.unwrap();
-        assert!(client.session_info().await.1);
-        server.abort();
+                async {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"error":"invalid_grant","msg":"refresh token revoked"})),
+                    )
+                }
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(AUTH_FILE_NAME);
+    wb_session::save(&path, &fake_auth(&base, "a", "a"), false).unwrap();
+    let client = WorkBuddy::from_path(dir.path(), path.clone());
+    let old = client.credential(Some("a")).await.unwrap();
+    assert!(client
+        .rotate_if_needed("a", &old)
+        .await
+        .unwrap_err()
+        .is_terminal_refresh());
+    assert_eq!(
+        client.check_pool_account("a", true).await.unwrap(),
+        Health::Ready
+    );
+    client.refresh_cloud_status().await.unwrap();
+    client
+        .add_cloud_account(&fake_login(&base, "b", "b"))
+        .await
+        .unwrap();
+    for uid in ["b", "a"] {
+        client
+            .store_switch(client.prepare_cloud_switch(uid).await.unwrap())
+            .await
+            .unwrap();
     }
+    drop(client);
+    let client = WorkBuddy::from_path(dir.path(), path);
+    let current = client.credential(Some("a")).await.unwrap();
+    assert!(client
+        .rotate_if_needed("a", &current)
+        .await
+        .unwrap_err()
+        .is_terminal_refresh());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(!client.session_info().await.1);
+    let accounts = client.cloud_accounts().await.unwrap().accounts;
+    assert!(!accounts.iter().find(|a| a.uid == "a").unwrap().refreshable);
+    assert!(accounts.iter().find(|a| a.uid == "b").unwrap().refreshable);
+    client
+        .add_cloud_account(&fake_login(&base, "a", "new"))
+        .await
+        .unwrap();
+    assert!(client.session_info().await.1);
+    server.abort();
+}
 
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn pool_workbuddy_checks_balance_and_protects_active_and_recovered_logins() {
-        use axum::{http::StatusCode, routing::{get,post}, Router, Json};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = Router::new()
-            .route("/v3/config", get(|h: axum::http::HeaderMap| async move {
+#[cfg(windows)]
+#[tokio::test]
+async fn pool_workbuddy_checks_balance_and_protects_active_and_recovered_logins() {
+    use axum::{
+        http::StatusCode,
+        routing::{get, post},
+        Json, Router,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route(
+            "/v3/config",
+            get(|h: axum::http::HeaderMap| async move {
                 match h["authorization"].to_str().unwrap() {
-                    "Bearer token-bad" => (StatusCode::UNAUTHORIZED,Json(json!({}))),
-                    "Bearer token-limit" => (StatusCode::TOO_MANY_REQUESTS,Json(json!({}))),
-                    _ => (StatusCode::OK,Json(json!({"data":{"agents":[{"models":["test-model"]}]}}))),
+                    "Bearer token-bad" => (StatusCode::UNAUTHORIZED, Json(json!({}))),
+                    "Bearer token-limit" => (StatusCode::TOO_MANY_REQUESTS, Json(json!({}))),
+                    _ => (
+                        StatusCode::OK,
+                        Json(json!({"data":{"agents":[{"models":["test-model"]}]}})),
+                    ),
                 }
-            }))
-            .route("/billing/meter/get-user-resource-summary", post(|h: axum::http::HeaderMap| async move {
-                let n = if h["authorization"] == "Bearer token-a" {0} else {2};
-                Json(json!({"data":{"TotalCredits":n}}))
-            }))
-            .route("/v2/plugin/auth/token/refresh", post(|| async {
-                (StatusCode::UNAUTHORIZED,Json(json!({"error":"invalid_grant"})))
-            }));
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(AUTH_FILE_NAME);
-        wb_session::save(&path, &fake_auth(&base, "a", "a"), false).unwrap();
-        let client = WorkBuddy::from_path(dir.path(), path.clone());
-        for uid in ["limit","bad","good"] {
-            client.add_cloud_account(&fake_login(&base, uid, uid)).await.unwrap();
-        }
-        for (uid, expected) in [("a",Health::Empty), ("limit",Health::Limited), ("good",Health::Ready)] {
-            assert_eq!(client.check_pool_account(uid, true).await.unwrap(), expected);
-        }
-        assert_eq!(client.check_pool_account("bad", false).await.unwrap(), Health::Invalid);
-        client.add_cloud_account(&fake_login(&base,"bad","fresh")).await.unwrap();
-        assert_eq!(client.check_pool_account("bad", true).await.unwrap(), Health::Ready);
-        client.add_cloud_account(&fake_login(&base,"bad","bad")).await.unwrap();
-        assert_eq!(client.check_pool_account("bad", true).await.unwrap(), Health::Removed);
-        let target = client.prepare_cloud_switch("good").await.unwrap();
-        client.switch_if_current(target, Some("a")).await.unwrap();
-        let target = client.prepare_cloud_switch("a").await.unwrap();
-        assert!(client.switch_if_current(target, Some("a")).await.is_err());
-        assert_eq!(wb_session::load(&path).unwrap().0.uid, "good");
-        assert_eq!(client.cloud_accounts().await.unwrap().accounts.len(), 3);
-        server.abort();
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn rate_limit_cooldown_is_scoped_and_failover_switches_to_healthy_backup() {
-        use axum::{routing::{get, post}, Router, Json};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = Router::new()
-            .route("/v3/config", get(|| async {
-                Json(json!({"data":{"agents":[{"models":["test-model"]}]}}))
-            }))
-            .route("/billing/meter/get-user-resource-summary", post(|| async {
-                Json(json!({"data":{"TotalCredits":10}}))
-            }));
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(AUTH_FILE_NAME);
-        wb_session::save(&path, &fake_auth(&base, "a", "a"), false).unwrap();
-        let client = WorkBuddy::from_path(dir.path(), path);
-        client.add_cloud_account(&fake_login(&base, "b", "b")).await.unwrap();
-        let until = chrono::Utc::now().timestamp() + 3600;
-        client.record_account_limit("a", Some("model-a"), until, "频率限制").await;
-        assert!(client.has_active_limit("a", Some("model-a")).await);
-        assert!(!client.has_active_limit("a", Some("model-b")).await);
-        let view = client.cloud_accounts().await.unwrap();
-        let a = view.accounts.iter().find(|account| account.uid == "a").unwrap();
-        assert_eq!(a.limits.len(), 1);
-        assert_eq!(a.limits[0].until, until);
-
-        let switched = client.failover_after_limit("a", "model-a").await.unwrap();
-        assert_eq!(switched.as_deref(), Some("b"));
-        assert_eq!(client.active_uid().await.as_deref(), Some("b"));
-        let reopened = WorkBuddy::from_path(dir.path(), dir.path().join(AUTH_FILE_NAME));
-        let a = reopened.cloud_accounts().await.unwrap().accounts.into_iter().find(|a| a.uid == "a").unwrap();
-        assert_eq!(a.limits[0].model.as_deref(), Some("model-a"));
-        client.record_account_limit("b", Some("model-a"), until, "频率限制").await;
-        client.clear_account_limit("b", "model-a").await;
-        assert!(!client.has_active_limit("b", Some("model-a")).await);
-        server.abort();
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn regression_invalid_switch_keeps_active_profile() {
-        use axum::{routing::get, Router, Json};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = Router::new().route("/v3/config", get(|| async {
-            Json(json!({"error": "denied"}))
-        }));
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(AUTH_FILE_NAME);
-        wb_session::save(&path, &fake_auth(&base, "a", "a"), false).unwrap();
-        let client = WorkBuddy::from_path(dir.path(), path.clone());
-        client.add_cloud_account(&fake_login(&base, "b", "b")).await.unwrap();
-        let target = client.prepare_cloud_switch("b").await.unwrap();
-        assert!(client.store_switch(target).await.is_err());
-        assert_eq!(client.state.lock().await.active.auth.uid, "a");
-        assert_eq!(wb_session::load(&path).unwrap().0.uid, "a");
-        let saved = wb_session::load_json::<CloudAccountsFile>(&client.cloud_path).unwrap().0;
-        assert_eq!(saved.active_uid.as_deref(), Some("a"));
-        server.abort();
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn regression_temporary_401_retries_and_failed_switch_rolls_back() {
-        use axum::{http::StatusCode, routing::{get, post}, Router, Json};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = calls.clone();
-        let app = Router::new()
-            .route("/v3/config", get(|headers: axum::http::HeaderMap| async move {
-                if headers["authorization"] == "Bearer renewed-b" || headers["authorization"] == "Bearer token-a" {
-                    (StatusCode::OK, Json(json!({"data":{"agents":[{"models":["test-model"]}]}})))
+            }),
+        )
+        .route(
+            "/billing/meter/get-user-resource-summary",
+            post(|h: axum::http::HeaderMap| async move {
+                let n = if h["authorization"] == "Bearer token-a" {
+                    0
                 } else {
-                    (StatusCode::UNAUTHORIZED, Json(json!({})))
-                }
+                    2
+                };
+                Json(json!({"data":{"TotalCredits":n}}))
+            }),
+        )
+        .route(
+            "/v2/plugin/auth/token/refresh",
+            post(|| async {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error":"invalid_grant"})),
+                )
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(AUTH_FILE_NAME);
+    wb_session::save(&path, &fake_auth(&base, "a", "a"), false).unwrap();
+    let client = WorkBuddy::from_path(dir.path(), path.clone());
+    for uid in ["limit", "bad", "good"] {
+        client
+            .add_cloud_account(&fake_login(&base, uid, uid))
+            .await
+            .unwrap();
+    }
+    for (uid, expected) in [
+        ("a", Health::Empty),
+        ("limit", Health::Limited),
+        ("good", Health::Ready),
+    ] {
+        assert_eq!(
+            client.check_pool_account(uid, true).await.unwrap(),
+            expected
+        );
+    }
+    assert_eq!(
+        client.check_pool_account("bad", false).await.unwrap(),
+        Health::Invalid
+    );
+    client
+        .add_cloud_account(&fake_login(&base, "bad", "fresh"))
+        .await
+        .unwrap();
+    assert_eq!(
+        client.check_pool_account("bad", true).await.unwrap(),
+        Health::Ready
+    );
+    client
+        .add_cloud_account(&fake_login(&base, "bad", "bad"))
+        .await
+        .unwrap();
+    assert_eq!(
+        client.check_pool_account("bad", true).await.unwrap(),
+        Health::Removed
+    );
+    let target = client.prepare_cloud_switch("good").await.unwrap();
+    client.switch_if_current(target, Some("a")).await.unwrap();
+    let target = client.prepare_cloud_switch("a").await.unwrap();
+    assert!(client.switch_if_current(target, Some("a")).await.is_err());
+    assert_eq!(wb_session::load(&path).unwrap().0.uid, "good");
+    assert_eq!(client.cloud_accounts().await.unwrap().accounts.len(), 3);
+    server.abort();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn rate_limit_cooldown_is_scoped_and_failover_switches_to_healthy_backup() {
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route(
+            "/v3/config",
+            get(|| async { Json(json!({"data":{"agents":[{"models":["test-model"]}]}})) }),
+        )
+        .route(
+            "/billing/meter/get-user-resource-summary",
+            post(|| async { Json(json!({"data":{"TotalCredits":10}})) }),
+        )
+        .route(
+            "/v2/chat/completions",
+            post(|| async {
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(AUTH_FILE_NAME);
+    wb_session::save(&path, &fake_auth(&base, "a", "a"), false).unwrap();
+    let client = WorkBuddy::from_path(dir.path(), path);
+    client
+        .add_cloud_account(&fake_login(&base, "b", "b"))
+        .await
+        .unwrap();
+    let until = chrono::Utc::now().timestamp() + 3600;
+    client
+        .record_account_limit("a", Some("model-a"), until, "频率限制")
+        .await;
+    assert!(client.has_active_limit("a", Some("model-a")).await);
+    assert!(!client.has_active_limit("a", Some("model-b")).await);
+    let view = client.cloud_accounts().await.unwrap();
+    let a = view
+        .accounts
+        .iter()
+        .find(|account| account.uid == "a")
+        .unwrap();
+    assert_eq!(a.limits.len(), 1);
+    assert_eq!(a.limits[0].until, until);
+
+    let switched = client.failover_after_limit("a", "model-a").await.unwrap();
+    assert_eq!(switched.as_deref(), Some("b"));
+    assert_eq!(client.active_uid().await.as_deref(), Some("b"));
+    let reopened = WorkBuddy::from_path(dir.path(), dir.path().join(AUTH_FILE_NAME));
+    let a = reopened
+        .cloud_accounts()
+        .await
+        .unwrap()
+        .accounts
+        .into_iter()
+        .find(|a| a.uid == "a")
+        .unwrap();
+    assert_eq!(a.limits[0].model.as_deref(), Some("model-a"));
+    client
+        .record_account_limit("b", Some("model-a"), until, "频率限制")
+        .await;
+    client.clear_account_limit("b", "model-a").await;
+    assert!(!client.has_active_limit("b", Some("model-a")).await);
+    server.abort();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn workbuddy_chat_probe_catches_refused_sessions_and_survives_busy_model() {
+    use axum::{
+        http::StatusCode,
+        response::{IntoResponse, Response},
+        routing::{get, post},
+        Json, Router,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+            .route("/v3/config", get(|| async {
+                Json(json!({"data":{"models":[
+                    {"id":"cheap-one","name":"Cheap One","supportsToolCall":true,"credits":"x0.00"},
+                    {"id":"cheap-two","name":"Cheap Two","supportsToolCall":true,"credits":"x0.00"}
+                ],"agents":[]}}))
             }))
-            .route("/v2/plugin/auth/token/refresh", post(move || {
-                let n = counter.fetch_add(1, Ordering::SeqCst);
+            .route("/billing/meter/get-user-resource-summary", post(|headers: axum::http::HeaderMap| async move {
+                let credits = if headers["authorization"] == "Bearer token-empty" { 0 } else { 5 };
+                Json(json!({"data":{"TotalCredits":credits}}))
+            }))
+            .route("/v2/chat/completions", post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+                let seen = seen.clone();
                 async move {
-                    if n == 0 {
-                        (StatusCode::UNAUTHORIZED, Json(json!({"msg":"temporary failure"})))
-                    } else {
-                        (StatusCode::OK, Json(json!({"accessToken":"renewed-b","refreshToken":"next-b"})))
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    let auth = headers.get("authorization").and_then(|value| value.to_str().ok()).unwrap_or_default();
+                    let model = body["model"].as_str().unwrap_or_default();
+                    let hello = body["messages"][0]["content"] == "你好";
+                    if !hello || body["max_tokens"] != 16 || body["stream"] != true {
+                        return (StatusCode::BAD_REQUEST, "missing hello probe").into_response();
+                    }
+                    match (auth, model) {
+                        ("Bearer token-refused", _) => (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({"code":403,"msg":"request rejected by risk control"})),
+                        ).into_response(),
+                        ("Bearer token-limited", _) | ("Bearer token-busy-first", "cheap-one") => (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            Json(json!({"code":14003,"msg":"too many requests"})),
+                        ).into_response(),
+                        _ => (
+                            StatusCode::OK,
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\ndata: [DONE]\n\n",
+                        ).into_response(),
                     }
                 }
             }));
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(AUTH_FILE_NAME);
-        wb_session::save(&path, &fake_auth(&base, "a", "a"), false).unwrap();
-        let mut client = WorkBuddy::from_path(dir.path(), path.clone());
-        client.add_cloud_account(&fake_login(&base, "b", "b")).await.unwrap();
-        let target = client.prepare_cloud_switch("b").await.unwrap();
-        assert!(client.store_switch(target).await.is_err());
-        assert_eq!(wb_session::load(&path).unwrap().0.uid, "a");
-        let target = client.prepare_cloud_switch("b").await.unwrap();
-        client.store_switch(target).await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert_eq!(wb_session::load(&path).unwrap().0.refresh_token, "next-b");
-        // A valid target passes validation, but the vault cannot be replaced.
-        client.cloud_path = dir.path().to_owned();
-        let target = client.prepare_cloud_switch("a").await.unwrap();
-        assert!(client.store_switch(target).await.is_err());
-        assert_eq!(client.credential(None).await.unwrap().auth.uid, "b");
-        assert_eq!(wb_session::load(&path).unwrap().0.uid, "b");
-        server.abort();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(AUTH_FILE_NAME);
+    wb_session::save(&path, &fake_auth(&base, "a", "a"), false).unwrap();
+    let client = WorkBuddy::from_path(dir.path(), path);
+    for uid in ["ready", "refused", "limited", "busy-first", "empty"] {
+        client
+            .add_cloud_account(&fake_login(&base, uid, uid))
+            .await
+            .unwrap();
     }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn regression_rotation_survives_primary_write_failure_and_restart() {
-        use axum::{routing::post, Router, Json};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = Router::new().route("/v2/plugin/auth/token/refresh", post(|| async {
-            Json(json!({"accessToken":"new", "refreshToken":"rotated"}))
-        }));
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(AUTH_FILE_NAME);
-        wb_session::save(&path, &fake_auth(&base, "a", "a"), false).unwrap();
-        let mut client = WorkBuddy::from_path(dir.path(), path.clone());
-        client.path = dir.path().to_owned(); // Replacing a directory with a file must fail.
-        let old = client.credential(None).await.unwrap();
-        assert!(client.rotate_if_needed("a", &old).await.is_err());
-        let saved = wb_session::load_json::<CloudAccountsFile>(&client.cloud_path).unwrap().0;
-        assert_eq!(saved.accounts[0].auth.refresh_token, "rotated");
-        assert_eq!(wb_session::load(&path).unwrap().0.refresh_token, "refresh-a");
-        let reopened = WorkBuddy::from_path(dir.path(), path.clone());
-        assert_eq!(reopened.credential(None).await.unwrap().auth.refresh_token, "rotated");
-        assert_eq!(wb_session::load(&path).unwrap().0.refresh_token, "rotated");
-        server.abort();
+    for (uid, expected) in [
+        ("ready", Health::Ready),
+        ("refused", Health::Rejected),
+        ("limited", Health::Limited),
+        ("busy-first", Health::Ready),
+        ("empty", Health::Empty),
+    ] {
+        assert_eq!(
+            client.check_pool_chat(uid).await.unwrap(),
+            expected,
+            "{uid}"
+        );
     }
+    assert_eq!(
+        client.check_pool_account("refused", false).await.unwrap(),
+        Health::Ready
+    );
+    assert!(calls.load(Ordering::SeqCst) >= 5);
+    server.abort();
+}
 
-    #[test]
-    fn regression_only_explicit_revocation_is_terminal() {
-        for status in [400, 401, 403, 404, 410, 429, 503] {
-            let error = WorkBuddyError::Http { status, body: "temporary failure".into() };
-            assert!(!error.is_terminal_refresh(), "HTTP {status}");
+#[cfg(windows)]
+#[tokio::test]
+async fn regression_invalid_switch_keeps_active_profile() {
+    use axum::{routing::get, Json, Router};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/v3/config",
+        get(|| async { Json(json!({"error": "denied"})) }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(AUTH_FILE_NAME);
+    wb_session::save(&path, &fake_auth(&base, "a", "a"), false).unwrap();
+    let client = WorkBuddy::from_path(dir.path(), path.clone());
+    client
+        .add_cloud_account(&fake_login(&base, "b", "b"))
+        .await
+        .unwrap();
+    let target = client.prepare_cloud_switch("b").await.unwrap();
+    assert!(client.store_switch(target).await.is_err());
+    assert_eq!(client.state.lock().await.active.auth.uid, "a");
+    assert_eq!(wb_session::load(&path).unwrap().0.uid, "a");
+    let saved = wb_session::load_json::<CloudAccountsFile>(&client.cloud_path)
+        .unwrap()
+        .0;
+    assert_eq!(saved.active_uid.as_deref(), Some("a"));
+    server.abort();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn regression_temporary_401_retries_and_failed_switch_rolls_back() {
+    use axum::{
+        http::StatusCode,
+        routing::{get, post},
+        Json, Router,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let app = Router::new()
+        .route(
+            "/v3/config",
+            get(|headers: axum::http::HeaderMap| async move {
+                if headers["authorization"] == "Bearer renewed-b"
+                    || headers["authorization"] == "Bearer token-a"
+                {
+                    (
+                        StatusCode::OK,
+                        Json(json!({"data":{"agents":[{"models":["test-model"]}]}})),
+                    )
+                } else {
+                    (StatusCode::UNAUTHORIZED, Json(json!({})))
+                }
+            }),
+        )
+        .route(
+            "/v2/plugin/auth/token/refresh",
+            post(move || {
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"msg":"temporary failure"})),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(json!({"accessToken":"renewed-b","refreshToken":"next-b"})),
+                        )
+                    }
+                }
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(AUTH_FILE_NAME);
+    wb_session::save(&path, &fake_auth(&base, "a", "a"), false).unwrap();
+    let mut client = WorkBuddy::from_path(dir.path(), path.clone());
+    client
+        .add_cloud_account(&fake_login(&base, "b", "b"))
+        .await
+        .unwrap();
+    let target = client.prepare_cloud_switch("b").await.unwrap();
+    assert!(client.store_switch(target).await.is_err());
+    assert_eq!(wb_session::load(&path).unwrap().0.uid, "a");
+    let target = client.prepare_cloud_switch("b").await.unwrap();
+    client.store_switch(target).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(wb_session::load(&path).unwrap().0.refresh_token, "next-b");
+    // A valid target passes validation, but the vault cannot be replaced.
+    client.cloud_path = dir.path().to_owned();
+    let target = client.prepare_cloud_switch("a").await.unwrap();
+    assert!(client.store_switch(target).await.is_err());
+    assert_eq!(client.credential(None).await.unwrap().auth.uid, "b");
+    assert_eq!(wb_session::load(&path).unwrap().0.uid, "b");
+    server.abort();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn regression_rotation_survives_primary_write_failure_and_restart() {
+    use axum::{routing::post, Json, Router};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/v2/plugin/auth/token/refresh",
+        post(|| async { Json(json!({"accessToken":"new", "refreshToken":"rotated"})) }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(AUTH_FILE_NAME);
+    wb_session::save(&path, &fake_auth(&base, "a", "a"), false).unwrap();
+    let mut client = WorkBuddy::from_path(dir.path(), path.clone());
+    client.path = dir.path().to_owned(); // Replacing a directory with a file must fail.
+    let old = client.credential(None).await.unwrap();
+    assert!(client.rotate_if_needed("a", &old).await.is_err());
+    let saved = wb_session::load_json::<CloudAccountsFile>(&client.cloud_path)
+        .unwrap()
+        .0;
+    assert_eq!(saved.accounts[0].auth.refresh_token, "rotated");
+    assert_eq!(
+        wb_session::load(&path).unwrap().0.refresh_token,
+        "refresh-a"
+    );
+    let reopened = WorkBuddy::from_path(dir.path(), path.clone());
+    assert_eq!(
+        reopened.credential(None).await.unwrap().auth.refresh_token,
+        "rotated"
+    );
+    assert_eq!(wb_session::load(&path).unwrap().0.refresh_token, "rotated");
+    server.abort();
+}
+
+#[test]
+fn regression_only_explicit_revocation_is_terminal() {
+    for status in [400, 401, 403, 404, 410, 429, 503] {
+        let error = WorkBuddyError::Http {
+            status,
+            body: "temporary failure".into(),
+        };
+        assert!(!error.is_terminal_refresh(), "HTTP {status}");
+    }
+    for reason in ["invalid_grant", "Refresh token revoked", "刷新令牌已过期"] {
+        assert!(WorkBuddyError::Http {
+            status: 401,
+            body: reason.into()
         }
-        for reason in ["invalid_grant", "Refresh token revoked", "刷新令牌已过期"] {
-            assert!(WorkBuddyError::Http { status: 401, body: reason.into() }.is_terminal_refresh());
-        }
+        .is_terminal_refresh());
     }
+}
 
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn cloud_probe_and_billing_show_401_share_one_rotation_and_persist_both_files() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use axum::{http::StatusCode, response::IntoResponse, routing::{get, post}, Router, Json};
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let rotation_reached = Arc::new(AtomicBool::new(false));
-        let released = Arc::new(AtomicBool::new(false));
-        let (count, reached, gate) = (calls.clone(), rotation_reached.clone(), released.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = Router::new()
-            .route("/v2/plugin/auth/token/refresh", post(move |_headers: axum::http::HeaderMap| {
+#[cfg(windows)]
+#[tokio::test]
+async fn cloud_probe_and_billing_show_401_share_one_rotation_and_persist_both_files() {
+    use axum::{
+        http::StatusCode,
+        response::IntoResponse,
+        routing::{get, post},
+        Json, Router,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rotation_reached = Arc::new(AtomicBool::new(false));
+    let released = Arc::new(AtomicBool::new(false));
+    let (count, reached, gate) = (calls.clone(), rotation_reached.clone(), released.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route(
+            "/v2/plugin/auth/token/refresh",
+            post(move |_headers: axum::http::HeaderMap| {
                 let (count, reached, released) = (count.clone(), reached.clone(), gate.clone());
                 async move {
                     count.fetch_add(1, Ordering::SeqCst);
                     reached.store(true, Ordering::SeqCst);
-                    while !released.load(Ordering::SeqCst) { tokio::time::sleep(Duration::from_millis(5)).await; }
+                    while !released.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
                     Json(json!({"accessToken": "next-a", "refreshToken": "fresh-a"}))
                 }
-            }))
-            .route("/v3/config", get(|headers: axum::http::HeaderMap| async move {
-                if headers["authorization"] == "Bearer next-a" || headers["authorization"] == "Bearer token-b" {
+            }),
+        )
+        .route(
+            "/v3/config",
+            get(|headers: axum::http::HeaderMap| async move {
+                if headers["authorization"] == "Bearer next-a"
+                    || headers["authorization"] == "Bearer token-b"
+                {
                     Json(json!({"data":{"agents":[{"models":["test-model"]}]}})).into_response()
                 } else {
                     (StatusCode::UNAUTHORIZED, Json(json!({"error":"expired"}))).into_response()
                 }
-            }))
-            .route("/billing/meter/get-user-resource-summary", post(|headers: axum::http::HeaderMap| async move {
+            }),
+        )
+        .route(
+            "/billing/meter/get-user-resource-summary",
+            post(|headers: axum::http::HeaderMap| async move {
                 if headers["authorization"] == "Bearer next-a" {
                     Json(json!({"data":{"TotalCredits":"42","Packages":[]}})).into_response()
                 } else if headers["authorization"] == "Bearer token-b" {
@@ -4082,42 +5436,181 @@ mod tests {
                 } else {
                     (StatusCode::UNAUTHORIZED, Json(json!({"error":"expired"}))).into_response()
                 }
-            }));
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("app");
-        let path = dir.join(AUTH_FILE_NAME);
-        wb_session::save(&path, &fake_auth(&base, "acct-a", "a"), false).unwrap();
-        let client = Arc::new(WorkBuddy::from_path(&dir, path.clone()));
-        client.add_cloud_account(&fake_login(&base, "acct-b", "b")).await.unwrap();
-        let before = client.cloud_targets().await;
-        let a = before.1.iter().find(|(uid, _, _)| uid == "acct-a").unwrap().1.clone();
-        let probe = { let c = client.clone(); tokio::spawn(async move { c.refresh_cloud_status().await }) };
-        let usage = { let c = client.clone(); tokio::spawn(async move { c.cloud_usages(true).await }) };
-        let rotation = { let c = client.clone(); let a = a.clone(); tokio::spawn(async move { c.rotate_if_needed("acct-a", &a).await }) };
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !rotation_reached.load(Ordering::SeqCst) { tokio::time::sleep(Duration::from_millis(5)).await; }
-        }).await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        released.store(true, Ordering::SeqCst);
-        let extra = tokio::time::timeout(Duration::from_secs(3), client.rotate_if_needed("acct-a", &a)).await.unwrap().unwrap();
-        assert_eq!(extra.revision, 2);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        rotation.await.unwrap().unwrap();
-        let view = probe.await.unwrap().unwrap();
-        let rows = usage.await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(rows.iter().any(|row| row.uid == "acct-a" && row.balance == Some(42.0)));
-        assert!(rows.iter().any(|row| row.uid == "acct-b" && row.balance == Some(7.0)));
-        assert!(view.accounts.iter().all(|row| row.last_error.is_none()));
-        let state = client.state.lock().await;
-        assert_eq!(state.current("acct-a").unwrap().auth.refresh_token, "fresh-a");
-        assert_eq!(state.current("acct-b").unwrap().auth.refresh_token, "refresh-b");
-        drop(state);
-        assert_eq!(wb_session::load(&path).unwrap().0.refresh_token, "fresh-a");
-        let saved = wb_session::load_json::<CloudAccountsFile>(&client.cloud_path).unwrap().0;
-        assert_eq!(saved.accounts.iter().find(|e| e.uid == "acct-a").unwrap().auth.refresh_token, "fresh-a");
-        let reopened = WorkBuddy::from_path(&dir, path.clone());
-        assert_eq!(reopened.state.lock().await.current("acct-a").unwrap().auth.refresh_token, "fresh-a");
-        server.abort();
-    }
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("app");
+    let path = dir.join(AUTH_FILE_NAME);
+    wb_session::save(&path, &fake_auth(&base, "acct-a", "a"), false).unwrap();
+    let client = Arc::new(WorkBuddy::from_path(&dir, path.clone()));
+    client
+        .add_cloud_account(&fake_login(&base, "acct-b", "b"))
+        .await
+        .unwrap();
+    let before = client.cloud_targets().await;
+    let a = before
+        .1
+        .iter()
+        .find(|(uid, _, _)| uid == "acct-a")
+        .unwrap()
+        .1
+        .clone();
+    let probe = {
+        let c = client.clone();
+        tokio::spawn(async move { c.refresh_cloud_status().await })
+    };
+    let usage = {
+        let c = client.clone();
+        tokio::spawn(async move { c.cloud_usages(true).await })
+    };
+    let rotation = {
+        let c = client.clone();
+        let a = a.clone();
+        tokio::spawn(async move { c.rotate_if_needed("acct-a", &a).await })
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !rotation_reached.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    released.store(true, Ordering::SeqCst);
+    let extra = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.rotate_if_needed("acct-a", &a),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(extra.revision, 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    rotation.await.unwrap().unwrap();
+    let view = probe.await.unwrap().unwrap();
+    let rows = usage.await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(rows
+        .iter()
+        .any(|row| row.uid == "acct-a" && row.balance == Some(42.0)));
+    assert!(rows
+        .iter()
+        .any(|row| row.uid == "acct-b" && row.balance == Some(7.0)));
+    assert!(view.accounts.iter().all(|row| row.last_error.is_none()));
+    let state = client.state.lock().await;
+    assert_eq!(
+        state.current("acct-a").unwrap().auth.refresh_token,
+        "fresh-a"
+    );
+    assert_eq!(
+        state.current("acct-b").unwrap().auth.refresh_token,
+        "refresh-b"
+    );
+    drop(state);
+    assert_eq!(wb_session::load(&path).unwrap().0.refresh_token, "fresh-a");
+    let saved = wb_session::load_json::<CloudAccountsFile>(&client.cloud_path)
+        .unwrap()
+        .0;
+    assert_eq!(
+        saved
+            .accounts
+            .iter()
+            .find(|e| e.uid == "acct-a")
+            .unwrap()
+            .auth
+            .refresh_token,
+        "fresh-a"
+    );
+    let reopened = WorkBuddy::from_path(&dir, path.clone());
+    assert_eq!(
+        reopened
+            .state
+            .lock()
+            .await
+            .current("acct-a")
+            .unwrap()
+            .auth
+            .refresh_token,
+        "fresh-a"
+    );
+    server.abort();
+}
+
+#[test]
+fn workbuddy_membership_uses_paid_flag_and_only_paywall_is_locked() {
+    let free = membership_from_summary(
+        &json!({"IsPaidUser": false, "SubscriptionPackageCode": "", "SubscriptionPackageName": ""}),
+        "uid-1",
+    )
+    .unwrap();
+    assert_eq!(free.status, "free");
+    assert!(!free.is_paid);
+    let pro = membership_from_summary(
+        &json!({"IsPaidUser": true, "SubscriptionPackageCode": "TCACA_code_002_AkiJS3ZHF5"}),
+        "uid-1",
+    )
+    .unwrap();
+    assert!(pro.is_paid);
+    assert_eq!(pro.plan, "Pro");
+    assert_eq!(pro.tier_rank, Some(2));
+    let rules: Vec<ModelTierRule> = parse_tier_rules(&json!({"modelTiers":[
+        {"enabled":true,"tier":"standard","requiredUserType":"standard","modelIds":["glm-5.4"],"badge":{"label":"订阅优先"}},
+        {"enabled":true,"tier":"advanced","requiredUserType":"advanced","accessMode":"paywall","modelIds":["paid-only"],"badge":{"label":"会员专享"}},
+        {"enabled":false,"tier":"flagship","accessMode":"paywall","modelIds":["disabled-tier"]}
+    ]}));
+    assert_eq!(rules.len(), 3);
+    let priority = model_membership("glm-5.4", &rules, &free);
+    assert!(
+        !priority.locked && !priority.require_membership,
+        "订阅优先不是付费墙"
+    );
+    let locked = model_membership("paid-only", &rules, &free);
+    assert!(locked.locked && locked.require_membership);
+    assert!(locked.reason.unwrap().contains("会员"));
+    assert!(
+        model_membership("paid-only", &rules, &pro).locked,
+        "Pro standard is below Advanced paywall"
+    );
+    let advanced = membership_from_summary(
+        &json!({"IsPaidUser": true, "SubscriptionPackageCode": "TCACA_code_026_BaESVICNoi"}),
+        "uid-1",
+    )
+    .unwrap();
+    assert_eq!(advanced.plan, "Advanced");
+    assert!(!model_membership("paid-only", &rules, &advanced).locked);
+    assert_eq!(advanced.tier_rank, Some(3));
+    assert!(
+        !model_membership(
+            "paid-only",
+            &rules,
+            &crate::relay::gateway::MembershipInfo::wb(Some("Flagship".into()), true, "active")
+                .with_wb_tier(4)
+        )
+        .locked
+    );
+    assert!(
+        model_membership(
+            "paid-only",
+            &rules,
+            &crate::relay::gateway::MembershipInfo::wb(Some("Pro".into()), true, "active")
+                .with_wb_tier(2)
+        )
+        .locked
+    );
+    assert!(!model_membership("disabled-tier", &rules, &free).locked);
+    assert!(!model_membership("freemodel", &rules, &free).locked);
+    assert!(
+        !model_membership(
+            "paid-only",
+            &rules,
+            &crate::relay::gateway::MembershipInfo::unknown()
+        )
+        .locked
+    );
+    assert!(membership_from_summary(&json!({"SubscriptionPackageCode": ""}), "uid-1").is_err());
+    assert!(
+        membership_from_summary(&json!({"IsPaidUser": false, "uid": "different"}), "uid-1")
+            .is_err()
+    );
+}

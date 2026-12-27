@@ -74,25 +74,25 @@ export const demoCredential: CredentialInfo = {
 };
 
 export const demoModels: ModelInfo[] = [
-  { id: "deepseek-v4.1-flash", display: "DeepSeek-V4.1-Flash", contextWindow: 1_000_000, maxOutputTokens: 64_000, supportsMaxProfile: true },
-  { id: "glm-5.3", display: "GLM-5.3", contextWindow: 1_000_000, maxOutputTokens: 64_000, supportsMaxProfile: true },
-  { id: "glm-5.3-flash", display: "GLM-5.3-Flash", contextWindow: 1_000_000, maxOutputTokens: 64_000, supportsMaxProfile: true },
-  { id: "minimax-m4", display: "MiniMax-M4", contextWindow: 400_000, maxOutputTokens: 32_000, supportsMaxProfile: true },
-  { id: "kimi-k3", display: "Kimi-K3", contextWindow: 500_000, maxOutputTokens: 32_000, supportsMaxProfile: true },
-  { id: "Doubao-Seed-Code", display: "Seed-Code", contextWindow: 256_000, maxOutputTokens: 16_000, supportsMaxProfile: false },
-  { id: "Doubao-Seed-2.1-Pro", display: "Seed-2.1-Pro", contextWindow: 256_000, maxOutputTokens: 16_000, supportsMaxProfile: true },
-  { id: "qwen4-max", display: "Qwen4-Max", contextWindow: 1_000_000, maxOutputTokens: 64_000, supportsMaxProfile: true },
-].map((model): ModelInfo => ({ ...model, cacheRecommended: false, provider: "trae", clientId: model.id + "（Trae）",
+  { id: "deepseek-v4.1-flash", display: "DeepSeek-V4.1-Flash", contextWindow: 1_000_000, maxOutputTokens: 64_000, supportsMaxProfile: true, creditMultiplier: 0.06 },
+  { id: "glm-5.3", display: "GLM-5.3", contextWindow: 1_000_000, maxOutputTokens: 64_000, supportsMaxProfile: true, creditMultiplier: 0.78 },
+  { id: "glm-5.3-flash", display: "GLM-5.3-Flash", contextWindow: 1_000_000, maxOutputTokens: 64_000, supportsMaxProfile: true, creditMultiplier: 0.08 },
+  { id: "minimax-m4", display: "MiniMax-M4", contextWindow: 400_000, maxOutputTokens: 32_000, supportsMaxProfile: true, creditMultiplier: 0.37 },
+  { id: "kimi-k3", display: "Kimi-K3", contextWindow: 500_000, maxOutputTokens: 32_000, supportsMaxProfile: true, creditMultiplier: 1.83 },
+  { id: "Doubao-Seed-Code", display: "Seed-Code", contextWindow: 256_000, maxOutputTokens: 16_000, supportsMaxProfile: false, creditMultiplier: 0.06 },
+  { id: "Doubao-Seed-2.1-Pro", display: "Seed-2.1-Pro", contextWindow: 256_000, maxOutputTokens: 16_000, supportsMaxProfile: true, creditMultiplier: 0.8 },
+  { id: "qwen4-max", display: "Qwen4-Max", contextWindow: 1_000_000, maxOutputTokens: 64_000, supportsMaxProfile: true, creditMultiplier: 0.69 },
+].map((model): ModelInfo => ({ ...model, cacheRecommended: false, locked: false, requireMembership: false, lockReason: null, membershipStatus: "active", membershipPlan: "Pro", provider: "trae", clientId: model.id + "（Trae）",
   contextSource: "catalog", supportedEfforts: ["low", "high", "xhigh"] }));
 
 export const demoWbModels: ModelInfo[] = [
-  { id: "deepseek-v4.1-flash", display: "DeepSeek-V4.1-Flash", contextWindow: 1_000_000, maxOutputTokens: 128000 },
-  { id: "deepseek-v4-flash", display: "DeepSeek-V4-Flash", contextWindow: 1_000_000, maxOutputTokens: 50000 },
-  { id: "glm-5.3", display: "GLM-5.3", contextWindow: 1_000_000, maxOutputTokens: 64000 },
-  { id: "hy4flash", display: "HY4 Flash", contextWindow: 960_000, maxOutputTokens: 64000 },
-  { id: "fast-model", display: "快速", contextWindow: 300_000, maxOutputTokens: 48000 },
+  { id: "deepseek-v4.1-flash", display: "DeepSeek-V4.1-Flash", contextWindow: 1_000_000, maxOutputTokens: 128000, creditMultiplier: 0.11 },
+  { id: "deepseek-v4-flash", display: "DeepSeek-V4-Flash", contextWindow: 1_000_000, maxOutputTokens: 50000, creditMultiplier: 0.17 },
+  { id: "glm-5.3", display: "GLM-5.3", contextWindow: 1_000_000, maxOutputTokens: 64000, creditMultiplier: 0.69 },
+  { id: "hy4flash", display: "HY4 Flash", contextWindow: 960_000, maxOutputTokens: 64000, creditMultiplier: 0.03 },
+  { id: "fast-model", display: "快速", contextWindow: 300_000, maxOutputTokens: 48000, creditMultiplier: 0.15 },
 ].map((model): ModelInfo => ({
-  ...model, cacheRecommended: model.id === "deepseek-v4.1-flash", provider: "workbuddy", clientId: model.id + "（WorkBuddy）", supportsMaxProfile: false,
+  ...model, cacheRecommended: model.id === "deepseek-v4.1-flash", locked: false, requireMembership: false, lockReason: null, membershipStatus: "active", membershipPlan: "Pro", provider: "workbuddy", clientId: model.id + "（WorkBuddy）", supportsMaxProfile: false,
   contextSource: model.id === "deepseek-v4-flash" ? "catalog" : "workbuddy",
   supportedEfforts: model.id === "deepseek-v4.1-flash" ? ["none", "low", "high", "max"] : null,
 }));

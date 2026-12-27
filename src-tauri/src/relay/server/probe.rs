@@ -81,7 +81,8 @@ async fn read_probe(response: Response, started: Instant) -> Result<ProbeResult,
                     return Ok(ProbeResult {
                         first_text_ms: first_text.ok_or("未收到正文，请换一个模型测试。")?,
                         input_tokens: usage["input_tokens"].as_u64().map(|input| {
-                            input + usage["cache_read_input_tokens"].as_u64().unwrap_or(0)
+                            input
+                                + usage["cache_read_input_tokens"].as_u64().unwrap_or(0)
                                 + usage["cache_creation_input_tokens"].as_u64().unwrap_or(0)
                         }),
                         output_tokens: usage["output_tokens"].as_u64(),
@@ -108,7 +109,9 @@ mod tests {
             "\"usage\":{\"input_tokens\":5,\"cache_read_input_tokens\":70,\"cache_creation_input_tokens\":25}}\n\n",
             "event: message_stop\ndata: {}\n\n"
         );
-        let result = read_probe(Response::new(Body::from(body)), Instant::now()).await.unwrap();
+        let result = read_probe(Response::new(Body::from(body)), Instant::now())
+            .await
+            .unwrap();
         assert_eq!(result.input_tokens, Some(100));
     }
 

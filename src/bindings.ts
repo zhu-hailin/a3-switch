@@ -34,6 +34,18 @@ export type ModelInfo = {
   /** True when the catalog offers a `__max` profile for this model. */
   supportsMaxProfile: boolean;
   cacheRecommended: boolean;
+  /** Official credit consumption multiplier (e.g. 0.06 = 0.06×). */
+  creditMultiplier: number | null;
+  /** The active account's membership cannot use this model. */
+  locked: boolean;
+  /** Official catalog/tier marks this model as requiring membership. */
+  requireMembership: boolean;
+  /** Empty or null when the model is available to the current account. */
+  lockReason: string | null;
+  /** Active account plan: active, free, expired, or unknown. */
+  membershipStatus: string;
+  /** Official plan label, for example 免费 / Pro. */
+  membershipPlan: string;
 };
 
 export type CredentialInfo = {
@@ -82,7 +94,7 @@ export type Settings = {
   silentStart: boolean;
 };
 
-export type PoolHealth = "ready" | "empty" | "invalid" | "unauthorized" | "limited" | "network" | "unknown" | "removed";
+export type PoolHealth = "ready" | "empty" | "invalid" | "unauthorized" | "limited" | "network" | "unknown" | "removed" | "rejected";
 export const poolCheck = (provider: string, remove?: string[]) =>
   call<{ states: Record<string, PoolHealth>; errors: string[] }>("pool_check", { provider, remove });
 
@@ -425,7 +437,7 @@ export type Interaction = {
   stream: boolean; bytes: number; messages: number; tools: number;
   converted: number | null; sent: number | null; upstream: number | null; headers: number | null;
   first: number | null; thinking: number | null; thought_ms: number; fragments: number;
-  cache_read: number | null; cache_write: number | null; credit: number | null;
+  cache_read: number | null; cache_write: number | null; credit: number | null; cache_unknown: boolean;
   input: number | null; raw: string | null; finish: string | null;
   parts: InteractionPart[]; clipped: boolean; dropped: boolean;
   links: { id: string; request: number; result: InteractionPart }[];

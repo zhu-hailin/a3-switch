@@ -19,22 +19,21 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use chrono::SecondsFormat;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha512};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use super::pool::{
-    active_limits, clear_limit, is_limited, record_limit, AccountLimit, Health,
-};
+use super::pool::{active_limits, clear_limit, is_limited, record_limit, AccountLimit, Health};
 use super::wb_session;
 
 const SALT_A: [u8; 64] = [
     82, 9, 106, 213, 48, 54, 165, 56, 191, 64, 163, 158, 129, 243, 215, 251, 124, 227, 57, 130,
     155, 47, 255, 135, 52, 142, 67, 68, 196, 222, 233, 203, 84, 123, 148, 50, 166, 194, 35, 61,
-    238, 76, 149, 11, 66, 250, 195, 78, 8, 46, 161, 102, 40, 217, 36, 178, 118, 91, 162, 73,
-    109, 139, 209, 37,
+    238, 76, 149, 11, 66, 250, 195, 78, 8, 46, 161, 102, 40, 217, 36, 178, 118, 91, 162, 73, 109,
+    139, 209, 37,
 ];
 const SALT_B: [u8; 64] = [
     31, 221, 168, 51, 136, 7, 199, 49, 177, 18, 16, 89, 39, 128, 236, 95, 96, 81, 127, 169, 25,
@@ -43,16 +42,16 @@ const SALT_B: [u8; 64] = [
     12, 125,
 ];
 const SALT_C: [u8; 64] = [
-    191, 192, 216, 250, 122, 246, 220, 97, 31, 254, 98, 27, 8, 72, 71, 176, 135, 99, 96, 18,
-    127, 101, 203, 104, 211, 102, 191, 125, 37, 72, 150, 156, 51, 229, 121, 35, 17, 153, 141,
-    177, 110, 131, 150, 128, 172, 255, 254, 6, 18, 140, 55, 62, 236, 249, 135, 64, 135, 12, 117,
-    4, 89, 149, 168, 209,
+    191, 192, 216, 250, 122, 246, 220, 97, 31, 254, 98, 27, 8, 72, 71, 176, 135, 99, 96, 18, 127,
+    101, 203, 104, 211, 102, 191, 125, 37, 72, 150, 156, 51, 229, 121, 35, 17, 153, 141, 177, 110,
+    131, 150, 128, 172, 255, 254, 6, 18, 140, 55, 62, 236, 249, 135, 64, 135, 12, 117, 4, 89, 149,
+    168, 209,
 ];
 const SALT_D: [u8; 64] = [
-    246, 204, 26, 232, 232, 70, 129, 109, 223, 146, 169, 242, 23, 241, 105, 145, 50, 196, 165,
-    42, 254, 120, 3, 54, 244, 207, 209, 85, 53, 6, 138, 106, 175, 148, 31, 204, 186, 186, 165,
-    182, 87, 142, 49, 10, 39, 110, 26, 154, 86, 56, 173, 125, 18, 64, 198, 225, 99, 99, 83, 82,
-    191, 134, 76, 170,
+    246, 204, 26, 232, 232, 70, 129, 109, 223, 146, 169, 242, 23, 241, 105, 145, 50, 196, 165, 42,
+    254, 120, 3, 54, 244, 207, 209, 85, 53, 6, 138, 106, 175, 148, 31, 204, 186, 186, 165, 182, 87,
+    142, 49, 10, 39, 110, 26, 154, 86, 56, 173, 125, 18, 64, 198, 225, 99, 99, 83, 82, 191, 134,
+    76, 170,
 ];
 
 const STORAGE_KEY: &str = "iCubeAuthInfo://icube.cloudide";
@@ -186,7 +185,9 @@ impl TraeCloudAccountsFile {
         } else {
             self.accounts.push(TraeCloudAccount {
                 uid: uid.to_string(),
-                nickname: nickname.map(str::to_string).unwrap_or_else(|| default_trae_nickname(uid)),
+                nickname: nickname
+                    .map(str::to_string)
+                    .unwrap_or_else(|| default_trae_nickname(uid)),
                 alias: String::new(),
                 added_at: chrono::Utc::now().to_rfc3339(),
                 credential: credential.clone(),
@@ -303,7 +304,10 @@ fn cloud_view(cloud: &TraeCloudAccountsFile) -> TraeCloudAccountsView {
         })
         .collect();
     accounts.sort_by_key(|account| !account.active);
-    TraeCloudAccountsView { active_uid, accounts }
+    TraeCloudAccountsView {
+        active_uid,
+        accounts,
+    }
 }
 
 fn xor64(a: &[u8; 64], b: &[u8; 64]) -> [u8; 64] {
@@ -319,7 +323,10 @@ fn unpad(data: &[u8]) -> &[u8] {
         return data;
     }
     let pad = data[data.len() - 1] as usize;
-    if (1..=16).contains(&pad) && data.len() >= pad && data[data.len() - pad..].iter().all(|&b| b as usize == pad) {
+    if (1..=16).contains(&pad)
+        && data.len() >= pad
+        && data[data.len() - pad..].iter().all(|&b| b as usize == pad)
+    {
         return &data[..data.len() - pad];
     }
     data
@@ -344,7 +351,10 @@ pub fn decrypt_storage_value(b64_value: &str) -> Result<String, AuthError> {
     } else {
         return Err(AuthError::Decrypt(format!(
             "unrecognized storage envelope: {}",
-            header.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            header
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
         )));
     };
 
@@ -647,7 +657,9 @@ fn jwt_payload(token: &str) -> Option<serde_json::Value> {
         0 => payload.to_string(),
         n => format!("{payload}{}", "=".repeat(4 - n)),
     };
-    let decoded = base64::engine::general_purpose::URL_SAFE.decode(padded).ok()?;
+    let decoded = base64::engine::general_purpose::URL_SAFE
+        .decode(padded)
+        .ok()?;
     serde_json::from_slice(&decoded).ok()
 }
 
@@ -730,7 +742,10 @@ fn apply_outcome_to_record(record: &mut serde_json::Value, outcome: &RefreshOutc
         return;
     };
     obj.insert("token".into(), json!(outcome.credential.token));
-    obj.insert("refreshToken".into(), json!(outcome.credential.refresh_token));
+    obj.insert(
+        "refreshToken".into(),
+        json!(outcome.credential.refresh_token),
+    );
     if let Some(expired) = outcome
         .token_expire_at
         .and_then(epoch_millis_to_rfc3339)
@@ -850,8 +865,7 @@ fn top_level_json_members(text: &str) -> Result<Vec<TopLevelMember>, String> {
         }
         let key_start = i + offset;
         let key_end = json_scan_string(bytes, i)?;
-        let key: String =
-            serde_json::from_str(&clean[i..key_end]).map_err(|e| e.to_string())?;
+        let key: String = serde_json::from_str(&clean[i..key_end]).map_err(|e| e.to_string())?;
         i = skip_json_ws(bytes, key_end);
         if bytes.get(i) != Some(&b':') {
             return Err("expected colon in JSON object".into());
@@ -927,7 +941,9 @@ pub(crate) fn replace_top_level_json_string_member(
 fn split_storage_bytes(bytes: &[u8]) -> Result<(bool, String), String> {
     let has_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
     let body = if has_bom { &bytes[3..] } else { bytes };
-    let text = std::str::from_utf8(body).map_err(|e| e.to_string())?.to_string();
+    let text = std::str::from_utf8(body)
+        .map_err(|e| e.to_string())?
+        .to_string();
     Ok((has_bom, text))
 }
 
@@ -982,7 +998,10 @@ fn trae_running_status() -> Result<bool, String> {
                 continue;
             };
             let name = line[1..1 + end].to_ascii_lowercase();
-            if matches!(name.as_str(), "trae cn.exe" | "trae.exe" | "trae solo cn.exe") {
+            if matches!(
+                name.as_str(),
+                "trae cn.exe" | "trae.exe" | "trae solo cn.exe"
+            ) {
                 return Ok(true);
             }
         }
@@ -1129,9 +1148,8 @@ impl CredentialStore {
                 Ok((file, _)) => file,
                 Err(_) => {
                     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-                    let backup = config_dir.join(format!(
-                        "{CLOUD_ACCOUNTS_FILE}.corrupt-{stamp}.bak"
-                    ));
+                    let backup =
+                        config_dir.join(format!("{CLOUD_ACCOUNTS_FILE}.corrupt-{stamp}.bak"));
                     let _ = std::fs::copy(&cloud_path, &backup);
                     TraeCloudAccountsFile::default()
                 }
@@ -1167,7 +1185,11 @@ impl CredentialStore {
             .as_ref()
             .and_then(|uid| cloud.accounts.iter().find(|account| &account.uid == uid))
             .map(|account| account.credential.clone());
-        let source = if inner.is_some() { "cloud-account".to_string() } else { "none".to_string() };
+        let source = if inner.is_some() {
+            "cloud-account".to_string()
+        } else {
+            "none".to_string()
+        };
         Self {
             inner: Mutex::new(inner),
             source: Mutex::new(source),
@@ -1222,7 +1244,13 @@ impl CredentialStore {
         inner.as_ref().map(credential_uid)
     }
 
-    pub async fn record_account_limit(&self, uid: &str, model: Option<&str>, until: i64, reason: &str) {
+    pub async fn record_account_limit(
+        &self,
+        uid: &str,
+        model: Option<&str>,
+        until: i64,
+        reason: &str,
+    ) {
         let uid = uid.trim();
         let now = chrono::Utc::now().timestamp();
         let mut cloud = self.cloud.lock().await;
@@ -1280,7 +1308,10 @@ impl CredentialStore {
             .into_iter()
             .filter(|account| {
                 account.uid != failed_uid
-                    && !account.limits.iter().any(|limit| limit.is_active_for(Some(model), now))
+                    && !account
+                        .limits
+                        .iter()
+                        .any(|limit| limit.is_active_for(Some(model), now))
             })
             .collect();
         candidates.sort_by_key(|account| !account.refreshable);
@@ -1288,15 +1319,24 @@ impl CredentialStore {
             if self.has_active_limit(&account.uid, Some(model)).await {
                 continue;
             }
-            if !matches!(self.check_pool_account(gateway, &account.uid, false).await, Ok(Health::Ready)) {
+            if !matches!(
+                self.check_pool_chat(gateway, &account.uid).await,
+                Ok(Health::Ready)
+            ) {
                 continue;
             }
-            if self.switch_if_current(&account.uid, Some(failed_uid)).await.is_ok() {
+            if self
+                .switch_if_current(&account.uid, Some(failed_uid))
+                .await
+                .is_ok()
+            {
                 return Ok(Some(account.uid));
             }
             if let Some(current) = self.active_uid().await {
                 if current != failed_uid {
-                    return Ok((!self.has_active_limit(&current, Some(model)).await).then_some(current));
+                    return Ok(
+                        (!self.has_active_limit(&current, Some(model)).await).then_some(current)
+                    );
                 }
             }
         }
@@ -1331,7 +1371,11 @@ impl CredentialStore {
             let _renew = self.renew_lock.lock().await;
             let Some(current) = ({
                 let cloud = self.cloud.lock().await;
-                cloud.accounts.iter().find(|entry| entry.uid == uid).cloned()
+                cloud
+                    .accounts
+                    .iter()
+                    .find(|entry| entry.uid == uid)
+                    .cloned()
             }) else {
                 continue;
             };
@@ -1434,7 +1478,9 @@ impl CredentialStore {
     ) -> Result<TraeCloudAccountsView, AuthError> {
         let uid = credential_uid(&credential);
         if uid.is_empty() {
-            return Err(AuthError::Other("Trae 登录态缺少账号 ID，无法导入。".into()));
+            return Err(AuthError::Other(
+                "Trae 登录态缺少账号 ID，无法导入。".into(),
+            ));
         }
         if credential.token.trim().is_empty() {
             return Err(AuthError::NoToken);
@@ -1444,7 +1490,11 @@ impl CredentialStore {
         let mut cloud = self.cloud.lock().await;
         if let Some(current) = inner.as_ref() {
             let current_uid = credential_uid(current);
-            if let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == current_uid) {
+            if let Some(entry) = cloud
+                .accounts
+                .iter_mut()
+                .find(|entry| entry.uid == current_uid)
+            {
                 if credential_is_newer(current, &entry.credential)
                     || entry.credential.token == current.token
                 {
@@ -1508,7 +1558,9 @@ impl CredentialStore {
     ) -> Result<(TraeCloudAccountsView, bool), AuthError> {
         let uid = credential_uid(&credential);
         if uid.is_empty() {
-            return Err(AuthError::Other("Trae 登录态缺少账号 ID，无法导入。".into()));
+            return Err(AuthError::Other(
+                "Trae 登录态缺少账号 ID，无法导入。".into(),
+            ));
         }
         if credential.token.trim().is_empty() {
             return Err(AuthError::NoToken);
@@ -1517,7 +1569,11 @@ impl CredentialStore {
         let mut cloud = self.cloud.lock().await;
         if let Some(current) = inner.as_ref() {
             let current_uid = credential_uid(current);
-            if let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == current_uid) {
+            if let Some(entry) = cloud
+                .accounts
+                .iter_mut()
+                .find(|entry| entry.uid == current_uid)
+            {
                 if credential_is_newer(current, &entry.credential)
                     || entry.credential.token == current.token
                 {
@@ -1570,11 +1626,18 @@ impl CredentialStore {
         Ok((view, active_touched))
     }
 
-    pub async fn switch_cloud_account(&self, uid: &str) -> Result<TraeCloudAccountsView, AuthError> {
+    pub async fn switch_cloud_account(
+        &self,
+        uid: &str,
+    ) -> Result<TraeCloudAccountsView, AuthError> {
         self.switch_if_current(uid, None).await
     }
 
-    pub async fn switch_if_current(&self, uid: &str, expected: Option<&str>) -> Result<TraeCloudAccountsView, AuthError> {
+    pub async fn switch_if_current(
+        &self,
+        uid: &str,
+        expected: Option<&str>,
+    ) -> Result<TraeCloudAccountsView, AuthError> {
         let uid = uid.trim();
         if uid.is_empty() {
             return Err(AuthError::Other("账号标识不能为空。".into()));
@@ -1585,7 +1648,11 @@ impl CredentialStore {
             let mut cloud = self.cloud.lock().await;
             if let Some(current) = inner.as_ref() {
                 let current_uid = credential_uid(current);
-                if let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == current_uid) {
+                if let Some(entry) = cloud
+                    .accounts
+                    .iter_mut()
+                    .find(|entry| entry.uid == current_uid)
+                {
                     if credential_is_newer(current, &entry.credential)
                         || entry.credential.token == current.token
                     {
@@ -1603,9 +1670,15 @@ impl CredentialStore {
         }
         let Some(mut target_initial) = ({
             let cloud = self.cloud.lock().await;
-            cloud.accounts.iter().find(|entry| entry.uid == uid).cloned()
+            cloud
+                .accounts
+                .iter()
+                .find(|entry| entry.uid == uid)
+                .cloned()
         }) else {
-            return Err(AuthError::Other("找不到该账号，请先在 Trae 客户端登录后导入。".into()));
+            return Err(AuthError::Other(
+                "找不到该账号，请先在 Trae 客户端登录后导入。".into(),
+            ));
         };
         if target_initial.credential.token.trim().is_empty() {
             return Err(AuthError::NoToken);
@@ -1677,11 +1750,20 @@ impl CredentialStore {
         }
         let mut inner = self.inner.lock().await;
         let mut cloud = self.cloud.lock().await;
-        let Some(target) = cloud.accounts.iter().find(|entry| entry.uid == uid).cloned() else {
-            return Err(AuthError::Other("找不到该账号，请先在 Trae 客户端登录后导入。".into()));
+        let Some(target) = cloud
+            .accounts
+            .iter()
+            .find(|entry| entry.uid == uid)
+            .cloned()
+        else {
+            return Err(AuthError::Other(
+                "找不到该账号，请先在 Trae 客户端登录后导入。".into(),
+            ));
         };
-        if expected.is_some_and(|id| cloud.active_uid.as_deref() != Some(id)
-            || inner.as_ref().is_some_and(|c| credential_uid(c) != id)) {
+        if expected.is_some_and(|id| {
+            cloud.active_uid.as_deref() != Some(id)
+                || inner.as_ref().is_some_and(|c| credential_uid(c) != id)
+        }) {
             return Err(AuthError::Other("当前账号已变更，取消自动切换。".into()));
         }
         let previous_active = cloud.active_uid.clone();
@@ -1717,9 +1799,35 @@ impl CredentialStore {
         Ok(cloud_view(&cloud))
     }
 
-    pub async fn check_pool_account(&self, gateway: &super::gateway::Gateway, uid: &str, cleanup: bool)
-        -> Result<super::pool::Health, String>
-    {
+    pub async fn check_pool_account(
+        &self,
+        gateway: &super::gateway::Gateway,
+        uid: &str,
+        cleanup: bool,
+    ) -> Result<super::pool::Health, String> {
+        self.check_pool_account_inner(gateway, uid, cleanup, false)
+            .await
+    }
+
+    /// Lightweight checks pass for accounts whose chat endpoint still refuses
+    /// real turns, so explicit verification and backup validation send one
+    /// tiny real conversation ("你好") before declaring the account usable.
+    pub async fn check_pool_chat(
+        &self,
+        gateway: &super::gateway::Gateway,
+        uid: &str,
+    ) -> Result<super::pool::Health, String> {
+        self.check_pool_account_inner(gateway, uid, false, true)
+            .await
+    }
+
+    async fn check_pool_account_inner(
+        &self,
+        gateway: &super::gateway::Gateway,
+        uid: &str,
+        cleanup: bool,
+        probe_chat: bool,
+    ) -> Result<super::pool::Health, String> {
         use super::{gateway::GatewayError, pool::Health};
         let Some(mut credential) = self.cloud_credential_for(uid).await else {
             return Ok(Health::Unknown);
@@ -1728,12 +1836,23 @@ impl CredentialStore {
             let result = gateway.usage(&credential.token, &credential.user_id).await;
             let health = match result {
                 Ok(payload) => {
-                    let code = payload["code"].as_u64()
-                        .or_else(|| payload["code"].as_str()?.parse().ok()).unwrap_or(0);
+                    let code = payload["code"]
+                        .as_u64()
+                        .or_else(|| payload["code"].as_str()?.parse().ok())
+                        .unwrap_or(0);
                     match code {
                         401 | 403 | 429 => Health::http(code as u16),
                         4011 => Health::Unauthorized,
-                        0 | 200 => Health::balance(payload["balance_summary"][0]["total_balance"].as_f64()),
+                        0 | 200 => {
+                            let balance = Health::balance(
+                                payload["balance_summary"][0]["total_balance"].as_f64(),
+                            );
+                            if probe_chat && balance == Health::Ready {
+                                probe_trae_chat(gateway, &credential).await
+                            } else {
+                                balance
+                            }
+                        }
                         _ => Health::Unknown,
                     }
                 }
@@ -1745,19 +1864,29 @@ impl CredentialStore {
             let Some(current) = self.cloud_credential_for(uid).await else {
                 return Ok(Health::Unknown);
             };
-            if current.token != credential.token || current.refresh_token != credential.refresh_token {
+            if current.token != credential.token
+                || current.refresh_token != credential.refresh_token
+            {
                 credential = current;
                 continue;
             }
-            if health != Health::Unauthorized || attempt != 0 || credential.refresh_token.trim().is_empty() {
+            if health != Health::Unauthorized
+                || attempt != 0
+                || credential.refresh_token.trim().is_empty()
+            {
                 if matches!(health, Health::Ready | Health::Empty) {
                     self.clear_cloud_error(uid).await;
                 }
                 return Ok(health);
             }
             let local = self.read_local_login_opt();
-            let owns = local.as_ref().is_some_and(|s| credential_uid(&s.credential) == uid);
-            if let Some(snap) = local.as_ref().filter(|s| owns && credential_is_newer(&s.credential, &credential)) {
+            let owns = local
+                .as_ref()
+                .is_some_and(|s| credential_uid(&s.credential) == uid);
+            if let Some(snap) = local
+                .as_ref()
+                .filter(|s| owns && credential_is_newer(&s.credential, &credential))
+            {
                 self.apply_local_sync(snap).await;
                 credential = snap.credential.clone();
                 continue;
@@ -1768,11 +1897,20 @@ impl CredentialStore {
             }
             match self.exchange_refresh_meta(&credential).await {
                 Ok(outcome) => {
-                    self.commit_refreshed_locked(uid, &credential, &outcome, local.as_ref(), owns, running).await;
+                    self.commit_refreshed_locked(
+                        uid,
+                        &credential,
+                        &outcome,
+                        local.as_ref(),
+                        owns,
+                        running,
+                    )
+                    .await;
                     credential = outcome.credential;
                 }
                 Err(error @ AuthError::RefreshInvalid(_)) => {
-                    self.mark_cloud_refresh_error(uid, &credential, &error).await;
+                    self.mark_cloud_refresh_error(uid, &credential, &error)
+                        .await;
                     if cleanup {
                         self.remove_locked(uid).await.map_err(|e| e.to_string())?;
                         return Ok(Health::Removed);
@@ -1785,7 +1923,10 @@ impl CredentialStore {
         Ok(Health::Unknown)
     }
 
-    pub async fn remove_cloud_account(&self, uid: &str) -> Result<TraeCloudAccountsView, AuthError> {
+    pub async fn remove_cloud_account(
+        &self,
+        uid: &str,
+    ) -> Result<TraeCloudAccountsView, AuthError> {
         let _renew = self.renew_lock.lock().await;
         self.remove_locked(uid.trim()).await
     }
@@ -2138,8 +2279,7 @@ impl CredentialStore {
         let Ok(envelope) = encrypt_storage_value(&plaintext) else {
             return;
         };
-        let Ok(updated_text) =
-            replace_top_level_json_string_member(&text, STORAGE_KEY, &envelope)
+        let Ok(updated_text) = replace_top_level_json_string_member(&text, STORAGE_KEY, &envelope)
         else {
             return;
         };
@@ -2169,7 +2309,9 @@ impl CredentialStore {
         })?;
         let storage_path = match find_storage_file() {
             Ok(path) => path,
-            Err(AuthError::StorageNotFound) => default_storage_path().ok_or(AuthError::StorageNotFound)?,
+            Err(AuthError::StorageNotFound) => {
+                default_storage_path().ok_or(AuthError::StorageNotFound)?
+            }
             Err(error) => return Err(error),
         };
         let _renew = self.renew_lock.lock().await;
@@ -2322,8 +2464,7 @@ impl CredentialStore {
         let Ok(local) = decode_login_text(&text) else {
             return Ok(TraeAddPoll::pending());
         };
-        if credential_uid(&local.credential).is_empty()
-            || local.credential.token.trim().is_empty()
+        if credential_uid(&local.credential).is_empty() || local.credential.token.trim().is_empty()
         {
             return Ok(TraeAddPoll::pending());
         }
@@ -2359,9 +2500,8 @@ impl CredentialStore {
     pub async fn describe(&self) -> Result<CredentialSummary, AuthError> {
         let cred = self.get().await?;
         let exp = jwt_expiry(&cred.token);
-        let expires_at = exp.and_then(|e| {
-            chrono::DateTime::from_timestamp(e as i64, 0).map(|d| d.to_rfc3339())
-        });
+        let expires_at =
+            exp.and_then(|e| chrono::DateTime::from_timestamp(e as i64, 0).map(|d| d.to_rfc3339()));
         Ok(CredentialSummary {
             source: self.source().await,
             user_id_present: !cred.user_id.is_empty(),
@@ -2510,7 +2650,10 @@ impl CredentialStore {
         Ok(credential)
     }
 
-    async fn exchange_refresh_meta(&self, credential: &Credential) -> Result<RefreshOutcome, AuthError> {
+    async fn exchange_refresh_meta(
+        &self,
+        credential: &Credential,
+    ) -> Result<RefreshOutcome, AuthError> {
         if credential.refresh_token.trim().is_empty() {
             return Err(AuthError::Refresh("缺少 refreshToken，无法续期。".into()));
         }
@@ -2614,7 +2757,10 @@ impl CredentialStore {
             .await
             .map_err(|e| AuthError::Refresh(e.to_string()))?;
         if resp.status().is_server_error() || matches!(resp.status().as_u16(), 408 | 429) {
-            return Err(AuthError::Refresh(format!("ExchangeToken HTTP {}", resp.status())));
+            return Err(AuthError::Refresh(format!(
+                "ExchangeToken HTTP {}",
+                resp.status()
+            )));
         }
         resp.json::<serde_json::Value>()
             .await
@@ -2630,6 +2776,151 @@ fn needs_refresh(cred: &Credential) -> bool {
 }
 
 pub type SharedStore = Arc<CredentialStore>;
+
+fn trae_chat_probe_error(error: &super::gateway::GatewayError) -> super::pool::Health {
+    use super::gateway::GatewayError;
+    use super::pool::Health;
+    match error {
+        GatewayError::Http { status, body } => super::pool::chat_failure(Some(*status), body),
+        GatewayError::Catalog { code, message } => super::pool::chat_failure(
+            None,
+            &format!("{{\"code\":{code},\"message\":{message:?}}}"),
+        ),
+        GatewayError::Transport(_) => Health::Network,
+        _ => Health::Unknown,
+    }
+}
+
+/// Send one real conversation turn ("你好") through the same model wire and
+/// headers normal requests use. Trying up to two lowest-multiplier models keeps
+/// a single saturated model from looking like an unusable account.
+async fn probe_trae_chat(
+    gateway: &super::gateway::Gateway,
+    credential: &Credential,
+) -> super::pool::Health {
+    use super::effort::Effort;
+    use super::gateway;
+    use super::pool::Health;
+
+    let entries = match tokio::time::timeout(
+        Duration::from_secs(12),
+        gateway.fetch_catalog(&credential.token, &credential.user_id, "chat_v3"),
+    )
+    .await
+    {
+        Ok(Ok(entries)) if !entries.is_empty() => entries,
+        Ok(Ok(_)) => return Health::Unknown,
+        Ok(Err(error)) => return trae_chat_probe_error(&error),
+        Err(_) => return Health::Network,
+    };
+    let mut models = gateway::visible_models(&entries, gateway.config.context_profile);
+    if models.is_empty() {
+        return Health::Unknown;
+    }
+    let rank = |model: &gateway::ModelInfo| model.credit_multiplier.unwrap_or(f64::INFINITY);
+    models.sort_by(|a, b| {
+        rank(a)
+            .total_cmp(&rank(b))
+            .then_with(|| a.config_name.cmp(&b.config_name))
+    });
+    models.truncate(2);
+    let messages = match super::convert::to_trae_messages(Some(&json!([{
+        "role": "user", "content": "你好"
+    }]))) {
+        Ok(messages) => messages,
+        Err(_) => return Health::Unknown,
+    };
+    let mut last = Health::Unknown;
+    for model in &models {
+        let source = gateway::config_source(&entries, &model.config_name);
+        let mut extra = Map::new();
+        extra.insert("max_tokens".into(), json!(16));
+        if model
+            .efforts
+            .as_deref()
+            .is_some_and(|levels| levels.contains(&Effort::None))
+        {
+            extra.insert("reasoning_effort_level".into(), json!("none"));
+        }
+        let (body, _sid) = gateway::build_chat_body(
+            &model.config_name,
+            &model.wire,
+            messages.clone(),
+            source,
+            extra,
+        );
+        let health =
+            probe_trae_chat_model(gateway, body, &credential.token, &credential.user_id).await;
+        match health {
+            Health::Ready => return Health::Ready,
+            Health::Unauthorized | Health::Network => return health,
+            other => last = other,
+        }
+    }
+    last
+}
+
+async fn probe_trae_chat_model(
+    gateway: &super::gateway::Gateway,
+    body: Value,
+    token: &str,
+    user_id: &str,
+) -> super::pool::Health {
+    use super::gateway;
+    use super::pool::{chat_failure, Health};
+
+    let attempt = async {
+        let (response, _) = match gateway.stream_chat(body, token, user_id).await {
+            Ok(ok) => ok,
+            Err(error) => return trae_chat_probe_error(&error),
+        };
+        let mut events = Box::pin(gateway::read_events(response));
+        while let Some(event) = events.next().await {
+            match event.event.as_str() {
+                "output" => {
+                    let text = event
+                        .data
+                        .get("response")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.trim().is_empty());
+                    let reasoning = event
+                        .data
+                        .get("reasoning_content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.trim().is_empty());
+                    let tools = event
+                        .data
+                        .get("tool_calls")
+                        .and_then(Value::as_array)
+                        .is_some_and(|list| !list.is_empty());
+                    if text || reasoning || tools {
+                        return Health::Ready;
+                    }
+                }
+                "done" => return Health::Unknown,
+                "error" => {
+                    let message = event
+                        .data
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| event.data.to_string());
+                    return chat_failure(None, &message);
+                }
+                _ => {
+                    if event.data.get("code").is_some() || event.data.get("error").is_some() {
+                        return chat_failure(None, &event.data.to_string());
+                    }
+                }
+            }
+        }
+        Health::Unknown
+    };
+    match tokio::time::timeout(Duration::from_secs(18), attempt).await {
+        Ok(health) => health,
+        Err(_) => Health::Network,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -2647,29 +2938,47 @@ mod tests {
 
     #[tokio::test]
     async fn pool_trae_detects_and_rechecks_before_cleanup() {
-        use super::super::{gateway::{Gateway, GatewayConfig}, pool::Health};
+        use super::super::{
+            gateway::{Gateway, GatewayConfig},
+            pool::Health,
+        };
         use axum::{http::StatusCode, routing::post, Json, Router};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new()
-            .route("/trae/api/v2/pay/ide_user_ent_usage", post(|headers: axum::http::HeaderMap| async move {
-                match headers["x-uid"].to_str().unwrap() {
-                    "empty" => (StatusCode::OK, Json(json!({"balance_summary":[{"total_balance":0}]}))),
-                    "good" => (StatusCode::OK, Json(json!({"balance_summary":[{"total_balance":3}]}))),
-                    "limited" => (StatusCode::TOO_MANY_REQUESTS, Json(json!({}))),
-                    _ => (StatusCode::UNAUTHORIZED, Json(json!({}))),
-                }
-            }))
-            .route("/cloudide/api/v3/trae/oauth/ExchangeToken", post(|| async {
-                (StatusCode::UNAUTHORIZED, Json(json!({"ResponseMetadata":{"Error":{"Code":"20101"}}})))
-            }));
+            .route(
+                "/trae/api/v2/pay/ide_user_ent_usage",
+                post(|headers: axum::http::HeaderMap| async move {
+                    match headers["x-uid"].to_str().unwrap() {
+                        "empty" => (
+                            StatusCode::OK,
+                            Json(json!({"balance_summary":[{"total_balance":0}]})),
+                        ),
+                        "good" => (
+                            StatusCode::OK,
+                            Json(json!({"balance_summary":[{"total_balance":3}]})),
+                        ),
+                        "limited" => (StatusCode::TOO_MANY_REQUESTS, Json(json!({}))),
+                        _ => (StatusCode::UNAUTHORIZED, Json(json!({}))),
+                    }
+                }),
+            )
+            .route(
+                "/cloudide/api/v3/trae/oauth/ExchangeToken",
+                post(|| async {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"ResponseMetadata":{"Error":{"Code":"20101"}}})),
+                    )
+                }),
+            );
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut config = GatewayConfig::from_env();
         config.base_url = base.clone();
         let gateway = Gateway::new(config);
         let dir = tempfile::tempdir().unwrap();
         let mut cloud = TraeCloudAccountsFile::default();
-        for uid in ["empty","limited","bad","good"] {
+        for uid in ["empty", "limited", "bad", "good"] {
             let mut c = sample_credential(uid, &format!("token-{uid}"));
             c.exchange_host = base.clone();
             c.refresh_token = format!("rt-{uid}");
@@ -2678,58 +2987,239 @@ mod tests {
         cloud.active_uid = Some("empty".into());
         wb_session::save_json(&dir.path().join(CLOUD_ACCOUNTS_FILE), &cloud, false).unwrap();
         let store = test_store(dir.path(), None, false);
-        for (uid, expected) in [("empty",Health::Empty), ("limited",Health::Limited), ("good",Health::Ready)] {
-            assert_eq!(store.check_pool_account(&gateway, uid, true).await.unwrap(), expected);
+        for (uid, expected) in [
+            ("empty", Health::Empty),
+            ("limited", Health::Limited),
+            ("good", Health::Ready),
+        ] {
+            assert_eq!(
+                store.check_pool_account(&gateway, uid, true).await.unwrap(),
+                expected
+            );
         }
-        assert_eq!(store.check_pool_account(&gateway, "bad", false).await.unwrap(), Health::Invalid);
-        assert_eq!(store.check_pool_account(&gateway, "bad", true).await.unwrap(), Health::Removed);
+        assert_eq!(
+            store
+                .check_pool_account(&gateway, "bad", false)
+                .await
+                .unwrap(),
+            Health::Invalid
+        );
+        assert_eq!(
+            store
+                .check_pool_account(&gateway, "bad", true)
+                .await
+                .unwrap(),
+            Health::Removed
+        );
         assert_eq!(store.cloud_accounts().await.accounts.len(), 3);
-        store.switch_if_current("good", Some("empty")).await.unwrap();
-        assert!(store.switch_if_current("limited", Some("empty")).await.is_err());
-        assert_eq!(store.cloud_accounts().await.active_uid.as_deref(), Some("good"));
+        store
+            .switch_if_current("good", Some("empty"))
+            .await
+            .unwrap();
+        assert!(store
+            .switch_if_current("limited", Some("empty"))
+            .await
+            .is_err());
+        assert_eq!(
+            store.cloud_accounts().await.active_uid.as_deref(),
+            Some("good")
+        );
         task.abort();
     }
 
     #[tokio::test]
     async fn trae_rate_limit_cooldown_and_failover_switch_to_verified_backup() {
-        use super::super::{gateway::{Gateway, GatewayConfig}, pool::Health};
+        use super::super::{
+            gateway::{Gateway, GatewayConfig},
+            pool::Health,
+        };
         use axum::{routing::post, Json, Router};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new().route(
             "/trae/api/v2/pay/ide_user_ent_usage",
             post(|| async { Json(json!({"balance_summary":[{"total_balance":5}]})) }),
-        );
+        )
+        .route("/api/ide/v1/get_detail_param", post(|| async {
+            Json(json!({"config_info_list":[{
+                "config_name":"test-model","config_source":1,
+                "display_config":{"display_name":"Test"},
+                "display_contact_config":"{\"consumption_rate\":{\"enable\":true,\"data\":{\"rate\":0.5}}}",
+                "model_detail_list":[{"model_name":"test-model__max"}]
+            }]}))
+        }))
+        .route("/api/ide/v2/llm_raw_chat", post(|| async {
+            "event: output\ndata: {\"response\":\"你好\"}\n\nevent: done\ndata: {\"finish_reason\":\"stop\"}\n\n"
+        }));
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut config = GatewayConfig::from_env();
         config.base_url = base.clone();
         let gateway = Gateway::new(config);
         let dir = tempfile::tempdir().unwrap();
         let mut cloud = TraeCloudAccountsFile::default();
-        let a = sample_credential("uid-a", &jwt_fixture("uid-a", 100, now_secs() as i64 + 86400));
-        let b = sample_credential("uid-b", &jwt_fixture("uid-b", 100, now_secs() as i64 + 86400));
+        let a = sample_credential(
+            "uid-a",
+            &jwt_fixture("uid-a", 100, now_secs() as i64 + 86400),
+        );
+        let b = sample_credential(
+            "uid-b",
+            &jwt_fixture("uid-b", 100, now_secs() as i64 + 86400),
+        );
         cloud.upsert("uid-a", &a, None, None);
         cloud.upsert("uid-b", &b, None, None);
         cloud.active_uid = Some("uid-a".into());
         wb_session::save_json(&dir.path().join(CLOUD_ACCOUNTS_FILE), &cloud, false).unwrap();
         let store = test_store(dir.path(), None, false);
         let until = chrono::Utc::now().timestamp() + 3600;
-        store.record_account_limit("uid-a", Some("model-a"), until, "频率限制").await;
+        store
+            .record_account_limit("uid-a", Some("model-a"), until, "频率限制")
+            .await;
         assert!(store.has_active_limit("uid-a", Some("model-a")).await);
         assert!(!store.has_active_limit("uid-a", Some("model-b")).await);
         let view = store.cloud_accounts().await;
         let a = view.accounts.iter().find(|a| a.uid == "uid-a").unwrap();
         assert_eq!(a.limits[0].until, until);
-        let switched = store.failover_after_limit(&gateway, "uid-a", "model-a").await.unwrap();
+        let switched = store
+            .failover_after_limit(&gateway, "uid-a", "model-a")
+            .await
+            .unwrap();
         assert_eq!(switched.as_deref(), Some("uid-b"));
         assert_eq!(store.active_uid().await.as_deref(), Some("uid-b"));
-        assert_eq!(store.check_pool_account(&gateway, "uid-b", false).await.unwrap(), Health::Ready);
+        assert_eq!(
+            store
+                .check_pool_account(&gateway, "uid-b", false)
+                .await
+                .unwrap(),
+            Health::Ready
+        );
         let reopened = CredentialStore::with_config_dir(dir.path());
-        let a = reopened.cloud_accounts().await.accounts.into_iter().find(|a| a.uid == "uid-a").unwrap();
+        let a = reopened
+            .cloud_accounts()
+            .await
+            .accounts
+            .into_iter()
+            .find(|a| a.uid == "uid-a")
+            .unwrap();
         assert_eq!(a.limits[0].model.as_deref(), Some("model-a"));
-        store.record_account_limit("uid-b", Some("model-a"), until, "频率限制").await;
+        store
+            .record_account_limit("uid-b", Some("model-a"), until, "频率限制")
+            .await;
         store.clear_account_limit("uid-b", "model-a").await;
         assert!(!store.has_active_limit("uid-b", Some("model-a")).await);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn trae_chat_probe_catches_refused_sessions_and_survives_busy_model() {
+        use super::super::{
+            gateway::{Gateway, GatewayConfig},
+            pool::Health,
+        };
+        use axum::{
+            http::StatusCode,
+            response::{IntoResponse, Response},
+            routing::post,
+            Json, Router,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/trae/api/v2/pay/ide_user_ent_usage", post(|headers: axum::http::HeaderMap| async move {
+                let uid = headers["x-uid"].to_str().unwrap_or_default();
+                let balance = if uid == "empty" { 0 } else { 5 };
+                Json(json!({"balance_summary":[{"total_balance":balance}]}))
+            }))
+            .route("/api/ide/v1/get_detail_param", post(|| async {
+                Json(json!({"config_info_list":[
+                    {
+                        "config_name":"cheap-one","config_source":1,
+                        "display_config":{"display_name":"Cheap One"},
+                        "display_contact_config":"{\"consumption_rate\":{\"enable\":true,\"data\":{\"rate\":0.01}}}",
+                        "model_detail_list":[{"model_name":"cheap-one__max"}]
+                    },
+                    {
+                        "config_name":"cheap-two","config_source":1,
+                        "display_config":{"display_name":"Cheap Two"},
+                        "display_contact_config":"{\"consumption_rate\":{\"enable\":true,\"data\":{\"rate\":0.02}}}",
+                        "model_detail_list":[{"model_name":"cheap-two__max"}]
+                    }
+                ]}))
+            }))
+            .route("/api/ide/v2/llm_raw_chat", post(move |headers: axum::http::HeaderMap, Json(body): Json<serde_json::Value>| {
+                let seen = seen.clone();
+                async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    let uid = headers.get("x-uid").and_then(|value| value.to_str().ok()).unwrap_or_default();
+                    let model = body["model_name"].as_str().unwrap_or_default();
+                    let hello = body["messages"][0]["content"][0]["text"] == "你好";
+                    if !hello || body["max_tokens"] != 16 {
+                        return (StatusCode::BAD_REQUEST, "missing hello probe").into_response();
+                    }
+                    match (uid, model) {
+                        ("refused", _) => (
+                            StatusCode::OK,
+                            "event: error\ndata: {\"message\":\"request rejected by risk control\"}\n\n",
+                        ).into_response(),
+                        ("limited", _) | ("busy-first", "cheap-one") => (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            Json(json!({"code":429,"message":"rate limit"})),
+                        ).into_response(),
+                        _ => (
+                            StatusCode::OK,
+                            "event: output\ndata: {\"response\":\"你好\"}\n\nevent: done\ndata: {\"finish_reason\":\"stop\"}\n\n",
+                        ).into_response(),
+                    }
+                }
+            }));
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut config = GatewayConfig::from_env();
+        config.base_url = base.clone();
+        let gateway = Gateway::new(config);
+        let dir = tempfile::tempdir().unwrap();
+        let mut cloud = TraeCloudAccountsFile::default();
+        for uid in ["ready", "refused", "limited", "busy-first", "empty"] {
+            let mut credential = sample_credential(uid, &format!("token-{uid}"));
+            credential.exchange_host = base.clone();
+            cloud.upsert(uid, &credential, None, None);
+        }
+        cloud.active_uid = Some("ready".into());
+        wb_session::save_json(&dir.path().join(CLOUD_ACCOUNTS_FILE), &cloud, false).unwrap();
+        let store = test_store(dir.path(), None, false);
+        for (uid, expected) in [
+            ("ready", Health::Ready),
+            ("refused", Health::Rejected),
+            ("limited", Health::Limited),
+            ("busy-first", Health::Ready),
+            ("empty", Health::Empty),
+        ] {
+            assert_eq!(
+                store.check_pool_chat(&gateway, uid).await.unwrap(),
+                expected,
+                "{uid}"
+            );
+        }
+        // The old lightweight check still misses a real-chat refusal; the new
+        // probe is what catches it.
+        assert_eq!(
+            store
+                .check_pool_account(&gateway, "refused", false)
+                .await
+                .unwrap(),
+            Health::Ready
+        );
+        assert_eq!(
+            store
+                .check_pool_account(&gateway, "empty", false)
+                .await
+                .unwrap(),
+            Health::Empty
+        );
+        assert!(calls.load(Ordering::SeqCst) >= 5);
         task.abort();
     }
 
@@ -2750,10 +3240,19 @@ mod tests {
         assert_eq!(store.source().await, "cloud-account");
         assert_eq!(store.get().await.unwrap().token, "token-a");
 
-        let view = store.import_cloud_credential(b.clone(), None).await.unwrap();
+        let view = store
+            .import_cloud_credential(b.clone(), None)
+            .await
+            .unwrap();
         assert_eq!(view.active_uid.as_deref(), Some("uid-b"));
-        assert!(view.accounts.iter().any(|item| item.uid == "uid-b" && item.active));
-        assert!(view.accounts.iter().any(|item| item.uid == "uid-a" && !item.active));
+        assert!(view
+            .accounts
+            .iter()
+            .any(|item| item.uid == "uid-b" && item.active));
+        assert!(view
+            .accounts
+            .iter()
+            .any(|item| item.uid == "uid-a" && !item.active));
         assert_eq!(store.get().await.unwrap().token, "token-b");
 
         let view = store.switch_cloud_account("uid-a").await.unwrap();
@@ -2761,12 +3260,21 @@ mod tests {
         assert_eq!(store.get().await.unwrap().token, "token-a");
 
         let view = store.rename_cloud_account("uid-b", "本地 B").await.unwrap();
-        assert!(view.accounts.iter().any(|item| item.uid == "uid-b" && item.nickname == "本地 B"));
+        assert!(view
+            .accounts
+            .iter()
+            .any(|item| item.uid == "uid-b" && item.nickname == "本地 B"));
 
         // Re-importing the locally logged-in account switches back to it.
-        let view = store.import_cloud_credential(b.clone(), None).await.unwrap();
+        let view = store
+            .import_cloud_credential(b.clone(), None)
+            .await
+            .unwrap();
         assert_eq!(view.active_uid.as_deref(), Some("uid-b"));
-        assert!(view.accounts.iter().any(|item| item.uid == "uid-b" && item.nickname == "本地 B"));
+        assert!(view
+            .accounts
+            .iter()
+            .any(|item| item.uid == "uid-b" && item.nickname == "本地 B"));
         assert!(store.remove_cloud_account("uid-b").await.is_err());
 
         let view = store.switch_cloud_account("uid-a").await.unwrap();
@@ -2797,10 +3305,19 @@ mod tests {
         let mut store = CredentialStore::with_config_dir(dir.path());
         store.local_storage_override = Some(dir.path().join("missing-storage.json"));
         store.trae_running_override = Some(false);
-        assert_eq!(store.cloud_credential_for("uid-a").await.unwrap().token, "token-a");
-        assert_eq!(store.cloud_credential_for("uid-b").await.unwrap().token, "token-b");
+        assert_eq!(
+            store.cloud_credential_for("uid-a").await.unwrap().token,
+            "token-a"
+        );
+        assert_eq!(
+            store.cloud_credential_for("uid-b").await.unwrap().token,
+            "token-b"
+        );
         assert!(store.cloud_credential_for("missing").await.is_none());
-        assert_eq!(store.cloud_credential_for(" uid-b ").await.unwrap().user_id, "uid-b");
+        assert_eq!(
+            store.cloud_credential_for(" uid-b ").await.unwrap().user_id,
+            "uid-b"
+        );
     }
 
     #[tokio::test]
@@ -2845,7 +3362,11 @@ mod tests {
         store.renew_cloud_if_due().await;
         {
             let cloud = store.cloud.lock().await;
-            let entry = cloud.accounts.iter().find(|item| item.uid == "uid-due").unwrap();
+            let entry = cloud
+                .accounts
+                .iter()
+                .find(|item| item.uid == "uid-due")
+                .unwrap();
             assert_eq!(entry.credential.token, "renewed-rt-due");
             assert_eq!(entry.credential.refresh_token, "next-rt-due");
         }
@@ -2859,9 +3380,8 @@ mod tests {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
         format!(
             "e30.{}.sig",
-            URL_SAFE_NO_PAD.encode(
-                serde_json::json!({"data":{"id":uid},"iat":iat,"exp":exp}).to_string()
-            )
+            URL_SAFE_NO_PAD
+                .encode(serde_json::json!({"data":{"id":uid},"iat":iat,"exp":exp}).to_string())
         )
     }
 
@@ -2963,7 +3483,10 @@ mod tests {
         let opaque = sample_credential("uid", "opaque");
         assert!(credential_is_newer(&new, &opaque));
         assert!(!credential_is_newer(&opaque, &new));
-        assert!(!credential_is_newer(&opaque, &sample_credential("uid", "opaque-2")));
+        assert!(!credential_is_newer(
+            &opaque,
+            &sample_credential("uid", "opaque-2")
+        ));
     }
 
     #[tokio::test]
@@ -2981,7 +3504,10 @@ mod tests {
         let (view, active_touched) = store.add_cloud_credential(b.clone(), None).await.unwrap();
         assert!(!active_touched);
         assert_eq!(view.active_uid.as_deref(), Some("uid-a"));
-        assert!(view.accounts.iter().any(|item| item.uid == "uid-b" && !item.active));
+        assert!(view
+            .accounts
+            .iter()
+            .any(|item| item.uid == "uid-b" && !item.active));
         assert_eq!(store.get().await.unwrap().token, "token-a");
 
         let reopened = CredentialStore::with_config_dir(dir.path());
@@ -3026,7 +3552,10 @@ mod tests {
             assert_eq!(entry.credential.refresh_token, "rt-new");
             assert_eq!(entry.alias, "我的账号");
             assert_eq!(
-                entry.login.as_ref().and_then(|login| login.envelope.as_deref()),
+                entry
+                    .login
+                    .as_ref()
+                    .and_then(|login| login.envelope.as_deref()),
                 Some(envelope.as_str())
             );
         }
@@ -3086,7 +3615,10 @@ mod tests {
         assert!(!poll.active_changed);
         let view = poll.accounts.unwrap();
         assert_eq!(view.active_uid.as_deref(), Some("uid-a"));
-        assert!(view.accounts.iter().any(|item| item.uid == "uid-new" && !item.active));
+        assert!(view
+            .accounts
+            .iter()
+            .any(|item| item.uid == "uid-new" && !item.active));
         assert!(store.add_flow.lock().await.is_none());
         assert_eq!(store.get().await.unwrap().token, "token-a");
     }
@@ -3133,7 +3665,11 @@ mod tests {
         {
             let cloud = store.cloud.lock().await;
             let entry = &cloud.accounts[0];
-            assert!(entry.last_error.as_deref().unwrap_or("").contains("授权已失效"));
+            assert!(entry
+                .last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("授权已失效"));
             assert!(entry.retry_after.unwrap_or(0) > now + 20 * 86400);
         }
         store.renew_cloud_if_due().await;
@@ -3231,7 +3767,10 @@ mod tests {
         assert_eq!(cred.token, renewed_token);
         assert_eq!(cred.refresh_token, "next-fallback");
         assert_eq!(requests.load(Ordering::SeqCst), 1);
-        assert_eq!(store.inner.lock().await.as_ref().unwrap().token, renewed_token);
+        assert_eq!(
+            store.inner.lock().await.as_ref().unwrap().token,
+            renewed_token
+        );
         let local = read_local_login_from(&storage).unwrap();
         assert_eq!(local.credential.token, renewed_token);
         task.abort();
@@ -3242,7 +3781,11 @@ mod tests {
         use axum::{routing::post, Json, Router};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let host = format!("http://{}", listener.local_addr().unwrap());
-        let renewed = jwt_fixture("uid-due", now_secs() as i64 + 100, now_secs() as i64 + 14 * 86400);
+        let renewed = jwt_fixture(
+            "uid-due",
+            now_secs() as i64 + 100,
+            now_secs() as i64 + 14 * 86400,
+        );
         let renewed_for_server = renewed.clone();
         let app = Router::new().route(
             "/cloudide/api/v3/trae/oauth/ExchangeToken",
@@ -3297,7 +3840,9 @@ mod tests {
         cloud.accounts[0].retry_after = Some(now + 600);
         drop(cloud);
         store.clear_cloud_error("uid-due").await;
-        assert!(store.cloud_accounts().await.accounts[0].last_error.is_none());
+        assert!(store.cloud_accounts().await.accounts[0]
+            .last_error
+            .is_none());
         task.abort();
     }
 

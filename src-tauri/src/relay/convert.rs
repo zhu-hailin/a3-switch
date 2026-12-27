@@ -140,14 +140,24 @@ fn history_call(field: &str, id: &str, name: &str, arguments: Option<&Value>) ->
 
 /// Stabilize only plain function catalogs. Preserve mixed tools and explicit cache boundaries.
 pub(super) fn stabilize_tools(body: &mut Map<String, Value>) {
-    let Some(Value::Array(tools)) = body.get_mut("tools") else { return };
-    if tools.len() < 2 || tools.iter().any(|t| {
-        t["type"] != "function" || !t["function"]["name"].is_string()
-            || t.get("cache_control").is_some() || t["function"].get("cache_control").is_some()
-    }) {
+    let Some(Value::Array(tools)) = body.get_mut("tools") else {
+        return;
+    };
+    if tools.len() < 2
+        || tools.iter().any(|t| {
+            t["type"] != "function"
+                || !t["function"]["name"].is_string()
+                || t.get("cache_control").is_some()
+                || t["function"].get("cache_control").is_some()
+        })
+    {
         return;
     }
-    tools.sort_by(|a, b| a["function"]["name"].as_str().cmp(&b["function"]["name"].as_str()));
+    tools.sort_by(|a, b| {
+        a["function"]["name"]
+            .as_str()
+            .cmp(&b["function"]["name"].as_str())
+    });
 }
 
 /// Convert OpenAI tool definitions to the gateway's FunctionDefinition.
@@ -159,7 +169,10 @@ pub fn gateway_tools(tools: Option<&Value>) -> Vec<Value> {
     };
     list.iter()
         .filter_map(|tool| {
-            let function = tool.get("function").filter(|v| v.is_object()).unwrap_or(tool);
+            let function = tool
+                .get("function")
+                .filter(|v| v.is_object())
+                .unwrap_or(tool);
             gateway_function(function, function.get("parameters"))
         })
         .collect()
@@ -183,7 +196,10 @@ fn function_definition(function: &Value, parameters: Value) -> Option<Value> {
     definition.insert("name".into(), json!(name));
     definition.insert(
         "description".into(),
-        json!(function.get("description").and_then(Value::as_str).unwrap_or("")),
+        json!(function
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")),
     );
     definition.insert("parameters".into(), parameters);
     let mut tool = Map::new();
@@ -268,7 +284,10 @@ pub fn to_trae_messages(messages: Option<&Value>) -> Result<Vec<Value>, ApiError
             item.insert("role".into(), json!("tool"));
             item.insert(
                 "tool_call_id".into(),
-                json!(obj.get("tool_call_id").and_then(|v| v.as_str()).unwrap_or("")),
+                json!(obj
+                    .get("tool_call_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")),
             );
             item.insert("content".into(), json!([{"type": "text", "text": text}]));
             if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
@@ -350,12 +369,14 @@ pub fn tool_fragments(calls: &Value) -> Vec<ToolFragment> {
             .filter(|v| v.is_object())
             .or_else(|| call.get("function"))
             .unwrap_or(&Value::Null);
-        let arguments = fn_def
-            .get("arguments")
-            .or_else(|| fn_def.get("input"));
+        let arguments = fn_def.get("arguments").or_else(|| fn_def.get("input"));
         fragments.push(ToolFragment {
             index: call.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-            id: call.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            id: call
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
             name: fn_def
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -428,13 +449,22 @@ pub fn openai_tool_delta(fragment: &ToolFragment) -> Value {
 // --- Anthropic ---------------------------------------------------------------
 
 const ANTHROPIC_MODEL_FAMILY: &[(&str, &[&str])] = &[
-    ("claude-opus-5-5", &["deepseek-v4.1-flash", "deepseek-v4", "deepseek"]),
-    ("claude-opus-5", &["deepseek-v4.1-flash", "deepseek-v4", "deepseek"]),
+    (
+        "claude-opus-5-5",
+        &["deepseek-v4.1-flash", "deepseek-v4", "deepseek"],
+    ),
+    (
+        "claude-opus-5",
+        &["deepseek-v4.1-flash", "deepseek-v4", "deepseek"],
+    ),
     ("claude-sonnet-5-5", &["glm-5.3", "glm-5", "glm"]),
     ("claude-sonnet-5", &["glm-5.3", "glm-5", "glm"]),
     ("claude-haiku-5-5", &["minimax-m4", "minimax"]),
     ("claude-haiku-5", &["minimax-m4", "minimax"]),
-    ("claude-fable-5", &["deepseek-v4.1-flash", "deepseek-v4", "deepseek"]),
+    (
+        "claude-fable-5",
+        &["deepseek-v4.1-flash", "deepseek-v4", "deepseek"],
+    ),
     ("opus", &["deepseek-v4.1-flash", "deepseek-v4", "deepseek"]),
     ("sonnet", &["glm-5.3", "glm-5", "glm"]),
     ("haiku", &["minimax-m4", "minimax"]),
@@ -493,7 +523,8 @@ pub fn anthropic_text(content: Option<&Value>) -> String {
                     // Neither upstream understands Anthropic tool_reference blocks.
                     // Keep each match in the result, never as a new tool or call.
                     Some("tool_reference") => {
-                        if let Some(name) = block.get("tool_name")
+                        if let Some(name) = block
+                            .get("tool_name")
                             .and_then(Value::as_str)
                             .map(str::trim)
                             .filter(|name| !name.is_empty())
@@ -527,7 +558,9 @@ pub fn anthropic_tools(tools: Option<&Value>) -> Vec<Value> {
         return Vec::new();
     };
     list.iter()
-        .filter_map(|tool| gateway_function(tool, tool.get("input_schema").filter(|v| v.is_object())))
+        .filter_map(|tool| {
+            gateway_function(tool, tool.get("input_schema").filter(|v| v.is_object()))
+        })
         .collect()
 }
 
@@ -567,10 +600,14 @@ pub(super) fn workbuddy_from_anthropic(
     mut body: Value,
     names: &[String],
 ) -> Result<AnthropicRequest, ApiError> {
-    let tools = body.get_mut("tools").and_then(Value::as_array_mut)
-        .into_iter().flatten()
+    let tools = body
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
         .filter_map(|tool| {
-            let schema = tool.get_mut("input_schema")
+            let schema = tool
+                .get_mut("input_schema")
                 .filter(|schema| schema.is_object())
                 .map(Value::take)
                 .unwrap_or_else(|| json!({"type":"object"}));
@@ -586,7 +623,11 @@ fn convert_anthropic(
     tools: Vec<Value>,
     history_function: &str,
 ) -> Result<AnthropicRequest, ApiError> {
-    let requested = body.get("model").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let requested = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
     let mut messages = Vec::new();
     match body.get("system") {
         Some(Value::String(s)) if !s.trim().is_empty() => {
@@ -595,7 +636,8 @@ fn convert_anthropic(
         Some(inner @ Value::Array(_)) => {
             let text = anthropic_text(Some(inner));
             if !text.trim().is_empty() {
-                messages.push(json!({"role": "system", "content": [{"type": "text", "text": text}]}));
+                messages
+                    .push(json!({"role": "system", "content": [{"type": "text", "text": text}]}));
             }
         }
         _ => {}
@@ -609,7 +651,9 @@ fn convert_anthropic(
                 if !text.trim().is_empty() {
                     // Claude appends changing budget reminders after tool results.
                     // Hoisting them invalidates the cached prefix on every turn.
-                    messages.push(json!({"role": "system", "content": [{"type": "text", "text": text}]}));
+                    messages.push(
+                        json!({"role": "system", "content": [{"type": "text", "text": text}]}),
+                    );
                 }
                 continue;
             }
@@ -687,7 +731,10 @@ fn convert_anthropic(
     Ok(AnthropicRequest {
         model: anthropic_alias(requested, names),
         messages,
-        stream: body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false),
+        stream: body
+            .get("stream")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         tools,
         tool_choice: anthropic_tool_choice(body.get("tool_choice")),
         generation_extra: generation_extra(body, "stop_sequences"),
@@ -705,14 +752,17 @@ mod tests {
         let a = json!({"type":"function","function":{"name":"a","parameters":{}}});
         let z = json!({"type":"function","function":{"name":"z","parameters":{}}});
         let body = json!({"tools":[z,a],"tool_choice":"z"});
-        let (trae, _) = build_chat_body("m","m",vec![],1,tool_extra(&body));
-        assert_eq!(trae["tools"], json!(gateway_tools(Some(&json!([a,z])))));
+        let (trae, _) = build_chat_body("m", "m", vec![], 1, tool_extra(&body));
+        assert_eq!(trae["tools"], json!(gateway_tools(Some(&json!([a, z])))));
         let wb = crate::relay::workbuddy::normalize(body.clone());
-        assert_eq!(wb["tools"], json!([a,z]));
+        assert_eq!(wb["tools"], json!([a, z]));
         assert_eq!(wb["tool_choice"], "z");
         let mut marked = body;
         marked["tools"][0]["cache_control"] = json!({"type":"ephemeral"});
-        assert_eq!(crate::relay::workbuddy::normalize(marked.clone())["tools"], marked["tools"]);
+        assert_eq!(
+            crate::relay::workbuddy::normalize(marked.clone())["tools"],
+            marked["tools"]
+        );
     }
 
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -743,10 +793,13 @@ mod tests {
         assert_eq!(wire["messages"][1]["content"][0]["text"], "Checking both.");
         for (i, (id, code)) in [("a", "CA64W2"), ("b", "L7HG63")].iter().enumerate() {
             let call = &wire["messages"][1]["tool_calls"][i];
-            assert_eq!(*call, json!({
-                "id":id,"type":"function",
-                "function_call":{"name":"Lookup","arguments":json!({"code":code}).to_string()}
-            }));
+            assert_eq!(
+                *call,
+                json!({
+                    "id":id,"type":"function",
+                    "function_call":{"name":"Lookup","arguments":json!({"code":code}).to_string()}
+                })
+            );
             assert_eq!(wire["messages"][i + 2]["tool_call_id"], *id);
         }
     }
@@ -763,9 +816,12 @@ mod tests {
         ]);
         let converted = to_trae_messages(Some(&messages)).unwrap();
         let (wire, _) = build_chat_body("demo", "demo", converted, 1, Map::new());
-        assert_eq!(wire["messages"][1]["tool_calls"][0], json!({
-            "id":"a","type":"function","function_call":{"name":"Download","arguments":args}
-        }));
+        assert_eq!(
+            wire["messages"][1]["tool_calls"][0],
+            json!({
+                "id":"a","type":"function","function_call":{"name":"Download","arguments":args}
+            })
+        );
         assert_eq!(wire["messages"][2]["tool_call_id"], "a");
     }
 
@@ -782,7 +838,10 @@ mod tests {
                 {"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"none"}],"is_error":true}
             ]}
         ]});
-        for req in [from_anthropic(&body, &[]).unwrap(), workbuddy_from_anthropic(body, &[]).unwrap()] {
+        for req in [
+            from_anthropic(&body, &[]).unwrap(),
+            workbuddy_from_anthropic(body, &[]).unwrap(),
+        ] {
             assert_eq!(req.messages.len(), 4);
             assert_eq!(req.messages[2]["tool_call_id"], "b");
             assert_eq!(req.messages[2]["content"][0]["text"], "none");
@@ -816,12 +875,18 @@ mod tests {
                 ]}
             ]
         });
-        for req in [from_anthropic(&body, &[]).unwrap(), workbuddy_from_anthropic(body, &[]).unwrap()] {
+        for req in [
+            from_anthropic(&body, &[]).unwrap(),
+            workbuddy_from_anthropic(body, &[]).unwrap(),
+        ] {
             assert_eq!(req.tools.len(), 3);
             assert_eq!(req.messages.len(), 5);
             assert_eq!(req.messages[2]["role"], "tool");
             assert_eq!(req.messages[2]["tool_call_id"], "b");
-            assert_eq!(req.messages[2]["content"][0]["text"], "Available tool: WebSearch\nAvailable tool: WebFetch");
+            assert_eq!(
+                req.messages[2]["content"][0]["text"],
+                "Available tool: WebSearch\nAvailable tool: WebFetch"
+            );
             assert_eq!(req.messages[3]["tool_call_id"], "a");
             assert_eq!(req.messages[3]["content"][0]["text"], "ready");
             assert_eq!(req.messages[4]["content"][0]["text"], "Tool loaded.");
@@ -843,7 +908,10 @@ mod tests {
         ]});
         let req = from_anthropic(&body, &[]).unwrap();
         assert!(req.tools.is_empty());
-        assert_eq!(req.messages[2]["content"][0]["text"], "one\nAvailable tool: mcp__docs__read\ntwo");
+        assert_eq!(
+            req.messages[2]["content"][0]["text"],
+            "one\nAvailable tool: mcp__docs__read\ntwo"
+        );
     }
 
     #[test]
@@ -864,7 +932,10 @@ mod tests {
             {"function":{"name":"fallback"}}
         ]);
         assert_eq!(converted.tools, gateway_tools(Some(&openai)));
-        assert_eq!(converted.tools[0]["function"]["parameters"], schema.to_string());
+        assert_eq!(
+            converted.tools[0]["function"]["parameters"],
+            schema.to_string()
+        );
     }
 
     #[test]
@@ -878,7 +949,8 @@ mod tests {
             let (mut gateway, _) = build_chat_body("m", "m", trae.messages, 1, Map::new());
             [wb["messages"].take(), gateway["messages"].take()]
         };
-        let reminder = "<system-reminder><total_tokens>5400 tokens left</total_tokens></system-reminder>";
+        let reminder =
+            "<system-reminder><total_tokens>5400 tokens left</total_tokens></system-reminder>";
         let mut body = json!({"system":"instructions","messages":[
             {"role":"user","content":"lookup"},
             {"role":"system","content":reminder}
@@ -894,12 +966,21 @@ mod tests {
         for (previous, next) in before.iter().zip(upstream(&body)) {
             let messages = next.as_array().unwrap();
             assert!(messages.starts_with(previous.as_array().unwrap()));
-            let roles: Vec<_> = messages.iter().map(|m| m["role"].as_str().unwrap()).collect();
-            assert_eq!(roles, ["system", "user", "system", "assistant", "tool", "system"]);
+            let roles: Vec<_> = messages
+                .iter()
+                .map(|m| m["role"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                roles,
+                ["system", "user", "system", "assistant", "tool", "system"]
+            );
             assert_eq!(messages[0]["content"][0]["text"], "instructions");
             assert_eq!(messages[2]["content"][0]["text"], reminder);
             assert_eq!(messages[4]["tool_call_id"], "c1");
-            assert_eq!(messages[5]["content"][0]["text"], body["messages"][4]["content"]);
+            assert_eq!(
+                messages[5]["content"][0]["text"],
+                body["messages"][4]["content"]
+            );
         }
     }
 
@@ -919,13 +1000,21 @@ mod tests {
         let req = workbuddy_from_anthropic(body, &[]).unwrap();
         assert_eq!(req.tools.len(), 2);
         assert_eq!(req.tools[0]["function"]["parameters"], schema);
-        assert_eq!(req.tools[1]["function"]["parameters"], json!({"type":"object"}));
+        assert_eq!(
+            req.tools[1]["function"]["parameters"],
+            json!({"type":"object"})
+        );
         assert_eq!(req.tool_choice.as_deref(), Some("lookup"));
         assert_eq!(req.messages[1]["tool_calls"][0]["id"], "c1");
-        assert_eq!(req.messages[1]["tool_calls"][0]["function"], json!({
-            "name":"lookup","arguments":r#"{"number":42}"#
-        }));
-        assert!(req.messages[1]["tool_calls"][0].get("function_call").is_none());
+        assert_eq!(
+            req.messages[1]["tool_calls"][0]["function"],
+            json!({
+                "name":"lookup","arguments":r#"{"number":42}"#
+            })
+        );
+        assert!(req.messages[1]["tool_calls"][0]
+            .get("function_call")
+            .is_none());
         assert_eq!(req.messages[2]["tool_call_id"], "c1");
         assert_eq!(req.generation_extra["max_tokens"], 160);
     }
@@ -986,11 +1075,9 @@ mod tests {
                 "top_p": 0.9,
                 "stop": stop
             });
-            let messages =
-                to_trae_messages(body.get("messages")).expect("conversion must succeed");
+            let messages = to_trae_messages(body.get("messages")).expect("conversion must succeed");
             let extra = openai_gateway_extra(&body);
-            let (upstream, _) =
-                build_chat_body("test-model", "test-model", messages, 1, extra);
+            let (upstream, _) = build_chat_body("test-model", "test-model", messages, 1, extra);
 
             assert_eq!(upstream["max_tokens"], json!(16000));
             assert_eq!(upstream["temperature"], json!(0.25));
@@ -1006,7 +1093,13 @@ mod tests {
             "messages": [{"role": "user", "content": "Hello"}]
         });
         let mut with_nulls = body.clone();
-        for key in ["max_tokens", "temperature", "top_p", "stop", "stop_sequences"] {
+        for key in [
+            "max_tokens",
+            "temperature",
+            "top_p",
+            "stop",
+            "stop_sequences",
+        ] {
             with_nulls[key] = Value::Null;
         }
 
@@ -1070,7 +1163,9 @@ mod tests {
         }
         let (actual, sid) = build_chat_body("test-model", "test-model__max", messages, 1, extra);
         // The catalog now has a canonical order. Every other field must still match.
-        expected["tools"].as_array_mut().unwrap()
+        expected["tools"]
+            .as_array_mut()
+            .unwrap()
             .sort_by_key(|t| t["function"]["name"].as_str().unwrap().to_owned());
         expected["session_id"] = json!(sid);
         expected["conversation_id"] = json!(sid);
@@ -1091,7 +1186,9 @@ mod tests {
         }]);
 
         let out = to_trae_messages(Some(&messages)).expect("conversion must succeed");
-        let content = out[0]["content"].as_array().expect("content must be an array");
+        let content = out[0]["content"]
+            .as_array()
+            .expect("content must be an array");
         assert_eq!(content.len(), 2, "text plus one image block");
         assert_eq!(content[0]["type"], json!("text"));
         assert_eq!(content[1]["type"], json!("image_url"));
@@ -1114,7 +1211,9 @@ mod tests {
         }]);
 
         let out = to_trae_messages(Some(&messages)).expect("conversion must succeed");
-        let content = out[0]["content"].as_array().expect("content must be an array");
+        let content = out[0]["content"]
+            .as_array()
+            .expect("content must be an array");
         assert_eq!(content.len(), 1);
         assert_eq!(content[0]["type"], json!("image_url"));
     }
@@ -1136,24 +1235,25 @@ mod tests {
         });
 
         let req = from_anthropic(&body, &[]).expect("conversion must succeed");
-        let content = req.messages[0]["content"].as_array().expect("content array");
+        let content = req.messages[0]["content"]
+            .as_array()
+            .expect("content array");
         assert_eq!(content.len(), 2);
         assert_eq!(content[1]["type"], json!("image_url"));
     }
 }
-    /// A plain string is the most common OpenAI content shape. Handling only
-    /// arrays dropped every such message, and the endpoint then answered
-    /// "需要至少一条 user 消息" for a perfectly valid request.
-    #[test]
-    fn string_content_messages_survive_conversion() {
-        let messages = json!([
-            {"role": "system", "content": "你是助手"},
-            {"role": "user", "content": "读取 README.md"}
-        ]);
-        let out = to_trae_messages(Some(&messages)).expect("conversion must succeed");
-        assert_eq!(out.len(), 2, "both messages must survive");
-        assert_eq!(out[1]["role"], json!("user"));
-        assert_eq!(out[1]["content"][0]["type"], json!("text"));
-        assert_eq!(out[1]["content"][0]["text"], json!("读取 README.md"));
-    }
-
+/// A plain string is the most common OpenAI content shape. Handling only
+/// arrays dropped every such message, and the endpoint then answered
+/// "需要至少一条 user 消息" for a perfectly valid request.
+#[test]
+fn string_content_messages_survive_conversion() {
+    let messages = json!([
+        {"role": "system", "content": "你是助手"},
+        {"role": "user", "content": "读取 README.md"}
+    ]);
+    let out = to_trae_messages(Some(&messages)).expect("conversion must succeed");
+    assert_eq!(out.len(), 2, "both messages must survive");
+    assert_eq!(out[1]["role"], json!("user"));
+    assert_eq!(out[1]["content"][0]["type"], json!("text"));
+    assert_eq!(out[1]["content"][0]["text"], json!("读取 README.md"));
+}

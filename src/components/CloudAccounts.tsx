@@ -113,6 +113,7 @@ function QuotaBar({ usage, loading }: { usage?: CloudQuotaUsage; loading: boolea
 const healthLabels: Record<PoolHealth, string> = {
   ready: "当前可用", empty: "额度耗尽", invalid: "登录失效", unauthorized: "授权待确认",
   limited: "限流中", network: "网络异常", unknown: "暂无法确认", removed: "已清理",
+  rejected: "会话被拒",
 };
 
 type AccountSort = "default" | "quota-desc" | "quota-asc" | "name-asc" | "name-desc";
@@ -210,8 +211,9 @@ function usePool(
       setStates(previous => clean ? { ...previous, ...result.states } : result.states);
       const removed = values.filter(s => s === "removed").length;
       const ready = values.filter(s => s === "ready").length;
+      const rejected = values.filter(s => s === "rejected").length;
       setNotice(clean ? `已清理 ${removed} 个，保留 ${invalid.length - removed} 个`
-        : `正常 ${ready} / ${accounts.length}`);
+        : `正常 ${ready} / ${accounts.length}${rejected ? `，会话被拒 ${rejected}` : ""}`);
       await reload();
       if (result.errors.length) setError(result.errors.join("；"));
     } catch (e) {
@@ -230,7 +232,8 @@ function usePool(
     },
     controls: (
       <div className="pool-controls">
-        <button className="button" disabled={locked || !accounts.length} onClick={() => void run("check")}>
+        <button className="button" disabled={locked || !accounts.length} onClick={() => void run("check")}
+          title="检查登录和额度，并发送一条“你好”验证真实会话；每个账号会消耗少量积分">
           {busy === "pool-check" ? "检测中…" : "一键检测"}
         </button>
         <button className="button" disabled={locked || !invalid.length} onClick={() => void run("clean")}
