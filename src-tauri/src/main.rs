@@ -1413,6 +1413,87 @@ fn show_main(app: &tauri::AppHandle) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        #[cfg(windows)]
+        close_to_tray::ensure_visible();
+    }
+}
+
+#[cfg(windows)]
+mod close_to_tray {
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, GetForegroundWindow, GWLP_WNDPROC, IsIconic, IsWindowVisible, SC_CLOSE,
+        SetForegroundWindow, SetWindowLongPtrW, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CLOSE,
+        WM_SYSCOMMAND, WNDPROC,
+    };
+
+    static OLD_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+    static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+
+    /// Intercept `WM_CLOSE` / `SC_CLOSE` at the native window level and hide to tray.
+    ///
+    /// Tao 0.38 caches window flags (`VISIBLE`, `MINIMIZED`) and `apply_diff` returns
+    /// early when `old ^ new` is empty (`window_state.rs:312-320`). If the cache is
+    /// out of sync with the real HWND (e.g. the window was shown/hidden externally
+    /// or via Win+D), `window.hide()` becomes a silent no-op while still reporting
+    /// `Ok(())`. Handling close natively guarantees close-to-tray works regardless
+    /// of Tao's cached flags or event handler state.
+    unsafe extern "system" fn main_close_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let is_close_command =
+            msg == WM_CLOSE || (msg == WM_SYSCOMMAND && (wparam & 0xFFF0) as u32 == SC_CLOSE);
+        if is_close_command {
+            unsafe {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            return 0;
+        }
+        let prev = OLD_WNDPROC.load(Ordering::Relaxed);
+        let prev_proc: WNDPROC = unsafe { std::mem::transmute(prev) };
+        unsafe { CallWindowProcW(prev_proc, hwnd, msg, wparam, lparam) }
+    }
+
+    pub fn install(hwnd: HWND) {
+        MAIN_HWND.store(hwnd as isize, Ordering::Relaxed);
+        let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, main_close_proc as *const () as isize) };
+        if prev != 0 {
+            let _ = OLD_WNDPROC.compare_exchange(0, prev, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+
+    /// Force the window hidden even when Tao's cached `VISIBLE` flag says otherwise.
+    pub fn hide_now() {
+        let raw = MAIN_HWND.load(Ordering::Relaxed);
+        if raw != 0 {
+            unsafe {
+                ShowWindow(raw as HWND, SW_HIDE);
+            }
+        }
+    }
+
+    /// Counterpart to native hiding: if Tao's cache made `window.show()` a no-op
+    /// (or the window is iconic due to an external minimize), restore it directly.
+    pub fn ensure_visible() {
+        let raw = MAIN_HWND.load(Ordering::Relaxed);
+        if raw == 0 {
+            return;
+        }
+        let hwnd = raw as HWND;
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else if IsWindowVisible(hwnd) == 0 {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            if GetForegroundWindow() != hwnd {
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
     }
 }
 
@@ -1438,9 +1519,10 @@ pub fn run() {
         .on_window_event(|window, event| {
             if window.label() == "main" {
                 if let WindowEvent::CloseRequested { api, .. } = event {
-                    if window.hide().is_ok() {
-                        api.prevent_close();
-                    }
+                    api.prevent_close();
+                    let _ = window.hide();
+                    #[cfg(windows)]
+                    close_to_tray::hide_now();
                 }
             }
         })
@@ -1486,6 +1568,10 @@ pub fn run() {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_title("A3Switch");
                 sync_window_theme(&window, &theme);
+                #[cfg(windows)]
+                if let Ok(hwnd) = window.hwnd() {
+                    close_to_tray::install(hwnd.0);
+                }
             }
 
             let open = MenuItem::with_id(app, "open", "打开 A3Switch", true, None::<&str>)?;
