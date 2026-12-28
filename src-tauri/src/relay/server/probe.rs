@@ -3,12 +3,17 @@
 
 use super::{anthropic_handler, gateway::SseReader, RelayState, RequestStarted};
 use axum::extract::{Extension, State};
-use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::Response;
 use futures_util::StreamExt;
 use serde::Serialize;
 use serde_json::json;
 use std::time::{Duration, Instant};
+
+/// Slow reasoning models can take tens of seconds before the first token.
+/// `kimi-k3.2-flash` measured 35–46 s for this exact probe, so the previous
+/// 45 s limit cancelled healthy turns just before their reply arrived.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,13 +29,13 @@ pub async fn probe_model(state: RelayState, model: &str) -> Result<ProbeResult, 
         "x-api-key",
         state.key.parse().map_err(|_| "本机转接密钥格式无效。")?,
     );
+    headers.insert(header::USER_AGENT, HeaderValue::from_static("a3switch-probe"));
     let body = json!({
         "model": model, "stream": true, "max_tokens": 64,
         "messages": [{"role": "user", "content": "Reply with only OK."}]
     });
     let started = Instant::now();
-    let seconds = 45;
-    tokio::time::timeout(Duration::from_secs(seconds), async {
+    tokio::time::timeout(PROBE_TIMEOUT, async {
         let response = anthropic_handler(
             State(state),
             Extension(RequestStarted(started)),
@@ -42,7 +47,7 @@ pub async fn probe_model(state: RelayState, model: &str) -> Result<ProbeResult, 
         read_probe(response, started).await
     })
     .await
-    .map_err(|_| format!("测速超过 {seconds} 秒，已停止。"))?
+    .map_err(|_| format!("测速超过 {} 秒，已停止。", PROBE_TIMEOUT.as_secs()))?
 }
 
 async fn read_probe(response: Response, started: Instant) -> Result<ProbeResult, String> {
@@ -113,6 +118,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.input_tokens, Some(100));
+    }
+
+    #[test]
+    fn probe_timeout_leaves_room_for_slow_first_tokens() {
+        assert!(PROBE_TIMEOUT >= Duration::from_secs(90));
     }
 
     #[tokio::test]

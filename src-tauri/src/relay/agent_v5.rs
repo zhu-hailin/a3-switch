@@ -864,6 +864,8 @@ pub enum V5StreamEvent {
     },
     /// Settled commercial report for the single native user message.
     Settlement(Option<super::gateway::SettledUsage>),
+    /// Upstream queue notification, shown locally but not sent to clients.
+    Queue(super::gateway::QueueEvent),
 }
 
 /// Followed native context for `ToolSearch` and `DeferExecuteTool` rounds.
@@ -1079,6 +1081,7 @@ async fn read_one_round(
     let mut reader = super::gateway::SseReader::new();
     let mut calls: Vec<PendingCall> = Vec::new();
     let mut finished = false;
+    let mut queue_open = false;
     let mut progress = std::time::Instant::now();
     let idle_limit = std::time::Duration::from_secs(240);
     let mut seen = V5Seen {
@@ -1094,13 +1097,19 @@ async fn read_one_round(
             match tokio::time::timeout(std::time::Duration::from_secs(240), stream.next()).await {
                 Ok(Some(Ok(bytes))) => bytes,
                 Ok(Some(Err(e))) => {
-                    return Err(ApiError::upstream(format!("读取 Trae v5 流失败: {e}")))
+                    if queue_open {
+                        emit(V5StreamEvent::Queue(super::gateway::QueueEvent::End));
+                    }
+                    return Err(ApiError::upstream(format!("读取 Trae v5 流失败: {e}")));
                 }
                 Ok(None) => {
                     finished = true;
                     axum::body::Bytes::new()
                 }
                 Err(_) => {
+                    if queue_open {
+                        emit(V5StreamEvent::Queue(super::gateway::QueueEvent::End));
+                    }
                     seen.stalled = true;
                     return Ok(seen);
                 }
@@ -1113,6 +1122,26 @@ async fn read_one_round(
         for ev in events {
             let name = ev.event.as_str();
             let d = &ev.data;
+            if let Some(queue) = super::gateway::queue_event(name, d) {
+                progress = std::time::Instant::now();
+                match queue {
+                    super::gateway::QueueEvent::Start | super::gateway::QueueEvent::Update(_) => {
+                        queue_open = true
+                    }
+                    super::gateway::QueueEvent::End => queue_open = false,
+                }
+                emit(V5StreamEvent::Queue(queue));
+                continue;
+            }
+            if queue_open
+                && matches!(
+                    name,
+                    "reasoning_delta" | "output_text_delta" | "tool_call_delta" | "request_completion" | "error"
+                )
+            {
+                queue_open = false;
+                emit(V5StreamEvent::Queue(super::gateway::QueueEvent::End));
+            }
             match name {
                 "error" => {
                     // Preserve native error code/message and fields such as
@@ -1280,6 +1309,9 @@ async fn read_one_round(
             seen.stalled = true;
             return Ok(seen);
         }
+    }
+    if queue_open {
+        emit(V5StreamEvent::Queue(super::gateway::QueueEvent::End));
     }
     // Native tool calls are materialized only once the turn completes. A
     // declared direct call, or a DeferExecuteTool call unwrapped to a declared
@@ -1869,5 +1901,100 @@ mod tests {
         );
         assert_eq!(body["options"]["reasoning_effort_level"], "high");
         assert!(body.get("run_context").is_none());
+    }
+
+    #[tokio::test]
+    async fn v5_queue_events_are_forwarded_to_local_status() {
+        use super::super::gateway::QueueEvent;
+        let wire = concat!(
+            "event: queue_begin\ndata: {\"is_async\":false,\"queue_type\":1}\n\n",
+            "event: request_wait_in_queue\ndata: {\"position\":155,\"message\":\"Too many current requests\"}\n\n",
+            "event: queue_end\ndata: {}\n\n",
+            "event: output_text_delta\ndata: {\"delta\":\"OK\"}\n\n",
+            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n"
+        );
+        let response = axum::http::Response::new(wire).into();
+        let template: Value = serde_json::from_str(V5_TEMPLATE_JSON).unwrap();
+        let mut events = Vec::new();
+        let mut agg = None;
+        let mut cont = None;
+        let seen = read_one_round(
+            response,
+            &mut agg,
+            &mut cont,
+            &template,
+            &mut |ev| events.push(ev),
+            &[],
+        )
+        .await
+        .unwrap();
+        let queue_events: Vec<QueueEvent> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                V5StreamEvent::Queue(q) => Some(*q),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            queue_events,
+            vec![QueueEvent::Start, QueueEvent::Update(Some(155)), QueueEvent::End]
+        );
+        assert_eq!(seen.finish, "stop");
+        assert!(seen.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn v5_queue_without_end_closes_before_tool_and_text_progress() {
+        let template: Value = serde_json::from_str(V5_TEMPLATE_JSON).unwrap();
+        let cases = [
+            concat!(
+                "event: queue_begin\ndata: {}\n\n",
+                "event: request_wait_in_queue\ndata: {\"position\":12}\n\n",
+                "event: tool_call_delta\ndata: {\"tool_call_id\":\"t1\",\"tool_name\":\"ToolSearch\",\"arguments_delta\":\"{}\"}\n\n",
+                "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"tool_calls\"}\n\n"
+            ),
+            concat!(
+                "event: queue_begin\ndata: {}\n\n",
+                "event: request_wait_in_queue\ndata: {\"position\":12}\n\n",
+                "event: request_completion\ndata: {\"status\":\"completed\"}\n\n"
+            ),
+        ];
+        for wire in cases {
+            let response = axum::http::Response::new(wire).into();
+            let mut sequence: Vec<String> = Vec::new();
+            let mut agg = None;
+            let mut cont = None;
+            let seen = read_one_round(
+                response,
+                &mut agg,
+                &mut cont,
+                &template,
+                &mut |ev| match ev {
+                    V5StreamEvent::Queue(q) => sequence.push(format!("q:{q:?}")),
+                    V5StreamEvent::Text(t) => sequence.push(format!("text:{t}")),
+                    _ => {}
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+            let q_names: Vec<&str> = sequence
+                .iter()
+                .map(|s| {
+                    if s.starts_with("q:Start") { "start" }
+                    else if s.starts_with("q:Update") { "update" }
+                    else if s.starts_with("q:End") { "end" }
+                    else { "other" }
+                })
+                .collect();
+            assert_eq!(q_names, vec!["start", "update", "end"]);
+            let end_pos = sequence.iter().position(|s| s.starts_with("q:End")).unwrap();
+            for (i, item) in sequence.iter().enumerate() {
+                if item.starts_with("text:") {
+                    assert!(i > end_pos, "text must arrive after queue end: {sequence:?}");
+                }
+            }
+            assert!(seen.error.is_none());
+        }
     }
 }

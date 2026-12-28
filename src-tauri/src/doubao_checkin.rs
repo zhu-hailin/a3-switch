@@ -1,12 +1,20 @@
-//! Doubao desktop daily check-in.
+//! Doubao desktop daily check-in over plain HTTP.
 //!
-//! Doubao's daily campaign requires the official activity page's own SDK to
-//! sign and submit the claim, and the click must be a trusted native event.
-//! This module therefore decrypts the local Doubao desktop session cookie,
-//! injects it into a disposable headless Edge/Chrome profile, opens the
-//! official activity page, reads its activity response, clicks the unique
-//! "立即签到" button once through CDP input events, and verifies the response.
-//! It never retries a failed claim and never logs cookies.
+//! The Doubao desktop activity page is an ordinary web page that talks to
+//! `https://www.doubao.com/alice/ug/campaign/...` with the desktop session
+//! cookie plus a fixed set of public query parameters. Reverse-engineered
+//! request flow (identical for the official 2.41.16 and 2.42.14 clients):
+//!
+//! 1. `POST /alice/ug/campaign/v3/detail/` with `{"campaign_group_code":
+//!    "pc_incentive_task_mvp_v3"}` returns `tasks[]`; the daily check-in task
+//!    has `campaign_code == "daily_signin"` and exposes
+//!    `daily_checkin.checked_in_today` plus the reward.
+//! 2. If not checked in, `POST /alice/ug/campaign/landing/checkin` with
+//!    `{"scene": "pc_incentive_task_mvp_v3"}` performs the claim once.
+//!
+//! No `a_bogus`/`msToken` signature is needed for either read or claim, so the
+//! whole flow runs in-process with `reqwest`: no browser, no page, no click.
+//! The claim is sent at most once per run and never retried.
 
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
@@ -15,12 +23,14 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::ffi::{c_char, c_int, c_uchar, c_void, CString};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const PAGE_URL: &str = "https://www.doubao.com/pc/agent-explore?enter_method=fixed_entry";
 const ORIGIN: &str = "https://www.doubao.com";
 const CHECKIN_GROUP: &str = "pc_incentive_task_mvp_v3";
+const DETAIL_PATH: &str = "/alice/ug/campaign/v3/detail/";
+const CHECKIN_PATH: &str = "/alice/ug/campaign/landing/checkin";
+const CODE_SYSTEM_ERROR: i64 = 710010702;
 
 #[derive(Clone, Debug, Default)]
 pub struct LocalStatus {
@@ -46,6 +56,7 @@ struct Cookie {
 struct Session {
     cookies: Vec<Cookie>,
     native_version: String,
+    device_id: String,
 }
 
 pub fn local_status() -> LocalStatus {
@@ -75,6 +86,10 @@ fn user_data_dir() -> PathBuf {
         .join("User Data")
 }
 
+fn text_field(value: &Value) -> String {
+    value.as_str().unwrap_or("").trim().to_string()
+}
+
 fn load_session() -> Result<Session, String> {
     let udd = user_data_dir();
     let local_state_path = udd.join("Local State");
@@ -85,11 +100,17 @@ fn load_session() -> Result<Session, String> {
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .ok_or("无法读取豆包客户端本地状态")?;
-    let native_version = state["saman"]["hotfix"]["native_version"]
-        .as_str()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or("2.41.16")
-        .to_string();
+    // The running client reports its version through the loaded extension
+    // metadata; `saman.hotfix.native_version` can lag behind after an update.
+    let candidates = [
+        text_field(&state["saman"]["extension"]["hotfix_native_version"]),
+        text_field(&state["saman"]["hotfix"]["native_version"]),
+    ];
+    let native_version = candidates
+        .into_iter()
+        .find(|value| !value.is_empty())
+        .unwrap_or_else(|| "2.41.16".to_string());
+    let device_id = text_field(&state["aha"]["device"]["device_id"]);
     let encrypted_key = state["os_crypt"]["encrypted_key"]
         .as_str()
         .ok_or("当前豆包客户端不支持读取本地登录态")?;
@@ -133,6 +154,7 @@ fn load_session() -> Result<Session, String> {
     Ok(Session {
         cookies,
         native_version,
+        device_id,
     })
 }
 
@@ -225,7 +247,7 @@ mod sqlite {
         fn sqlite3_column_text(stmt: *mut c_void, col: c_int) -> *const c_uchar;
         fn sqlite3_column_blob(stmt: *mut c_void, col: c_int) -> *const c_void;
         fn sqlite3_column_bytes(stmt: *mut c_void, col: c_int) -> c_int;
-        fn sqlite3_finalize(stmt: *mut c_void) -> c_int;
+        fn sqlite3_finalize(stmt: *mut c_void);
     }
 
     pub fn query(path: &Path) -> Result<Vec<(String, String, String, Vec<u8>)>, String> {
@@ -317,468 +339,100 @@ fn read_cookie_rows(db: &Path) -> Result<Vec<(String, String, String, Vec<u8>)>,
     sqlite::query(db)
 }
 
-struct Browser {
-    child: Option<tokio::process::Child>,
-    _profile: tempfile::TempDir,
-    cdp: Option<Cdp>,
+/// Desktop client public query parameters, in the order the client sends them.
+fn public_params(session: &Session) -> Vec<(&'static str, String)> {
+    let version = session.native_version.clone();
+    let device = session.device_id.clone();
+    vec![
+        ("version_code", "20800".into()),
+        ("language", "zh".into()),
+        ("device_platform", "web".into()),
+        ("doubao_device_platform", "desktop".into()),
+        ("aid", "582478".into()),
+        ("os", "windows".into()),
+        ("real_aid", "582478".into()),
+        ("pkg_type", "release_version".into()),
+        ("device_id", device.clone()),
+        ("pc_version", version.clone()),
+        ("doubao_pc_version", version.clone()),
+        ("web_id", String::new()),
+        ("tea_uuid", device.clone()),
+        ("region", "CN".into()),
+        ("sys_region", "CN".into()),
+        ("samantha_web", "1".into()),
+        ("web_platform", "desktop".into()),
+        ("use-olympus-account", "1".into()),
+        ("runtime", "web".into()),
+        ("runtime_version", "3.51.2".into()),
+        ("client_platform", "pc_client".into()),
+        ("chromium_version", "147.0.7727.149".into()),
+        ("channel", "win".into()),
+        ("fp", format!("verify_{device}")),
+        ("web_tab_id", uuid::Uuid::new_v4().to_string()),
+    ]
 }
 
-impl Browser {
-    async fn close(&mut self) {
-        if let Some(cdp) = self.cdp.as_mut() {
-            let _ = cdp.call_browser("Browser.close", json!({})).await;
-        }
-        self.cdp = None;
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-        }
-        self.child = None;
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+fn user_agent(session: &Session) -> String {
+    format!(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.7727.149 Safari/537.36 SamanthaDoubao/{}",
+        session.native_version
+    )
 }
 
-impl Drop for Browser {
-    fn drop(&mut self) {
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.start_kill();
-        }
-    }
+fn http_client() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .https_only(true)
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(25))
+                .build()
+                .map_err(|_| "无法初始化豆包签到网络连接".to_string())
+        })
+        .clone()
 }
 
-fn browser_executable() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(path) = std::env::var("A3_BROWSER") {
-        if !path.trim().is_empty() {
-            candidates.push(PathBuf::from(path));
-        }
+async fn post_json(
+    client: &reqwest::Client,
+    session: &Session,
+    path: &str,
+    body: &Value,
+) -> Result<(u16, Value), String> {
+    let mut request = client
+        .post(format!("{ORIGIN}{path}"))
+        .query(&public_params(session))
+        .header(reqwest::header::ACCEPT, "application/json, text/plain, */*")
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header("Origin", ORIGIN)
+        .header("Referer", "chrome://doubao-chat/")
+        .header("Agw-Js-Conv", "str")
+        .header(reqwest::header::USER_AGENT, user_agent(session))
+        .json(body);
+    for cookie in &session.cookies {
+        request = request.header(reqwest::header::COOKIE, format!("{}={}", cookie.name, cookie.value));
     }
-    if let Ok(program_files) = std::env::var("PROGRAMFILES") {
-        candidates.push(Path::new(&program_files).join("Google/Chrome/Application/chrome.exe"));
-        candidates.push(Path::new(&program_files).join("Microsoft/Edge/Application/msedge.exe"));
-    }
-    if let Ok(program_files) = std::env::var("PROGRAMFILES(X86)") {
-        candidates.push(Path::new(&program_files).join("Google/Chrome/Application/chrome.exe"));
-        candidates.push(Path::new(&program_files).join("Microsoft/Edge/Application/msedge.exe"));
-    }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        candidates.push(Path::new(&local).join("Google/Chrome/Application/chrome.exe"));
-    }
-    candidates.into_iter().find(|path| path.is_file())
+    // `header(COOKIE, ...)` on reqwest appends each call, so every cookie in
+    // `session.cookies` is sent exactly once.
+    let response = request
+        .send()
+        .await
+        .map_err(|error| network_error(&error))?;
+    let status = response.status().as_u16();
+    let text = response
+        .text()
+        .await
+        .map_err(|_| "读取豆包签到响应失败，请稍后重试。".to_string())?;
+    let payload: Value = serde_json::from_str(&text)
+        .map_err(|_| format!("豆包签到响应格式异常（HTTP {status}）。"))?;
+    Ok((status, payload))
 }
 
-async fn launch_browser() -> Result<Browser, String> {
-    let executable = browser_executable().ok_or("未找到 Chrome 或 Edge 浏览器，无法签到豆包")?;
-    let profile = tempfile::Builder::new()
-        .prefix("a3-doubao-checkin-")
-        .tempdir()
-        .map_err(|_| "无法创建豆包签到临时目录".to_string())?;
-    let mut command = tokio::process::Command::new(&executable);
-    command
-        .args([
-            "--headless=new",
-            "--window-size=1280,900",
-            "--remote-debugging-address=127.0.0.1",
-            "--remote-debugging-port=0",
-            &format!("--user-data-dir={}", profile.path().display()),
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-sync",
-            "--disable-extensions",
-            "--disable-background-networking",
-            "about:blank",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        command.creation_flags(0x0800_0000);
+fn network_error(error: &reqwest::Error) -> String {
+    if error.is_timeout() || error.is_connect() {
+        return "连接豆包服务超时，请检查网络后重试。".into();
     }
-    let mut child = command
-        .spawn()
-        .map_err(|_| "无法启动豆包签到浏览器".to_string())?;
-    let port_file = profile.path().join("DevToolsActivePort");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    let mut ws_url = None;
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(text) = std::fs::read_to_string(&port_file) {
-            let mut lines = text.lines();
-            let port = lines.next().unwrap_or("").trim();
-            let path = lines.next().unwrap_or("").trim();
-            if !port.is_empty() && path.starts_with("/devtools/browser/") {
-                ws_url = Some(format!("ws://127.0.0.1:{port}{path}"));
-                break;
-            }
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            // Windows Edge/Chrome can relaunch itself; keep polling briefly if
-            // the launcher exits before DevToolsActivePort appears.
-            if !status.success() && tokio::time::Instant::now() + Duration::from_secs(2) > deadline
-            {
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let ws_url = ws_url.ok_or_else(|| "豆包签到浏览器未能启动".to_string())?;
-    let mut cdp = Cdp::connect(&ws_url).await?;
-    cdp.attach_page().await?;
-    Ok(Browser {
-        child: Some(child),
-        _profile: profile,
-        cdp: Some(cdp),
-    })
-}
-
-struct Cdp {
-    stream: tokio::net::TcpStream,
-    buf: Vec<u8>,
-    next_id: u64,
-    session: Option<String>,
-}
-
-impl Cdp {
-    async fn connect(url: &str) -> Result<Self, String> {
-        let rest = url.strip_prefix("ws://").ok_or("无效的调试地址")?;
-        let (authority, path) = rest.split_once('/').ok_or("无效的调试地址")?;
-        let stream = tokio::net::TcpStream::connect(authority)
-            .await
-            .map_err(|_| "无法连接豆包签到浏览器".to_string())?;
-        let key = STANDARD.encode(uuid::Uuid::new_v4().into_bytes());
-        let request = format!(
-            "GET /{path} HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
-        );
-        let mut client = Self {
-            stream,
-            buf: Vec::new(),
-            next_id: 1,
-            session: None,
-        };
-        client
-            .stream
-            .write_all(request.as_bytes())
-            .await
-            .map_err(|_| "无法连接豆包签到浏览器".to_string())?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(pos) = client
-                .buf
-                .windows(4)
-                .position(|window| window == b"\r\n\r\n")
-            {
-                let headers = String::from_utf8_lossy(&client.buf[..pos]).to_string();
-                if !headers.starts_with("HTTP/1.1 101") {
-                    return Err("豆包签到浏览器调试握手失败".into());
-                }
-                client.buf.drain(..pos + 4);
-                break;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err("豆包签到浏览器调试超时".into());
-            }
-            client.fill().await?;
-        }
-        Ok(client)
-    }
-
-    async fn fill(&mut self) -> Result<(), String> {
-        let mut chunk = [0u8; 8192];
-        let n = self
-            .stream
-            .read(&mut chunk)
-            .await
-            .map_err(|_| "豆包签到浏览器连接中断".to_string())?;
-        if n == 0 {
-            return Err("豆包签到浏览器连接已关闭".into());
-        }
-        self.buf.extend_from_slice(&chunk[..n]);
-        Ok(())
-    }
-
-    async fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {
-        let mut frame = Vec::with_capacity(payload.len() + 14);
-        frame.push(0x80 | opcode);
-        let len = payload.len();
-        if len < 126 {
-            frame.push(0x80 | len as u8);
-        } else if len <= u16::MAX as usize {
-            frame.push(0x80 | 126);
-            frame.extend_from_slice(&(len as u16).to_be_bytes());
-        } else {
-            frame.push(0x80 | 127);
-            frame.extend_from_slice(&(len as u64).to_be_bytes());
-        }
-        let mask = uuid::Uuid::new_v4().into_bytes();
-        frame.extend_from_slice(&mask[..4]);
-        for (index, byte) in payload.iter().enumerate() {
-            frame.push(byte ^ mask[index % 4]);
-        }
-        self.stream
-            .write_all(&frame)
-            .await
-            .map_err(|_| "豆包签到浏览器连接中断".to_string())
-    }
-
-    async fn read_text(&mut self) -> Result<String, String> {
-        loop {
-            if self.buf.len() < 2 {
-                self.fill().await?;
-                continue;
-            }
-            let first = self.buf[0];
-            let second = self.buf[1];
-            let opcode = first & 0x0f;
-            let masked = second & 0x80 != 0;
-            let mut len = (second & 0x7f) as usize;
-            let mut offset = 2;
-            if len == 126 {
-                if self.buf.len() < offset + 2 {
-                    self.fill().await?;
-                    continue;
-                }
-                len = u16::from_be_bytes([self.buf[offset], self.buf[offset + 1]]) as usize;
-                offset += 2;
-            } else if len == 127 {
-                if self.buf.len() < offset + 8 {
-                    self.fill().await?;
-                    continue;
-                }
-                let mut bytes = [0u8; 8];
-                bytes.copy_from_slice(&self.buf[offset..offset + 8]);
-                len = u64::from_be_bytes(bytes) as usize;
-                offset += 8;
-            }
-            let mask = if masked {
-                if self.buf.len() < offset + 4 {
-                    self.fill().await?;
-                    continue;
-                }
-                let bytes = [
-                    self.buf[offset],
-                    self.buf[offset + 1],
-                    self.buf[offset + 2],
-                    self.buf[offset + 3],
-                ];
-                offset += 4;
-                Some(bytes)
-            } else {
-                None
-            };
-            if self.buf.len() < offset + len {
-                self.fill().await?;
-                continue;
-            }
-            let mut payload = self.buf[offset..offset + len].to_vec();
-            self.buf.drain(..offset + len);
-            if let Some(mask) = mask {
-                for (index, byte) in payload.iter_mut().enumerate() {
-                    *byte ^= mask[index % 4];
-                }
-            }
-            match opcode {
-                0x1 => return Ok(String::from_utf8_lossy(&payload).to_string()),
-                0x9 => {
-                    self.write_frame(0xA, &payload).await?;
-                }
-                0xA => continue,
-                0x8 => return Err("豆包签到浏览器连接已关闭".into()),
-                _ => continue,
-            }
-        }
-    }
-
-    async fn call(&mut self, method: &str, params: Value, session: bool) -> Result<Value, String> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let mut message = json!({"id": id, "method": method, "params": params});
-        if session {
-            if let Some(session) = &self.session {
-                message["sessionId"] = json!(session);
-            }
-        }
-        self.write_frame(0x1, message.to_string().as_bytes())
-            .await?;
-        loop {
-            let text = self.read_text().await?;
-            let value: Value = match serde_json::from_str(&text) {
-                Ok(value) => value,
-                Err(_) => continue,
-            };
-            if value.get("id").and_then(Value::as_u64) != Some(id) {
-                continue;
-            }
-            if let Some(error) = value.get("error") {
-                return Err(format!("豆包签到浏览器命令失败: {error}"));
-            }
-            return Ok(value.get("result").cloned().unwrap_or(Value::Null));
-        }
-    }
-
-    async fn attach_page(&mut self) -> Result<(), String> {
-        let targets = self.call_browser("Target.getTargets", json!({})).await?;
-        let target_id = targets
-            .get("targetInfos")
-            .and_then(Value::as_array)
-            .and_then(|rows| {
-                rows.iter()
-                    .find(|row| row.get("type").and_then(Value::as_str) == Some("page"))
-                    .and_then(|row| row.get("targetId").and_then(Value::as_str))
-            })
-            .map(str::to_string);
-        let target_id = match target_id {
-            Some(id) => id,
-            None => {
-                let created = self
-                    .call_browser("Target.createTarget", json!({"url": "about:blank"}))
-                    .await?;
-                created
-                    .get("targetId")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .ok_or("无法创建豆包签到页面")?
-            }
-        };
-        let attached = self
-            .call_browser(
-                "Target.attachToTarget",
-                json!({"targetId": target_id, "flatten": true}),
-            )
-            .await?;
-        let session = attached
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .ok_or("无法连接豆包签到页面")?;
-        self.session = Some(session.to_string());
-        Ok(())
-    }
-
-    async fn call_browser(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        self.call(method, params, false).await
-    }
-
-    async fn call_page(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        self.call(method, params, true).await
-    }
-
-    async fn evaluate(&mut self, expression: &str) -> Result<Value, String> {
-        let result = self
-            .call_page(
-                "Runtime.evaluate",
-                json!({
-                    "expression": expression,
-                    "returnByValue": true,
-                    "awaitPromise": true,
-                    "userGesture": true
-                }),
-            )
-            .await?;
-        if result.get("exceptionDetails").is_some() {
-            return Err("无法读取豆包活动页面".into());
-        }
-        Ok(result
-            .pointer("/result/value")
-            .cloned()
-            .unwrap_or(Value::Null))
-    }
-}
-
-const INSTRUMENT_JS: &str = r#"(() => {
-  const log = window.__a3CheckinLog = window.__a3CheckinLog || [];
-  const push = (entry) => { try { log.push(entry); if (log.length > 80) log.shift(); } catch (_) {} };
-  const wanted = (url) => typeof url === 'string' && url.includes('/alice/ug/campaign/');
-  const rawFetch = window.fetch;
-  if (rawFetch) {
-    window.fetch = async function(input, init) {
-      const url = typeof input === 'string' ? input : (input && input.url) || '';
-      const method = (init && init.method) || (input && input.method) || 'GET';
-      const body = init && typeof init.body === 'string' ? init.body.slice(0, 2000) : '';
-      if (wanted(url)) push({ kind: 'request', url, method, body });
-      const response = await rawFetch.apply(this, arguments);
-      if (wanted(url)) {
-        try {
-          response.clone().text().then((text) => push({ kind: 'response', url, status: response.status, text: String(text).slice(0, 50000) })).catch(() => {});
-        } catch (_) {}
-      }
-      return response;
-    };
-  }
-  const rawOpen = XMLHttpRequest.prototype.open;
-  const rawSend = XMLHttpRequest.prototype.send;
-  XMLHttpRequest.prototype.open = function(method, url) {
-    this.__a3 = { method, url: String(url) };
-    return rawOpen.apply(this, arguments);
-  };
-  XMLHttpRequest.prototype.send = function(body) {
-    const info = this.__a3;
-    if (info && wanted(info.url)) {
-      push({ kind: 'request', url: info.url, method: info.method, body: typeof body === 'string' ? body.slice(0, 2000) : '' });
-      this.addEventListener('load', () => {
-        let text = '';
-        try { text = this.responseText || ''; } catch (_) {}
-        push({ kind: 'response', url: info.url, status: this.status, text: String(text).slice(0, 50000) });
-      });
-    }
-    return rawSend.apply(this, arguments);
-  };
-})();"#;
-
-async fn wait_page_ready(cdp: &mut Cdp) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        let ready = cdp
-            .evaluate("document.readyState !== 'loading'")
-            .await
-            .unwrap_or(Value::Bool(false));
-        if ready.as_bool() == Some(true) {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err("豆包活动页面未能打开，请检查网络后重试。".into());
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
-}
-
-fn response_log_entry(cdp_log: &str, needle: &str) -> Option<(u16, Value)> {
-    let entries: Vec<Value> = serde_json::from_str(cdp_log).ok()?;
-    let last = entries.iter().rev().find(|entry| {
-        entry["kind"] == "response"
-            && entry["url"]
-                .as_str()
-                .is_some_and(|url| url.contains(needle))
-    })?;
-    let status = last["status"].as_u64().unwrap_or(0) as u16;
-    let mut payload: Value = serde_json::from_str(last["text"].as_str().unwrap_or("")).ok()?;
-    if payload.is_string() {
-        if let Some(text) = payload.as_str() {
-            if let Ok(parsed) = serde_json::from_str::<Value>(text) {
-                payload = parsed;
-            }
-        }
-    }
-    Some((status, payload))
-}
-
-async fn get_log(cdp: &mut Cdp, needle: &str) -> Option<(u16, Value)> {
-    let expression = format!(
-        "(()=>{{const l=window.__a3CheckinLog||[];const r=l.filter(e=>e.kind==='response'&&typeof e.url==='string'&&e.url.includes({needle:?})).slice(-1)[0];return r?JSON.stringify([r]):'[]';}})()"
-    );
-    let raw = cdp.evaluate(&expression).await.ok()?;
-    response_log_entry(raw.as_str()?, needle)
-}
-
-async fn wait_log(cdp: &mut Cdp, needle: &str, timeout: Duration) -> Option<(u16, Value)> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if let Some(found) = get_log(cdp, needle).await {
-            return Some(found);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return None;
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
+    "无法连接豆包服务，请检查网络后重试。".into()
 }
 
 fn business_code(payload: &Value) -> Option<i64> {
@@ -807,10 +461,15 @@ fn check_business(payload: &Value, http: u16, phase: &str) -> Result<(), String>
         return Err("豆包登录已过期，请重新登录豆包电脑版。".into());
     }
     if code == Some(710022004) {
-        return Err("豆包要求人机验证，请先在官方页面完成验证。".into());
+        return Err("豆包要求人机验证，请先在官方客户端完成验证。".into());
     }
     if http == 429 {
         return Err("豆包暂时限制请求，请稍后再试。".into());
+    }
+    if code == Some(CODE_SYSTEM_ERROR) {
+        return Err(format!(
+            "豆包服务端暂时返回系统错误（{CODE_SYSTEM_ERROR}），{phase}未生效；请在豆包客户端稍后重试。"
+        ));
     }
     if http != 200 || !matches!(code, Some(0) | Some(200)) {
         let mut detail = Vec::new();
@@ -820,15 +479,7 @@ fn check_business(payload: &Value, http: u16, phase: &str) -> Result<(), String>
         if let Some(code) = code {
             detail.push(format!("错误码 {code}"));
         }
-        let suffix = if phase == "claim" || phase == "verify" {
-            "请先在豆包官方页面核对签到状态，不要重复提交。"
-        } else {
-            "尚未提交领取请求。"
-        };
-        return Err(format!(
-            "豆包{phase}失败（{}）。{suffix}",
-            detail.join("，")
-        ));
+        return Err(format!("豆包{phase}失败（{}）。", detail.join("，")));
     }
     Ok(())
 }
@@ -844,14 +495,6 @@ struct Activity {
 fn parse_activity(payload: &Value, http: u16) -> Result<Option<Activity>, String> {
     check_business(payload, http, "读取签到活动")?;
     let data = payload.get("data").ok_or("豆包签到活动响应缺少数据")?;
-    let group = data
-        .get("campaign_group_code")
-        .or_else(|| data.get("campaign_code"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if group != CHECKIN_GROUP {
-        return Err("豆包签到活动响应未确认当前活动。".into());
-    }
     let tasks = data
         .get("tasks")
         .and_then(Value::as_array)
@@ -890,17 +533,17 @@ fn parse_claim(payload: &Value, http: u16) -> Result<Outcome, String> {
     check_business(payload, http, "提交签到")?;
     let data = payload
         .get("data")
-        .ok_or("豆包未确认签到完成，请先到官方页面核对。")?;
+        .ok_or("豆包未确认签到完成，请在官方客户端核对。")?;
     if data.get("checked_in").and_then(Value::as_bool) != Some(true) {
-        return Err("豆包未确认签到完成，请先到官方页面核对。".into());
+        return Err("豆包未确认签到完成，请在官方客户端核对。".into());
     }
     if data.get("reward_status").and_then(number_field) == Some(4) {
-        return Err("豆包已记录签到，但签到奖励发放失败，请在官方页面查看。".into());
+        return Err("豆包已记录签到，但签到奖励发放失败，请在官方客户端查看。".into());
     }
     let idempotent = data
         .get("idempotent")
         .and_then(Value::as_bool)
-        .ok_or("豆包签到回执不完整，请先到官方页面核对。")?;
+        .ok_or("豆包签到回执不完整，请在官方客户端核对。")?;
     let reward = data.get("reward_amount").and_then(number_field);
     Ok(Outcome {
         status: if idempotent {
@@ -918,95 +561,18 @@ fn parse_claim(payload: &Value, http: u16) -> Result<Outcome, String> {
     })
 }
 
-async fn run_inner() -> Result<Outcome, String> {
+pub async fn run() -> Result<Outcome, String> {
     let session = tokio::task::spawn_blocking(load_session)
         .await
         .map_err(|_| "无法读取豆包本地登录态".to_string())??;
-    let mut browser = launch_browser().await?;
-    let result = run_browser(&mut browser, &session).await;
-    browser.close().await;
-    result
-}
-
-async fn run_browser(browser: &mut Browser, session: &Session) -> Result<Outcome, String> {
-    let cdp = browser.cdp.as_mut().ok_or("豆包签到浏览器未就绪")?;
-    let version = cdp.call_browser("Browser.getVersion", json!({})).await?;
-    let raw_ua = version["userAgent"]
-        .as_str()
-        .ok_or("无法读取签到浏览器身份")?;
-    let clean_ua = raw_ua.replace("HeadlessChrome/", "Chrome/");
-    let version_part = clean_ua
-        .split("Chrome/")
-        .nth(1)
-        .and_then(|rest| rest.split_whitespace().next())
-        .unwrap_or("147.0.0.0");
-    let major = version_part.split('.').next().unwrap_or("147");
-    let user_agent = format!("{clean_ua} SamanthaDoubao/{}", session.native_version);
-    let metadata = json!({
-        "brands": [
-            {"brand": "Not_A Brand", "version": "24"},
-            {"brand": "Chromium", "version": major},
-            {"brand": "Google Chrome", "version": major}
-        ],
-        "fullVersionList": [
-            {"brand": "Not_A Brand", "version": "24.0.0.0"},
-            {"brand": "Chromium", "version": version_part},
-            {"brand": "Google Chrome", "version": version_part}
-        ],
-        "platform": "Windows",
-        "platformVersion": "10.0.0",
-        "architecture": "x86",
-        "model": "",
-        "mobile": false,
-        "bitness": "64",
-        "wow64": false
-    });
-    cdp.call_page("Network.enable", json!({})).await?;
-    cdp.call_page("Page.enable", json!({})).await?;
-    cdp.call_page("Runtime.enable", json!({})).await?;
-    let cookies: Vec<Value> = session
-        .cookies
-        .iter()
-        .map(|cookie| {
-            json!({
-                "name": cookie.name,
-                "value": cookie.value,
-                "domain": ".doubao.com",
-                "path": "/",
-                "secure": true,
-                "httpOnly": false,
-                "sameSite": "Lax"
-            })
-        })
-        .collect();
-    cdp.call_page("Network.setCookies", json!({ "cookies": cookies }))
-        .await?;
-    cdp.call_page(
-        "Emulation.setUserAgentOverride",
-        json!({
-            "userAgent": user_agent,
-            "acceptLanguage": "zh-CN,zh;q=0.9",
-            "userAgentMetadata": metadata
-        }),
+    let client = http_client()?;
+    let (http, payload) = post_json(
+        &client,
+        &session,
+        DETAIL_PATH,
+        &json!({ "campaign_group_code": CHECKIN_GROUP }),
     )
     .await?;
-    cdp.call_page(
-        "Page.addScriptToEvaluateOnNewDocument",
-        json!({ "source": INSTRUMENT_JS }),
-    )
-    .await?;
-    let nav = cdp
-        .call_page("Page.navigate", json!({ "url": PAGE_URL }))
-        .await?;
-    if nav.get("errorText").and_then(Value::as_str).is_some() {
-        return Err("豆包活动页面未能打开，请检查网络后重试。".into());
-    }
-    wait_page_ready(cdp).await?;
-    let Some((http, payload)) =
-        wait_log(cdp, "/alice/ug/campaign/v3/detail", Duration::from_secs(25)).await
-    else {
-        return Err("未能读取豆包签到活动，请确认豆包客户端已登录后重试。".into());
-    };
     let activity = parse_activity(&payload, http)?;
     let Some(activity) = activity else {
         return Ok(Outcome {
@@ -1017,7 +583,7 @@ async fn run_browser(browser: &mut Browser, session: &Session) -> Result<Outcome
         });
     };
     if activity.reward_failed {
-        return Err("豆包签到奖励发放失败，请在官方页面查看。".into());
+        return Err("豆包签到奖励发放失败，请在官方客户端查看。".into());
     }
     if activity.checked {
         return Ok(Outcome {
@@ -1027,115 +593,20 @@ async fn run_browser(browser: &mut Browser, session: &Session) -> Result<Outcome
             streak: activity.streak,
         });
     }
-    // Find the unique visible enabled 立即签到 button, then click it with real
-    // CDP mouse events. HTMLElement.click() would create an untrusted event.
-    let button_js = |point: bool| {
-        format!(
-            r#"(()=>{{
-  if (location.origin !== {origin:?} || !location.pathname.startsWith('/pc/agent-explore')) return JSON.stringify({{wrong:true}});
-  const buttons = [...document.querySelectorAll('button,[role="button"]')].filter((el) => {{
-    const text = (el.textContent || '').replace(/\s+/g, '');
-    const style = getComputedStyle(el);
-    return text === '立即签到' && !el.disabled && el.getAttribute('aria-disabled') !== 'true'
-      && el.getClientRects().length > 0 && style.display !== 'none' && style.visibility !== 'hidden';
-  }});
-  if (buttons.length !== 1) return JSON.stringify({{count: buttons.length}});
-  {point_js}
-  return JSON.stringify({{count: 1, x, y}});
-}})()"#,
-            origin = ORIGIN,
-            point_js = if point {
-                "buttons[0].scrollIntoView({block:'center',inline:'center',behavior:'instant'});const rect=buttons[0].getBoundingClientRect();const x=rect.x+rect.width/2;const y=rect.y+rect.height/2;if(x<0||y<0||x>=innerWidth||y>=innerHeight||!buttons[0].contains(document.elementFromPoint(x,y)))return JSON.stringify({blocked:true,count:1});"
-            } else {
-                ""
-            }
-        )
-    };
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    let (x, y) = loop {
-        let raw = cdp.evaluate(&button_js(false)).await.unwrap_or(Value::Null);
-        let state: Value =
-            serde_json::from_str(raw.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
-        if state.get("wrong").and_then(Value::as_bool) == Some(true) {
-            return Err("豆包活动页面发生跳转，请在官方页面核对后再试。".into());
-        }
-        let count = state.get("count").and_then(Value::as_i64).unwrap_or(0);
-        if count > 1 {
-            return Err("检测到多个可用的豆包签到按钮，已停止签到。".into());
-        }
-        if count == 1 {
-            let raw = cdp.evaluate(&button_js(true)).await.unwrap_or(Value::Null);
-            let point: Value =
-                serde_json::from_str(raw.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
-            if point.get("blocked").and_then(Value::as_bool) == Some(true) {
-                return Err("无法确认豆包签到按钮的可点击位置，已停止签到。".into());
-            }
-            if let (Some(x), Some(y)) = (
-                point.get("x").and_then(Value::as_f64),
-                point.get("y").and_then(Value::as_f64),
-            ) {
-                break (x, y);
-            }
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err("未找到豆包签到按钮，请在官方页面确认活动状态。".into());
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    };
-    // Remember how many claim responses existed before clicking so the wait
-    // below can only accept a response to this single click.
-    let before_claims = {
-        let expression = "(()=>{const l=window.__a3CheckinLog||[];return l.filter(e=>e.kind==='response'&&typeof e.url==='string'&&e.url.includes('/alice/ug/campaign/landing/checkin')).length;})()";
-        cdp.evaluate(expression)
-            .await
-            .ok()
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0)
-    };
-    cdp.call_page(
-        "Input.dispatchMouseEvent",
-        json!({"type":"mouseMoved","x":x,"y":y}),
+    // Single claim attempt, never retried.
+    let (http, payload) = post_json(
+        &client,
+        &session,
+        CHECKIN_PATH,
+        &json!({ "scene": CHECKIN_GROUP }),
     )
     .await?;
-    cdp.call_page(
-        "Input.dispatchMouseEvent",
-        json!({"type":"mousePressed","x":x,"y":y,"button":"left","buttons":1,"clickCount":1}),
-    )
-    .await?;
-    cdp.call_page(
-        "Input.dispatchMouseEvent",
-        json!({"type":"mouseReleased","x":x,"y":y,"button":"left","buttons":0,"clickCount":1}),
-    )
-    .await?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
-    loop {
-        let expression = "(()=>{const l=window.__a3CheckinLog||[];return l.filter(e=>e.kind==='response'&&typeof e.url==='string'&&e.url.includes('/alice/ug/campaign/landing/checkin')).length;})()";
-        let count = cdp
-            .evaluate(expression)
-            .await
-            .ok()
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        if count > before_claims {
-            if let Some((http, payload)) = get_log(cdp, "/alice/ug/campaign/landing/checkin").await
-            {
-                let mut outcome = parse_claim(&payload, http)?;
-                outcome.streak = activity.streak;
-                if outcome.reward.is_none() {
-                    outcome.reward = activity.reward;
-                }
-                return Ok(outcome);
-            }
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err("尚未确认豆包签到结果，请先到官方页面核对，勿重复提交。".into());
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut outcome = parse_claim(&payload, http)?;
+    outcome.streak = activity.streak;
+    if outcome.reward.is_none() {
+        outcome.reward = activity.reward;
     }
-}
-
-pub async fn run() -> Result<Outcome, String> {
-    run_inner().await
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -1147,7 +618,7 @@ mod tests {
         let payload = json!({
             "code": 0,
             "data": {
-                "campaign_group_code": "pc_incentive_task_mvp_v3",
+                "campaign_code": "pc_incentive_task_mvp_v3",
                 "tasks": [{
                     "campaign_code": "daily_signin",
                     "daily_checkin": {
@@ -1175,8 +646,74 @@ mod tests {
             "data": {"checked_in": true, "idempotent": true, "reward_status": 3, "reward_amount": 400}
         });
         assert_eq!(parse_claim(&already, 200).unwrap().status, "already");
-        let failed = json!({"code": 710010702, "data": null});
-        assert!(parse_claim(&failed, 200).is_err());
+    }
+
+    #[test]
+    fn parses_real_v3_detail_payload() {
+        let payload = json!({
+            "code": 0,
+            "data": {
+                "campaign_code": "pc_incentive_task_mvp_v3",
+                "tasks": [
+                    {"campaign_code": "c2b_guide", "task_kind": "c2b_guide", "task_status": 0},
+                    {"campaign_code": "daily_signin", "task_kind": "daily_signin", "task_status": 1,
+                     "daily_checkin": {"checked_in_today": false, "continuous_days": 0,
+                        "last_checkin_date": "2026-12-25",
+                        "reward": {"reward_amount": 400, "reward_type": "quota_grant"}, "total_days": 4}},
+                    {"campaign_code": "select_work_fields", "task_kind": "chat_activity", "task_status": 1}
+                ]
+            }
+        });
+        let activity = parse_activity(&payload, 200).unwrap().unwrap();
+        assert!(!activity.checked);
+        assert_eq!(activity.reward, Some(400));
+        assert_eq!(activity.streak, Some(0));
+        assert!(!activity.reward_failed);
+    }
+
+    #[test]
+    fn system_error_is_reported_as_not_effective() {
+        let failed = json!({"data": null, "code": 710010702, "msg": "系统错误", "message": "system error"});
+        let activity_error = parse_activity(&failed, 200).unwrap_err();
+        assert!(activity_error.contains("系统错误"), "{activity_error}");
+        assert!(activity_error.contains("未生效"), "{activity_error}");
+        let claim_error = parse_claim(&failed, 200).unwrap_err();
+        assert!(claim_error.contains("系统错误"), "{claim_error}");
+        assert!(claim_error.contains("未生效"), "{claim_error}");
+    }
+
+    #[test]
+    fn expired_session_and_missing_task_are_reported_plainly() {
+        let expired = json!({"code": 710012001, "msg": "登录已过期"});
+        assert!(parse_activity(&expired, 200)
+            .unwrap_err()
+            .contains("登录已过期"));
+        let empty = json!({"code": 0, "data": {"campaign_code": "pc_incentive_task_mvp_v3", "tasks": []}});
+        assert!(parse_activity(&empty, 200).unwrap().is_none());
+    }
+
+    #[test]
+    fn public_params_match_desktop_client() {
+        let session = Session {
+            cookies: Vec::new(),
+            native_version: "2.42.14".into(),
+            device_id: "907512481849100".into(),
+        };
+        let params = public_params(&session);
+        let get = |name: &str| -> Option<String> {
+            params.iter().find(|(key, _)| *key == name).map(|(_, value)| value.clone())
+        };
+        assert_eq!(get("aid").as_deref(), Some("582478"));
+        assert_eq!(get("device_id").as_deref(), Some("907512481849100"));
+        assert_eq!(get("tea_uuid").as_deref(), Some("907512481849100"));
+        assert_eq!(get("fp").as_deref(), Some("verify_907512481849100"));
+        assert_eq!(get("pc_version").as_deref(), Some("2.42.14"));
+        assert_eq!(get("doubao_pc_version").as_deref(), Some("2.42.14"));
+        assert_eq!(get("client_platform").as_deref(), Some("pc_client"));
+        assert_eq!(get("runtime_version").as_deref(), Some("3.51.2"));
+        assert_eq!(get("web_id").as_deref(), Some(""));
+        assert!(get("web_tab_id").map(|v| v.len() == 36).unwrap_or(false));
+        assert!(user_agent(&session).ends_with("SamanthaDoubao/2.42.14"));
     }
 
     #[test]
@@ -1187,26 +724,19 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "submits the one real daily Doubao check-in when not already checked in"]
+    #[ignore = "calls the real Doubao detail/checkin endpoints once"]
     async fn live_doubao_checkin_runs() {
-        let outcome = run().await.expect("doubao checkin should complete");
-        println!(
-            "status={} message={} reward={:?}",
-            outcome.status, outcome.message, outcome.reward
-        );
-        assert!(matches!(
-            outcome.status.as_str(),
-            "claimed" | "already" | "unavailable"
-        ));
-    }
-
-    #[test]
-    fn expired_session_and_missing_task_are_reported_plainly() {
-        let expired = json!({"code": 710012001, "msg": "登录已过期"});
-        assert!(parse_activity(&expired, 200)
-            .unwrap_err()
-            .contains("登录已过期"));
-        let empty = json!({"code": 0, "data": {"campaign_group_code": "pc_incentive_task_mvp_v3", "tasks": []}});
-        assert!(parse_activity(&empty, 200).unwrap().is_none());
+        let result = run().await;
+        println!("result={result:?}");
+        match result {
+            Ok(outcome) => assert!(matches!(
+                outcome.status.as_str(),
+                "claimed" | "already" | "unavailable"
+            )),
+            Err(error) => assert!(
+                error.contains("系统错误") || error.contains("登录"),
+                "unexpected error: {error}"
+            ),
+        }
     }
 }

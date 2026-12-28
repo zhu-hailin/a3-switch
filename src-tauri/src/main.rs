@@ -3,8 +3,11 @@
 
 mod account_pool;
 mod checkin;
+#[allow(dead_code)]
 mod doubao_checkin;
+mod trae_checkin;
 mod update;
+mod virtual_device;
 
 use std::collections::{HashMap, HashSet};
 #[cfg(windows)]
@@ -49,6 +52,10 @@ pub struct AppState {
     /// Centralized check-in preferences, captured results and scheduler state.
     checkin: checkin::CheckinManager,
     workbuddy_resume_error: Mutex<Option<String>>,
+    /// Virtual device pool for multi-account Trae check-in.
+    devices: virtual_device::VirtualDeviceManager,
+    /// Serializes multi-account Trae check-in runs.
+    trae_checkin_lock: Mutex<()>,
 }
 
 const TRAE_CLOUD_USAGE_TTL: Duration = Duration::from_secs(300);
@@ -555,6 +562,13 @@ async fn trae_cloud_switch(
 }
 
 #[tauri::command]
+async fn trae_cloud_renew(
+    state: State<'_, AppState>,
+) -> Result<relay::auth::TraeCloudRenewReport, String> {
+    Ok(state.store.renew_cloud_all().await)
+}
+
+#[tauri::command]
 async fn trae_cloud_remove(
     state: State<'_, AppState>,
     uid: String,
@@ -977,6 +991,76 @@ async fn workbuddy_cloud_set_auto_renew(
 }
 
 #[tauri::command]
+async fn workbuddy_cloud_checkin(
+    state: State<'_, AppState>,
+    uid: String,
+) -> Result<relay::workbuddy::CloudCheckinResult, String> {
+    let result = state
+        .workbuddy
+        .cloud_checkin_one(&uid)
+        .await
+        .map_err(|e| e.to_string())?;
+    // Mirror the outcome into the "账号签到" overview so the row reflects it.
+    let accounts = state.workbuddy.cloud_accounts().await.ok();
+    let nickname = accounts
+        .as_ref()
+        .and_then(|view| view.accounts.iter().find(|a| a.uid == uid))
+        .map(|a| a.nickname.clone())
+        .unwrap_or_else(|| "WorkBuddy 账号".into());
+    let row = match (&result.outcome, &result.error) {
+        (Some(outcome), _) if outcome.already => checkin::CheckinAccountRow {
+            uid: result.uid.clone(),
+            nickname,
+            status: "already".into(),
+            reward: (outcome.credit > 0).then_some(outcome.credit),
+            streak: (outcome.streak_days > 0).then_some(outcome.streak_days),
+            message: if outcome.credit > 0 {
+                format!("今日已签到 +{}", outcome.credit)
+            } else {
+                "今日已签到".into()
+            },
+        },
+        (Some(outcome), _) => checkin::CheckinAccountRow {
+            uid: result.uid.clone(),
+            nickname,
+            status: "claimed".into(),
+            reward: Some(outcome.credit),
+            streak: (outcome.streak_days > 0).then_some(outcome.streak_days),
+            message: "签到成功".into(),
+        },
+        (None, Some(error)) => checkin::CheckinAccountRow {
+            uid: result.uid.clone(),
+            nickname,
+            status: "error".into(),
+            reward: None,
+            streak: None,
+            message: error.clone(),
+        },
+        _ => checkin::CheckinAccountRow {
+            uid: result.uid.clone(),
+            nickname,
+            status: "unavailable".into(),
+            reward: None,
+            streak: None,
+            message: "未返回结果".into(),
+        },
+    };
+    let _ = state
+        .checkin
+        .merge_account_rows("workbuddy", vec![row], true)
+        .await;
+    if let (Some(outcome), Some(active_uid)) = (
+        result.outcome.as_ref(),
+        accounts.as_ref().and_then(|view| view.active_uid.as_ref()),
+    ) {
+        if active_uid == &result.uid {
+            let _ = remember_checkin(state.inner(), Local::now(), outcome).await;
+        }
+    }
+    Ok(result)
+}
+
+#[tauri::command]
 async fn workbuddy_cloud_usages(
     state: State<'_, AppState>,
     force: Option<bool>,
@@ -1379,6 +1463,7 @@ pub fn run() {
             let legacy_auto =
                 tauri::async_runtime::block_on(workbuddy.cloud_auto_checkin_enabled());
             let checkin = checkin::CheckinManager::load(&config_dir, legacy_auto);
+            let devices = virtual_device::VirtualDeviceManager::load(&config_dir);
             app.manage(AppState {
                 config,
                 activity: relay::activity::Activity::with_dir(&config_dir),
@@ -1392,6 +1477,8 @@ pub fn run() {
                 workbuddy_auto_attempt: Mutex::new(None),
                 checkin,
                 workbuddy_resume_error: Mutex::new(None),
+                devices,
+                trae_checkin_lock: Mutex::new(()),
             });
             // Dedicated scheduler: startup detection plus a tick aligned to
             // every local midnight (and 60-second fallback for sleep/clock jumps).
@@ -1482,6 +1569,18 @@ pub fn run() {
             checkin::checkin_overview,
             checkin::checkin_set_auto,
             checkin::checkin_run,
+            trae_checkin::virtual_devices_overview,
+            trae_checkin::virtual_devices_create_spare,
+            trae_checkin::virtual_devices_bind,
+            trae_checkin::virtual_devices_rename,
+            trae_checkin::virtual_devices_disable,
+            trae_checkin::virtual_devices_enable,
+            trae_checkin::virtual_devices_archive,
+            trae_checkin::virtual_devices_restore,
+            trae_checkin::virtual_devices_assign_all,
+            trae_checkin::virtual_devices_events,
+            trae_checkin::trae_checkin_run,
+            trae_checkin::trae_checkin_accounts,
             update::check_update,
             update::download_update,
             update::install_update,
@@ -1504,6 +1603,7 @@ pub fn run() {
             trae_cloud_poll_add,
             trae_cloud_cancel_add,
             trae_cloud_switch,
+            trae_cloud_renew,
             trae_cloud_remove,
             trae_cloud_rename,
             trae_cloud_usages,
@@ -1525,6 +1625,7 @@ pub fn run() {
             workbuddy_cloud_rename,
             workbuddy_cloud_set_auto_renew,
             workbuddy_cloud_usages,
+            workbuddy_cloud_checkin,
             workbuddy_cloud_renew,
             workbuddy_models,
             workbuddy_set_auth,

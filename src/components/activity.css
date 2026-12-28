@@ -47,6 +47,11 @@
 .traffic-details code { overflow-wrap: anywhere; color: var(--ink); }
 .traffic-count { margin-left: auto; }
 .traffic-details p { margin: 6px 0 0; color: var(--danger, #c45743); }
+.traffic-queue {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--pixel-spark);
+}
 .provider-traffic {
   min-width: 0;
   min-height: 54px;

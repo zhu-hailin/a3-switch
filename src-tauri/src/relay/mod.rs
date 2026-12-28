@@ -11,6 +11,7 @@ pub mod gateway;
 pub mod history;
 pub mod log;
 pub mod pool;
+pub mod queue;
 pub mod server;
 pub mod trajectory;
 mod wb_session;

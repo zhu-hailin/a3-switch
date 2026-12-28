@@ -66,10 +66,15 @@ function useActivity(provider: string) {
   const requests = feed?.requests;
   const active = requests?.filter((r) => r.provider === provider) ?? [];
   const output = active.filter((r) => r.streaming).length;
+  const queued = active.filter((r) => r.queue_since_ms != null);
   const phase = output ? "output" : active.length ? "waiting" : "idle";
   const label = output
     ? (output === active.length ? "正在输出" : `输出 ${output} · 等待 ${active.length - output}`)
-    : "等待响应";
+    : queued.length
+      ? (queued.length === 1 && queued[0].queue_position != null
+        ? `上游排队中（第 ${queued[0].queue_position} 位）`
+        : "上游排队中")
+      : "等待响应";
   return { active, phase, label, offline: !feed, stats: feed?.stats[provider] };
 }
 
@@ -131,6 +136,9 @@ function TrafficDetails({ request, live, stats, provider }: {
   const ms = live ? Math.max(request.elapsed, now - request.started) : request.elapsed;
   const rate = ms >= 500 && request.tokens ? (request.tokens * 1000 / ms).toFixed(1) : null;
   const approx = request.estimated ? "≈" : "";
+  const queueMs = live && request.queue_since_ms != null
+    ? Math.max(0, now - request.started - request.queue_since_ms)
+    : null;
   return (
     <div className="traffic-details">
       <div>
@@ -146,6 +154,14 @@ function TrafficDetails({ request, live, stats, provider }: {
         {rate && <span title="含等待时间的平均速度">{approx}{rate} Token/s</span>}
         <span className="traffic-count" title="本次运行期间已结束的对话请求">成功 {stats?.success ?? 0} · 失败 {stats?.failed ?? 0}</span>
       </div>
+      {queueMs != null && (
+        <div className="traffic-queue">
+          <span>
+            上游排队中{request.queue_position != null ? ` · 当前第 ${request.queue_position} 位` : ""}
+            {` · 已等待 ${(queueMs / 1000).toFixed(1)} s`}（上游负载排队，出队后继续生成）
+          </span>
+        </div>
+      )}
       {stats?.error && <p>最近错误 · {stats.error}</p>}
     </div>
   );
@@ -157,7 +173,7 @@ export function ProviderActivity({ onDetails, provider, enabled, running, connec
     : !enabled ? "供应商已停用" : unavailable || (connected === false ? "账号未接入" : "当前空闲");
   const names = new Set(active.map((r) => r.model));
   const effort = active[0]?.effort;
-  const current = active.find(r => r.streaming) ?? active[0] ?? stats?.last;
+  const current = active.find(r => r.streaming) ?? active.find(r => r.queue_since_ms != null) ?? active[0] ?? stats?.last;
   return (
     <div className="provider-traffic" data-provider={provider} data-phase={phase} role="status">
       <div className="traffic-head">

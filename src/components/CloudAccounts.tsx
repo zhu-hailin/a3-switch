@@ -11,7 +11,11 @@ import {
   traeCloudPrepareAdd,
   traeCloudRemove,
   traeCloudRename,
+  traeCloudRenew,
   traeCloudSwitch,
+  type TraeCloudRenewResult,
+  virtualDevicesOverview,
+  type DevicesOverview,
   workbuddyCloudAccounts,
   workbuddyCloudLogin,
   workbuddyCloudRemove,
@@ -36,6 +40,8 @@ import { quotaSortValue } from "../quota";
 import { ProviderMark } from "./icons";
 import { ProviderTabs, useStoredTab } from "./ProviderTabs";
 import { QuotaMeter } from "./QuotaMeter";
+import { DeviceInfoDialog, NewDeviceDialog } from "./DeviceDialogs";
+import { PlatformGlyph, platformLabel } from "./PlatformGlyph";
 
 import { useAccountSwitches } from "./ProviderActivity";
 
@@ -295,9 +301,16 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
   const [traeUsageLoading, setTraeUsageLoading] = useState(true);
   const [traeBusy, setTraeBusy] = useState<string | null>(null);
   const [traeError, setTraeError] = useState<string | null>(null);
+  const [traeRenews, setTraeRenews] = useState<Record<string, TraeCloudRenewResult>>({});
   const [traeEditingUid, setTraeEditingUid] = useState<string | null>(null);
   const [traeDraftName, setTraeDraftName] = useState("");
   const [traeAddBackup, setTraeAddBackup] = useState<string | null>(null);
+  /** Virtual device pool, used to show each Trae account's device. */
+  const [pool, setPool] = useState<DevicesOverview | null>(null);
+  /** Account waiting for its first virtual device (e.g. just added). */
+  const [assignFor, setAssignFor] = useState<TraeCloudAccount | null>(null);
+  /** Device whose info dialog is open. */
+  const [infoId, setInfoId] = useState<string | null>(null);
   const traeAddRun = useRef(0);
   const usageRevision = useRef(0);
   const traeUsageRevision = useRef(0);
@@ -371,17 +384,28 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
     }
   }, []);
 
+  const loadPool = useCallback(async () => {
+    if (!inTauri()) return;
+    try {
+      const next = await virtualDevicesOverview();
+      if (alive.current) setPool(next);
+    } catch {
+      // The account list still works when the device pool cannot be read.
+    }
+  }, []);
+
   useEffect(() => {
     alive.current = true;
     void load();
     void loadTrae();
     void loadUsages();
     void loadTraeUsages();
+    void loadPool();
     return () => {
       alive.current = false;
       if (inTauri()) void traeCloudCancelAdd().catch(() => undefined);
     };
-  }, [load, loadTrae, loadUsages, loadTraeUsages]);
+  }, [load, loadTrae, loadUsages, loadTraeUsages, loadPool]);
 
   // Read only the local vault while this page is open; no upstream calls.
   useEffect(() => {
@@ -540,6 +564,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
       const next = await traeCloudImport();
       if (alive.current) setTraeData(next);
       void loadTraeUsages(true);
+      void loadPool();
       await onTraeChanged();
     } catch (cause) {
       if (alive.current) setTraeError(reason(cause));
@@ -596,6 +621,20 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
           setTraeData(poll.accounts);
           setTraeAddBackup(null);
           void loadTraeUsages(true);
+          const added = poll.accounts.accounts.find(
+            (account) => !(traeData?.accounts.some((old) => old.uid === account.uid)),
+          );
+          if (added) {
+            // Load the fresh pool first so the assignment dialog offers the
+            // real list of spare devices (or falls straight into "new").
+            try {
+              const latest = await virtualDevicesOverview();
+              if (alive.current) setPool(latest);
+            } catch {
+              // The dialog still works with an empty list: it offers "new".
+            }
+            if (alive.current) setAssignFor(added);
+          }
           if (poll.activeChanged) await onTraeChanged();
           return;
         }
@@ -616,6 +655,25 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
         setTraeBusy(null);
         setTraeAddBackup(null);
       }
+    }
+  };
+
+  const renewTraeAll = async () => {
+    if (!inTauri() || traeBusy !== null || !traeData?.accounts.length) return;
+    setTraeBusy("renew-all");
+    setTraeError(null);
+    setTraeRenews({});
+    try {
+      const report = await traeCloudRenew();
+      if (!alive.current) return;
+      setTraeRenews(Object.fromEntries(report.results.map((item) => [item.uid, item])));
+      await loadTrae(false);
+      void loadTraeUsages(true);
+      await onTraeChanged();
+    } catch (cause) {
+      if (alive.current) setTraeError(reason(cause));
+    } finally {
+      if (alive.current) setTraeBusy(null);
     }
   };
 
@@ -937,6 +995,15 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
           <div className="section-actions">
             <button
               type="button"
+              className="button"
+              title="立即为账号池中的账号手动续签登录令牌（正在运行 Trae 托管登录的账号需先退出 Trae）"
+              disabled={!inTauri() || traeLoading || traeBusy !== null || busy !== null || !traeData?.accounts.length}
+              onClick={() => void renewTraeAll()}
+            >
+              {traeBusy === "renew-all" ? "续签中…" : "手动续签"}
+            </button>
+            <button
+              type="button"
               className="button button-primary"
               title="备份并清空 Trae 登录状态后在 Trae 中登录新账号；已保存的账号不会失效，当前使用账号不变"
               disabled={!inTauri() || traeLoading || traeBusy !== null || busy !== null}
@@ -982,6 +1049,10 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
           <div className="cloud-account-list">
             {sortedTraeAccounts.map((account) => {
               const avatar = avatarLabel(account);
+              const device = pool?.devices.find(
+                (d) => d.state !== "archived" && d.boundUid === account.uid,
+              );
+              const deviceUsable = device?.state === "active";
               return (
                 <div
                   key={account.uid}
@@ -1051,7 +1122,45 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
                       <span title={account.uid}>UID {maskUid(account.uid)}</span>
                       <span>{formatExpiry(account.expiresAt)}</span>
                       <span>{account.refreshable ? "临近过期自动续期" : "自动续期不可用"}</span>
+                      {traeRenews[account.uid] && (
+                        <span className={traeRenews[account.uid].error ? "cloud-checkin is-bad" : "cloud-checkin"}>
+                          {traeRenews[account.uid].error ?? `已续签 · ${formatExpiry(traeRenews[account.uid].expiresAt)}`}
+                        </span>
+                      )}
                       <LimitBadges limits={account.limits} />
+                    </div>
+                    <div className="cloud-account-device">
+                      {device ? (
+                        <>
+                          <span className="cloud-device-pill" title={`设备标识 ${device.deviceId}`}>
+                            <PlatformGlyph platform={device.profile.deviceType} size={13} />
+                            <span className="cloud-device-pill-name">{device.name}</span>
+                            <span className="cloud-device-pill-os">{platformLabel(device.profile.deviceType)}</span>
+                          </span>
+                          {!deviceUsable && <span className="cloud-device-warn">已停用 · 暂不可签到</span>}
+                          <button
+                            type="button"
+                            className="button button-quiet cloud-device-info"
+                            title="查询这台虚拟设备的信息"
+                            aria-label={`查看 ${device.name} 的设备信息`}
+                            onClick={() => setInfoId(device.id)}
+                          >
+                            设备信息
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <span className="cloud-device-warn">未分配虚拟设备 · 无法签到</span>
+                          <button
+                            type="button"
+                            className="button button-quiet cloud-device-assign"
+                            disabled={traeBusy !== null || busy !== null || !inTauri()}
+                            onClick={() => setAssignFor(account)}
+                          >
+                            分配虚拟设备
+                          </button>
+                        </>
+                      )}
                     </div>
                     <div className="cloud-account-quota">
                       <span className="cloud-quota-label">剩余额度</span>
@@ -1088,6 +1197,27 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
           </div>
         )}
       </section>
+
+      {assignFor && (
+        <NewDeviceDialog
+          uid={assignFor.uid}
+          nickname={assignFor.nickname}
+          devices={pool?.devices}
+          onClose={() => setAssignFor(null)}
+          onDone={(next) => {
+            setPool(next);
+            setAssignFor(null);
+          }}
+        />
+      )}
+      {infoId && (
+        <DeviceInfoDialog
+          deviceId={infoId}
+          initial={pool?.devices.find((d) => d.id === infoId) ?? null}
+          onClose={() => setInfoId(null)}
+          onUpdated={(next) => alive.current && setPool(next)}
+        />
+      )}
     </div>
   );
 }

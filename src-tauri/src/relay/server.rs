@@ -326,8 +326,10 @@ pub fn router(state: RelayState) -> Router {
             .route(
                 &format!("{path}/messages/count_tokens"),
                 post(count_tokens_handler),
-            );
+            )
+            .route(&format!("{path}/queue/status"), get(queue_status_handler));
     }
+    router = router.route("/queue/status", get(queue_status_handler));
     // The limit must be layered *after* every route: axum only wraps routes
     // that already exist at the call, so layering first leaves the handlers on
     // the 2 MiB default. A long turn with big tool results then fails with 413
@@ -598,6 +600,12 @@ async fn route_chat<'a>(
     }
     let client_model = requested.to_owned();
     body["model"] = Value::String(model);
+    let stripped_queue_lines = super::queue::strip_queue_lines_from_messages(&mut body);
+    if stripped_queue_lines > 0 {
+        super::log::write(&format!(
+            "trae stripped {stripped_queue_lines} A3 queue notice lines from history"
+        ));
+    }
     let workbuddy = if hint == Some("workbuddy") {
         Some(state.workbuddy().await?)
     } else {
@@ -629,25 +637,19 @@ async fn route_chat<'a>(
     if let Some(error) = blocked {
         return Err(error);
     }
-    let agent = headers
-        .get("user-agent")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let source = if agent.contains("harness") || agent.contains("dsh-desktop") {
-        "Harness"
-    } else if agent.contains("claude-code") {
-        "Claude Code"
-    } else if agent.contains("cherry-studio") {
-        "Cherry Studio"
-    } else if uri.path().ends_with("/messages") {
-        "Messages 客户端"
-    } else {
-        "OpenAI 兼容客户端"
-    };
+    let source = request_source(&uri, &headers);
     let mut activity = state
         .activity
         .start(provider, body["model"].as_str().unwrap(), source);
+    if source == "模型测速" {
+        activity.set_cancel_reason("测速超时或已停止");
+    }
+    let queue_text_off = headers
+        .get("x-a3-queue-text")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        .unwrap_or(false);
+    activity.set_queue_text_enabled(!queue_text_off);
     activity.trace.request(
         &body,
         bytes,
@@ -667,6 +669,45 @@ async fn route_chat<'a>(
         activity,
         effort,
     })
+}
+
+fn request_source(uri: &Uri, headers: &HeaderMap) -> &'static str {
+    let agent = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if agent.contains("a3switch-probe") {
+        "模型测速"
+    } else if agent.contains("harness") || agent.contains("dsh-desktop") {
+        "Harness"
+    } else if agent.contains("claude-code") {
+        "Claude Code"
+    } else if agent.contains("cherry-studio") {
+        "Cherry Studio"
+    } else if uri.path().ends_with("/messages") {
+        "Messages 客户端"
+    } else {
+        "OpenAI 兼容客户端"
+    }
+}
+
+/// Local queue status feed for host bridges (status line scripts, plugins).
+/// Carries only model names and queue positions/timing, never prompts or keys.
+async fn queue_status_handler(State(state): State<RelayState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state.key, state.managed_keys.as_deref()).await {
+        return ApiError::unauthorized().into_response();
+    }
+    let queues = state.activity.queues.snapshot();
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        axum::Json(json!({
+            "version": 1,
+            "now": chrono::Utc::now().timestamp_millis(),
+            "queues": queues,
+        })),
+    )
+        .into_response()
 }
 
 async fn models_handler(State(state): State<RelayState>, headers: HeaderMap) -> Response {
@@ -963,6 +1004,10 @@ async fn collect_stream(
     let mut upstream_error: Option<String> = None;
     let mut saw_done = false;
     while let Some(ev) = events.next().await {
+        if let Some(queue) = gateway::queue_event(&ev.event, &ev.data) {
+            on_event(StreamEvent::Queue(queue))?;
+            continue;
+        }
         match ev.event.as_str() {
             "output" => {
                 if let Some(piece) = ev.data.get("response").and_then(|v| v.as_str()) {
@@ -1362,10 +1407,15 @@ enum StreamEvent {
     Text(String),
     Reasoning(String),
     ToolCalls(Vec<ToolFragment>),
+    Queue(gateway::QueueEvent),
 }
 
 impl StreamEvent {
     fn record(&self, activity: &mut Pending) {
+        if let Self::Queue(event) = self {
+            let _ = activity.queue(*event);
+            return;
+        }
         match self {
             Self::Text(text) => activity.trace.text(text),
             Self::Reasoning(_) => activity.trace.thought(),
@@ -1374,6 +1424,7 @@ impl StreamEvent {
                     activity.trace.tool(part);
                 }
             }
+            Self::Queue(_) => unreachable!(),
         }
         activity.progress(self.units());
     }
@@ -1391,6 +1442,7 @@ impl StreamEvent {
                 .iter()
                 .map(|p| count(&p.name) + count(&p.arguments))
                 .sum(),
+            Self::Queue(_) => 0,
         }
     }
 }
@@ -1460,6 +1512,7 @@ async fn collect_v5(
                     result.tool_parts.extend(parts.clone());
                     Ok(Some(StreamEvent::ToolCalls(parts)))
                 }
+                agent_v5::V5StreamEvent::Queue(queue) => Ok(Some(StreamEvent::Queue(queue))),
                 agent_v5::V5StreamEvent::Settlement(Some(billed)) => {
                     result.apply_native_settlement(&billed);
                     Ok(None)
@@ -2136,17 +2189,47 @@ async fn openai_handler(
         spawn_sse(tx.clone(), async move {
             let mut result = StreamResult::new();
             let mut sent_role = false;
+            let send_notice_delta = |key: &str, line: String, sent_role: &mut bool| {
+                let mut delta = json!({});
+                delta[key] = json!(line);
+                if !*sent_role {
+                    delta["role"] = json!("assistant");
+                    *sent_role = true;
+                }
+                let payload = chunk(&model_owned, &request_id_stream, delta, None, None);
+                let _ = tx.send(Ok(sse_bytes(&payload)));
+            };
             let forward = |event: StreamEvent,
                            sent_role: &mut bool,
                            activity: &mut Pending|
              -> Result<(), ApiError> {
+                if let StreamEvent::Queue(ev) = event {
+                    let notice = activity.queue(ev);
+                    let frame = super::queue::openai_queue_frame(
+                        &request_id_stream,
+                        &model_owned,
+                        &notice.payload,
+                    );
+                    let _ = tx.send(Ok(sse_bytes(&frame)));
+                    if let Some(b) = notice.body_line {
+                        send_notice_delta("content", b, sent_role);
+                    }
+                    if let Some(t) = notice.thinking_line {
+                        send_notice_delta("reasoning_content", t, sent_role);
+                    }
+                    return Ok(());
+                }
                 event.record(activity);
+                if let Some(t) = activity.take_queue_closing() {
+                    send_notice_delta("reasoning_content", t, sent_role);
+                }
                 let mut delta = match event {
                     StreamEvent::Text(t) => json!({"content": t}),
                     StreamEvent::Reasoning(r) => json!({"reasoning_content": r}),
                     StreamEvent::ToolCalls(fragments) => json!({
                         "tool_calls": fragments.iter().map(convert::openai_tool_delta).collect::<Vec<_>>()
                     }),
+                    StreamEvent::Queue(_) => unreachable!(),
                 };
                 if !*sent_role {
                     delta["role"] = json!("assistant");
@@ -2472,6 +2555,7 @@ async fn anthropic_handler(
 
     if req.stream {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let notify_tx = tx.clone();
         spawn_sse(tx.clone(), async move {
             let mut streamer = AnthropicStreamer::new(tx);
             streamer.start(&request_id, &model_name);
@@ -2480,7 +2564,30 @@ async fn anthropic_handler(
                            streamer: &mut AnthropicStreamer,
                            activity: &mut Pending|
              -> Result<(), ApiError> {
+                if let StreamEvent::Queue(ev) = event {
+                    let notice = activity.queue(ev);
+                    let frame = anthropic_event(
+                        "ping",
+                        &super::queue::anthropic_ping_frame(&notice.payload),
+                    );
+                    let _ = notify_tx.send(Ok(frame));
+                    if let Some(b) = notice.body_line {
+                        streamer.on_event(StreamEvent::Text(b))?;
+                        streamer.close_text();
+                    }
+                    if let Some(t) = notice.thinking_line {
+                        streamer.on_event(StreamEvent::Reasoning(t))?;
+                    }
+                    if notice.payload.state == "dequeued" {
+                        streamer.close_thinking();
+                    }
+                    return Ok(());
+                }
                 event.record(activity);
+                if let Some(line) = activity.take_queue_closing() {
+                    streamer.on_event(StreamEvent::Reasoning(line))?;
+                    streamer.close_thinking();
+                }
                 streamer.on_event(event)?;
                 for (slot, id) in streamer.generated_ids.drain(..) {
                     activity.trace.generated_id(slot, &id);
@@ -2712,6 +2819,7 @@ impl AnthropicStreamer {
 
     fn on_event(&mut self, event: StreamEvent) -> Result<(), ApiError> {
         match event {
+            StreamEvent::Queue(_) => {}
             StreamEvent::Reasoning(thought) => {
                 if !forward_thinking() {
                     return Ok(());
@@ -3035,6 +3143,7 @@ async fn wb_openai_response(
                     StreamEvent::ToolCalls(fragments) => json!({
                         "tool_calls": fragments.iter().map(convert::openai_tool_delta).collect::<Vec<_>>()
                     }),
+                    StreamEvent::Queue(_) => return Ok(()),
                 };
                 if !sent_role {
                     delta["role"] = json!("assistant");
@@ -3979,6 +4088,7 @@ mod tests {
             .unwrap();
         let waiting = json!(activity.snapshot(None).await);
         assert_eq!(waiting["requests"][0]["model"], "test-model");
+        assert_eq!(waiting["requests"][0]["source"], "模型测速");
         assert_eq!(waiting["requests"][0]["streaming"], false);
         tx.send(Ok(
             b"event: output\ndata: {\"reasoning_content\":\"... \"}\n\n".to_vec(),
@@ -4571,6 +4681,221 @@ mod tests {
                 ),
             );
         }
+    }
+
+    #[tokio::test]
+    async fn raw_chat_queue_frames_reach_local_status_and_stay_out_of_text() {
+        let wire = concat!(
+            "event: queue_begin\ndata: {\"queue_id\":\"opaque\"}\n\n",
+            "event: request_wait_in_queue\ndata: {\"position\":150}\n\n",
+            "event: queue_end\ndata: {}\n\n",
+            "event: output\ndata: {\"response\":\"OK\"}\n\n",
+            "event: done\ndata: {\"finish_reason\":\"stop\"}\n\n"
+        );
+        let response = axum::http::Response::new(wire).into();
+        let activity = Activity::default();
+        let mut pending = activity.begin("trae", "kimi-k3.2-flash");
+        let mut result = StreamResult::new();
+        let mut queue_seen = 0usize;
+        collect_stream(response, &mut result, |event| {
+            if matches!(event, StreamEvent::Queue(_)) {
+                queue_seen += 1;
+            }
+            event.record(&mut pending);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(queue_seen, 3);
+        assert_eq!(result.text_parts, ["OK"]);
+        assert!(result.reasoning_parts.is_empty());
+        assert!(result.tool_parts.is_empty());
+        pending.complete(Some(2));
+        drop(pending);
+        let snap = json!(activity.snapshot(None).await);
+        assert_eq!(snap["stats"]["trae"]["success"], 1);
+        assert_eq!(snap["stats"]["trae"]["failed"], 0);
+        assert_eq!(snap["stats"]["trae"]["error"], Value::Null);
+        let id = activity.history.list("trae")[0].id;
+        let detail = activity.history.detail("trae", id).unwrap();
+        assert_eq!(detail.queue_position, None);
+        assert_eq!(detail.queue_start_position, Some(150));
+        let text: String = detail
+            .parts
+            .iter()
+            .filter(|p| p.kind == "text")
+            .map(|p| p.text.as_str())
+            .collect();
+        assert_eq!(text, "OK");
+    }
+
+    #[tokio::test]
+    async fn relay_streams_emit_in_band_queue_frames_and_expose_status_endpoint() {
+        let app = Router::new()
+            .route(
+                gateway::CATALOG_PATH,
+                post(|| async {
+                    axum::Json(json!({"config_info_list":[{
+                        "config_name":"q-model",
+                        "model_detail_list":[{"model_name":"q-model__max"}]
+                    }]}))
+                }),
+            )
+            .route(
+                gateway::CHAT_PATH,
+                post(|| async {
+                    let wire = concat!(
+                        "event: queue_begin\ndata: {\"queue_id\":\"q\"}\n\n",
+                        "event: request_wait_in_queue\ndata: {\"position\":138}\n\n",
+                        "event: queue_end\ndata: {}\n\n",
+                        "event: output\ndata: {\"reasoning_content\":\"model-thought\"}\n\n",
+                        "event: output\ndata: {\"response\":\"OK\"}\n\n",
+                        "event: done\ndata: {\"finish_reason\":\"stop\"}\n\n"
+                    );
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from(wire))
+                        .unwrap()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let base = format!("http://{addr}");
+        let gw = Arc::new(test_gateway(base));
+        let store = Arc::new(CredentialStore::test_store());
+        let state = RelayState {
+            key: Arc::new("local-test".into()),
+            activity: Activity::default(),
+            managed_keys: None,
+            catalog: Catalog::new(gw.clone(), store.clone()),
+            gateway: gw,
+            store,
+            workbuddy: Some(Arc::new(WorkBuddy::unconfigured_for_test())),
+            membership: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        };
+        let activity = state.activity.clone();
+        let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_listener.local_addr().unwrap();
+        let app = router(state);
+        let relay = tokio::spawn(async move { axum::serve(relay_listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{relay_addr}");
+
+        let anth = client
+            .post(format!("{base}/v1/messages"))
+            .header("x-api-key", "local-test")
+            .json(&json!({
+                "model": "q-model", "stream": true, "max_tokens": 64, "trae_channel": "raw",
+                "messages": [{"role":"user","content":"hi"}]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(anth.contains("event: ping"), "anth queue should use ping: {anth}");
+        assert!(anth.contains("\"a3_queue\""), "{anth}");
+        assert!(anth.contains("\"state\":\"queued\"") && anth.contains("\"state\":\"dequeued\""), "{anth}");
+        assert!(anth.contains("\"text\":\"OK\""), "model text intact: {anth}");
+
+        let openai = client
+            .post(format!("{base}/v1/chat/completions"))
+            .header("x-api-key", "local-test")
+            .json(&json!({
+                "model": "q-model", "stream": true, "trae_channel": "raw",
+                "messages": [{"role":"user","content":"hi"}]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let mut openai_model_text = String::new();
+        let mut openai_body_lines = 0usize;
+        let mut openai_think_lines = 0usize;
+        let mut saw_openai_queue = false;
+        for line in openai.lines().filter(|l| l.starts_with("data: ")) {
+            let body = line.trim_start_matches("data: ");
+            if body == "[DONE]" {
+                continue;
+            }
+            let v: Value = serde_json::from_str(body).unwrap();
+            if v["a3_queue"]["state"] == "queued" {
+                saw_openai_queue = true;
+                assert_eq!(v["choices"], json!([]));
+            }
+            for c in v["choices"].as_array().unwrap() {
+                if let Some(t) = c["delta"]["content"].as_str() {
+                    if t.starts_with("【A3Switch】") {
+                        openai_body_lines += 1;
+                    } else {
+                        openai_model_text.push_str(t);
+                    }
+                }
+                if let Some(t) = c["delta"]["reasoning_content"].as_str() {
+                    if t.contains("【A3Switch】") {
+                        openai_think_lines += 1;
+                    }
+                }
+            }
+        }
+        assert!(saw_openai_queue, "openai stream should carry a3_queue: {openai}");
+        assert_eq!(openai_body_lines, 1, "openai body shows one concise queue line: {openai}");
+        assert!(openai.contains("正在排队中，还剩"), "body text includes remaining count: {openai}");
+        assert!(openai_think_lines >= 2, "thinking carries queue detail and closing: {openai}");
+        assert_eq!(openai_model_text, "OK", "queue lines must not mix into model answer");
+        assert!(anth.contains("正在排队中，还剩"), "anth body shows remaining count: {anth}");
+        assert_eq!(
+            anth.matches(r#""type":"thinking""#).count(),
+            2,
+            "A3 queue thinking block and model thinking block must be separate: {anth}"
+        );
+        // A3's own trajectory keeps only real model output in text parts.
+        for row in activity.history.list("trae") {
+            let detail = activity.history.detail("trae", row.id).unwrap();
+            let text: String = detail
+                .parts
+                .iter()
+                .filter(|p| p.kind == "text")
+                .map(|p| p.text.as_str())
+                .collect();
+            assert_eq!(text, "OK", "local trace text stays model-only");
+        }
+
+        let status = client
+            .get(format!("{base}/v1/queue/status"))
+            .header("x-api-key", "local-test")
+            .send()
+            .await
+            .unwrap();
+        assert!(status.status().is_success());
+        let doc: Value = status.json().await.unwrap();
+        assert_eq!(doc["queues"].as_array().unwrap().len(), 0);
+        let unauth = client.get(format!("{base}/v1/queue/status")).send().await.unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        relay.abort();
+        upstream.abort();
+    }
+
+    #[test]
+    fn anthropic_streamer_does_not_forward_queue_events_to_client() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut streamer = AnthropicStreamer::new(tx);
+        streamer
+            .on_event(StreamEvent::Queue(gateway::QueueEvent::Start))
+            .unwrap();
+        streamer
+            .on_event(StreamEvent::Queue(gateway::QueueEvent::Update(Some(10))))
+            .unwrap();
+        streamer
+            .on_event(StreamEvent::Queue(gateway::QueueEvent::End))
+            .unwrap();
+        assert!(rx.try_recv().is_err(), "queue events must not emit client SSE frames");
     }
 
     #[test]

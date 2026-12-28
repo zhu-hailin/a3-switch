@@ -222,6 +222,20 @@ pub struct TraeCloudAccountsView {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TraeCloudRenewResult {
+    pub uid: String,
+    pub expires_at: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraeCloudRenewReport {
+    pub results: Vec<TraeCloudRenewResult>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TraeAddPrepared {
     pub storage_path: String,
     pub backup_path: String,
@@ -2039,6 +2053,131 @@ impl CredentialStore {
         }
     }
 
+    /// User-triggered manual renewal for every saved pool account. Unlike the
+    /// background pass this forces token exchange even when the access token is
+    /// not near expiry and ignores `retry_after` cooldowns. It never rotates
+    /// tokens behind a running Trae IDE that owns the same login.
+    pub async fn renew_cloud_all(&self) -> TraeCloudRenewReport {
+        let uids: Vec<String> = {
+            let cloud = self.cloud.lock().await;
+            cloud.accounts.iter().map(|entry| entry.uid.clone()).collect()
+        };
+        let mut results = Vec::with_capacity(uids.len());
+        for uid in uids {
+            let attempt = tokio::time::timeout(
+                Duration::from_secs(25),
+                self.renew_one_cloud_manual(&uid),
+            )
+            .await;
+            let result = match attempt {
+                Ok(Ok(expires_at)) => TraeCloudRenewResult {
+                    uid,
+                    expires_at,
+                    error: None,
+                },
+                Ok(Err(error)) => TraeCloudRenewResult {
+                    uid,
+                    expires_at: None,
+                    error: Some(error.to_string()),
+                },
+                Err(_) => TraeCloudRenewResult {
+                    uid,
+                    expires_at: None,
+                    error: Some("手动续签超时（25 秒）。".into()),
+                },
+            };
+            results.push(result);
+        }
+        TraeCloudRenewReport { results }
+    }
+
+    async fn renew_one_cloud_manual(&self, uid: &str) -> Result<Option<String>, AuthError> {
+        if self.add_flow.lock().await.is_some() {
+            return Err(AuthError::Other("正在添加账号，请完成或取消后再手动续签。".into()));
+        }
+        let _renew = self.renew_lock.lock().await;
+        if self.add_flow.lock().await.is_some() {
+            return Err(AuthError::Other("正在添加账号，请完成或取消后再手动续签。".into()));
+        }
+        self.sync_local_cloud_credential_locked().await;
+
+        let current = {
+            let cloud = self.cloud.lock().await;
+            cloud
+                .accounts
+                .iter()
+                .find(|entry| entry.uid == uid)
+                .cloned()
+        };
+        let Some(current) = current else {
+            return Err(AuthError::Other("找不到该云端账号。".into()));
+        };
+        if current.credential.refresh_token.trim().is_empty() {
+            return Err(AuthError::Refresh("缺少续期凭据（refreshToken），无法手动续签。".into()));
+        }
+
+        let local = self.read_local_login_opt();
+        if let Some(snap) = &local {
+            if credential_uid(&snap.credential) == current.uid
+                && credential_is_newer(&snap.credential, &current.credential)
+            {
+                if self.apply_local_sync(snap).await {
+                    let cloud = self.cloud.lock().await;
+                    return Ok(cloud
+                        .accounts
+                        .iter()
+                        .find(|entry| entry.uid == uid)
+                        .and_then(|entry| expires_at(&entry.credential)));
+                }
+            }
+        }
+
+        let owns_current = local
+            .as_ref()
+            .is_some_and(|snap| credential_uid(&snap.credential) == current.uid);
+        let running = self.is_trae_running_for();
+        if owns_current && running {
+            return Err(AuthError::Other(
+                "该账号正由运行中的 Trae 客户端托管登录，请先退出 Trae 客户端后再手动续签。".into(),
+            ));
+        }
+
+        match self.exchange_refresh_meta(&current.credential).await {
+            Ok(outcome) => {
+                self.commit_refreshed_locked(
+                    &current.uid,
+                    &current.credential,
+                    &outcome,
+                    local.as_ref(),
+                    owns_current,
+                    running,
+                )
+                .await;
+                let cloud = self.cloud.lock().await;
+                Ok(cloud
+                    .accounts
+                    .iter()
+                    .find(|entry| entry.uid == uid)
+                    .and_then(|entry| expires_at(&entry.credential)))
+            }
+            Err(error) => {
+                let message = error.to_string();
+                {
+                    let mut cloud = self.cloud.lock().await;
+                    if let Some(entry) = cloud
+                        .accounts
+                        .iter_mut()
+                        .find(|entry| entry.uid == uid && entry.credential.token == current.credential.token)
+                    {
+                        entry.last_error = Some(format!("手动续签失败：{message}"));
+                        let _ = self.write_cloud(&cloud);
+                    }
+                }
+                Err(AuthError::Refresh(message))
+            }
+        }
+    }
+
     /// Pull the live Trae CN login into the vault when it belongs to an existing
     /// pool account. Never adds an account and never changes `active_uid`.
     pub async fn sync_local_cloud_credential(&self) -> bool {
@@ -3373,6 +3512,149 @@ mod tests {
         assert_eq!(store.get().await.unwrap().token, "renewed-rt-due");
         let reopened = CredentialStore::with_config_dir(dir.path());
         assert_eq!(reopened.get().await.unwrap().token, "renewed-rt-due");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn manual_cloud_renew_forces_rotation_despite_fresh_tokens_and_cooldowns() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::{Arc, Mutex};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = seen.clone();
+        let app = Router::new().route(
+            "/cloudide/api/v3/trae/oauth/ExchangeToken",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let seen = seen_srv.clone();
+                async move {
+                    let refresh = body["RefreshToken"].as_str().unwrap_or("").to_string();
+                    seen.lock().unwrap().push(refresh.clone());
+                    let uid = body["UserID"].as_str().unwrap_or("u").to_string();
+                    let now = now_secs() as i64;
+                    let new_jwt = jwt_fixture(&uid, now, now + 30 * 86_400);
+                    Json(json!({"Result": {
+                        "Token": new_jwt,
+                        "RefreshToken": format!("next-{refresh}")
+                    }}))
+                }
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let now = now_secs() as i64;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLOUD_ACCOUNTS_FILE);
+        let mut cloud = TraeCloudAccountsFile::default();
+        let mut old_tokens = std::collections::HashMap::new();
+        for (uid, rt) in [("uid-fresh", "rt-fresh"), ("uid-cool", "rt-cool")] {
+            let token = jwt_fixture(uid, now - 100, now + 4 * 86_400);
+            old_tokens.insert(uid.to_string(), token.clone());
+            let c = Credential {
+                token,
+                user_id: uid.into(),
+                refresh_token: rt.into(),
+                client_id: DEFAULT_CLIENT_ID.into(),
+                exchange_host: host.clone(),
+            };
+            cloud.upsert(uid, &c, None, None);
+        }
+        // Put one account into a 1-hour cooldown with an error: background renew
+        // would skip it, manual renew must ignore the cooldown.
+        {
+            let entry = cloud.accounts.iter_mut().find(|e| e.uid == "uid-cool").unwrap();
+            entry.last_error = Some("自动续期未完成：旧错误".into());
+            entry.retry_after = Some(now + 3600);
+        }
+        cloud.active_uid = Some("uid-fresh".into());
+        wb_session::save_json(&path, &cloud, false).unwrap();
+
+        let store = test_store(dir.path(), None, false);
+        let report = store.renew_cloud_all().await;
+        assert_eq!(report.results.len(), 2);
+        for item in &report.results {
+            assert!(item.error.is_none(), "manual renew failed: {item:?}");
+            let ts = chrono::DateTime::parse_from_rfc3339(item.expires_at.as_deref().unwrap())
+                .unwrap()
+                .timestamp();
+            assert!(ts >= now + 29 * 86_400, "expected extended expiry, got {ts}");
+        }
+        let called: Vec<String> = seen.lock().unwrap().clone();
+        assert_eq!(called.len(), 2, "both accounts must exchange tokens despite fresh expiry/cooldown");
+        {
+            let c = store.cloud.lock().await;
+            for e in &c.accounts {
+                assert!(e.credential.refresh_token.starts_with("next-rt-"));
+                assert_ne!(e.credential.token, old_tokens[&e.uid]);
+                assert!(e.last_error.is_none() && e.retry_after.is_none());
+            }
+        }
+        let reopened = CredentialStore::with_config_dir(dir.path());
+        let persisted = reopened.cloud.lock().await;
+        assert_eq!(persisted.accounts.len(), 2);
+        assert!(persisted.accounts.iter().all(|e| e.credential.refresh_token.starts_with("next-rt-")));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn manual_cloud_renew_never_rotates_running_ide_login_or_empty_refresh_token() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::{Arc, Mutex};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = seen.clone();
+        let app = Router::new().route(
+            "/cloudide/api/v3/trae/oauth/ExchangeToken",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let seen = seen_srv.clone();
+                async move {
+                    let refresh = body["RefreshToken"].as_str().unwrap_or("").to_string();
+                    seen.lock().unwrap().push(refresh.clone());
+                    let now = now_secs() as i64;
+                    Json(json!({"Result": {
+                        "Token": jwt_fixture("u", now, now + 30 * 86_400),
+                        "RefreshToken": format!("rot-{refresh}")
+                    }}))
+                }
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let now = now_secs() as i64;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage.json");
+        let ide_token = jwt_fixture("uid-ide", now - 50, now + 4 * 86_400);
+        write_storage_fixture_host(&storage, "uid-ide", &ide_token, "rt-ide", &host);
+
+        let mut cloud = TraeCloudAccountsFile::default();
+        let mk = |uid: &str, rt: &str| Credential {
+            token: jwt_fixture(uid, now - 50, now + 4 * 86_400),
+            user_id: uid.into(),
+            refresh_token: rt.into(),
+            client_id: DEFAULT_CLIENT_ID.into(),
+            exchange_host: host.clone(),
+        };
+        // Local storage token matches the vault token exactly (not newer), owned by running Trae.
+        let mut ide_cred = mk("uid-ide", "rt-ide");
+        ide_cred.token = ide_token.clone();
+        cloud.upsert("uid-ide", &ide_cred, None, None);
+        cloud.upsert("uid-free", &mk("uid-free", "rt-free"), None, None);
+        cloud.upsert("uid-nort", &mk("uid-nort", ""), None, None);
+        wb_session::save_json(&dir.path().join(CLOUD_ACCOUNTS_FILE), &cloud, false).unwrap();
+
+        let store = test_store(dir.path(), Some(&storage), true);
+        let report = store.renew_cloud_all().await;
+        assert_eq!(report.results.len(), 3);
+        let by_uid = |uid: &str| report.results.iter().find(|r| r.uid == uid).unwrap();
+        assert!(by_uid("uid-ide").error.as_deref().unwrap().contains("Trae"));
+        assert!(by_uid("uid-free").error.is_none());
+        assert!(by_uid("uid-nort").error.as_deref().unwrap().contains("refreshToken"));
+
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(calls, vec!["rt-free".to_string()], "only the non-IDE-owned account may be exchanged");
+        let c = store.cloud.lock().await;
+        let ide_entry = c.accounts.iter().find(|e| e.uid == "uid-ide").unwrap();
+        assert_eq!(ide_entry.credential.token, ide_token);
+        assert_eq!(ide_entry.credential.refresh_token, "rt-ide");
         task.abort();
     }
 

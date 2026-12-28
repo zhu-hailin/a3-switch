@@ -178,7 +178,14 @@ fn message_cell(detail: &Detail) -> TrajectoryCell {
     } else if let Some(error) = error {
         preview(error, PREVIEW_CHARS)
     } else if running {
-        String::new()
+        if detail.queue_since_ms.is_some() {
+            detail.queue_position.map_or_else(
+                || "上游排队中…".to_string(),
+                |pos| format!("上游排队中 · 当前第 {pos} 位"),
+            )
+        } else {
+            String::new()
+        }
     } else if has_calls {
         "仅调用工具".to_string()
     } else {
@@ -717,5 +724,67 @@ mod tests {
         assert_eq!(older.turns.len(), 1);
         assert_eq!(older.turns[0].cells.len(), 6);
         assert!(!older.has_older);
+    }
+
+    #[test]
+    fn running_queue_notice_is_shown_and_cleared_by_model_text() {
+        use crate::relay::gateway::QueueEvent;
+        let h = History::default();
+        let mut trace = Trace::new(1, "trae", "kimi", "cc");
+        trace.request(
+            &json!({"messages":[{"role":"user","content":"hi"}]}),
+            10,
+            "kimi",
+            true,
+        );
+        trace.headers(100, std::time::Instant::now());
+        trace.queue(QueueEvent::Update(Some(150)));
+        assert_eq!(trace.row.phase, "上游排队");
+        h.publish(&trace);
+
+        let view = build(&h, "trae", None, None);
+        let cell = view.turns[0]
+            .cells
+            .iter()
+            .find(|c| c.kind == "message")
+            .expect("assistant cell");
+        assert!(cell.running);
+        assert!(!cell.is_error);
+        assert!(cell.text.contains("150") && cell.text.contains("排队"));
+
+        trace.text("OK");
+        h.publish(&trace);
+        let view = build(&h, "trae", None, None);
+        let cell = view.turns[0]
+            .cells
+            .iter()
+            .find(|c| c.kind == "message")
+            .expect("assistant cell");
+        assert_eq!(cell.text, "OK");
+        let detail = h.detail("trae", 1).unwrap();
+        assert_eq!(detail.queue_position, None);
+        assert_eq!(detail.queue_since_ms, None);
+        assert_eq!(detail.queue_start_position, Some(150));
+    }
+
+    #[test]
+    fn queue_interrupted_by_finish_restores_phase_and_closes_timer() {
+        use crate::relay::gateway::QueueEvent;
+        let mut trace = Trace::new(9, "trae", "kimi", "cc");
+        trace.queue(QueueEvent::Start);
+        trace.queue(QueueEvent::Update(Some(150)));
+        let since = trace.queue_state().0;
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        trace.queue(QueueEvent::Start);
+        assert_eq!(trace.queue_state().0, since, "repeat queue_begin must not reset timer");
+        assert!(trace.current_queue_session_ms() >= 15);
+        trace.finish(Some("测速超时或已停止"), None);
+        assert!(trace.row.done);
+        assert_eq!(trace.row.phase, "排队中断");
+        assert_ne!(trace.row.phase, "上游排队");
+        let detail = trace.detail_for_test();
+        assert!(detail.queue_ms >= 15);
+        assert_eq!(detail.queue_position, None);
+        assert_eq!(detail.queue_since_ms, None);
     }
 }

@@ -397,8 +397,11 @@ function RecordInspector({
           .map((part) => part.text)
           .join("\n")
       : "";
-    body = text || cell.text;
+    // Queue status belongs in the note/meta rows, never in the copyable
+    // assistant output body.
+    body = detail?.queue_since_ms != null ? text : text || cell.text;
     if (detail?.row.error && text) note = detail.row.error;
+    if (detail?.queue_since_ms != null) note = cell.text;
   } else if (cell.kind === "tool") {
     const callPart =
       detail && cell.part != null ? detail.parts[cell.part] : undefined;
@@ -473,6 +476,16 @@ function RecordInspector({
               <dd>
                 {cell.exact ? "" : "≈"}
                 {cell.outputTokens.toLocaleString("zh-CN")}
+              </dd>
+            </div>
+          )}
+          {cell.kind === "message" && detail && (detail.queue_since_ms != null || detail.queue_ms > 0 || detail.queue_start_position != null) && (
+            <div>
+              <dt>上游排队</dt>
+              <dd>
+                {detail.queue_since_ms != null
+                  ? `排队中${detail.queue_position != null ? `（第 ${detail.queue_position} 位）` : ""}`
+                  : `${formatDuration(detail.queue_ms)}${detail.queue_start_position != null ? `（首次第 ${detail.queue_start_position} 位）` : ""}`}
               </dd>
             </div>
           )}

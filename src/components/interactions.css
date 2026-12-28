@@ -23,7 +23,7 @@
 .ix aside { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--subtle); border-right: 1px solid var(--line); }
 .ix aside > .ix-line { padding: 13px 12px; border-bottom: 1px solid var(--line); }
 .ix select { background: var(--subtle); color: var(--secondary); max-width: 84px; cursor: pointer; }
-.ix-list, .ix article, .ix-body { overflow: auto; scrollbar-width: thin; }
+.ix-list, .ix article, .ix-body { overflow: auto; scrollbar-width: thin; scrollbar-gutter: stable; }
 .ix-list { padding: 6px; }
 .ix-list button { padding: 11px 9px; display: grid; width: 100%; text-align: left; gap: 3px; border-radius: 6px; grid-template-columns: minmax(0,1fr); }
 .ix-list button > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -49,7 +49,7 @@
 .ix summary { cursor: pointer; padding: 4px 0; }
 .ix-preview { background: var(--subtle); padding: 5px 10px 10px; border-radius: 6px; }
 .ix-preview button { margin-left: auto; }
-.ix pre { -webkit-user-select: none; user-select: none; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 230px; overflow: auto; color: var(--ink); font: 12px/1.55 var(--font-code); }
+.ix pre { -webkit-user-select: none; user-select: none; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 230px; overflow: auto; scrollbar-gutter: stable; color: var(--ink); font: 12px/1.55 var(--font-code); }
 .ix .ix-error { color: var(--error-text); }
 .ix-running { position: relative; display: flex; flex-direction: column; align-items: flex-start; margin-top: 17px; padding-top: 4px; color: var(--ix-running-ink); line-height: 22px; -webkit-user-select: none; user-select: none; }
 .ix-running-divider { position: absolute; top: 0; left: 0; right: 0; height: 1px; background: var(--line); pointer-events: none; }

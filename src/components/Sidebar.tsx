@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowLeftRight, Boxes, Cable, CalendarCheck, CircleArrowDown, Shuffle, LayoutGrid, PanelLeftClose, PanelLeftOpen, Settings, SlidersHorizontal } from "lucide-react";
+import { ArrowLeft, ArrowLeftRight, Boxes, Cable, CalendarCheck, CircleArrowDown, Fingerprint, Shuffle, LayoutGrid, PanelLeftClose, PanelLeftOpen, Settings, SlidersHorizontal } from "lucide-react";
 import type { ProviderConfig } from "../bindings";
 import { ProviderMark, providerName } from "./icons";
 import { ActivitySignal } from "./ProviderActivity";
@@ -48,13 +48,20 @@ export function Sidebar({
     return (
       <aside className="sidebar" data-collapsed={collapsed || undefined}>
         <div className="sidebar-head">
-          <button type="button" className="wordmark settings-back" aria-label="返回上一个页面" title="返回" onClick={onBack}>
-            <ArrowLeft size={20} aria-hidden="true" />
-            <span className="nav-text">设置</span>
-          </button>
+          {!collapsed && (
+            <button type="button" className="wordmark settings-back" aria-label="返回上一个页面" title="返回" onClick={onBack}>
+              <ArrowLeft size={20} aria-hidden="true" />
+              <span className="nav-text">设置</span>
+            </button>
+          )}
           {toggle}
         </div>
         <nav className="sidebar-nav settings-nav" aria-label="设置导航">
+          {collapsed && (
+            <button type="button" className="nav-item settings-back" aria-label="返回" title="返回" onClick={onBack}>
+              <ArrowLeft size={16} aria-hidden="true" />
+            </button>
+          )}
           {sections.map(({ id, label, Icon }) => (
             <button type="button" className="nav-item" key={id}
               aria-current={current === id ? "page" : undefined}
@@ -104,6 +111,14 @@ export function Sidebar({
           title={collapsed ? "账号签到" : undefined}>
           <CalendarCheck size={16} aria-hidden="true" />
           <span className="nav-text">账号签到</span>
+        </button>
+
+        <button type="button" className="nav-item" onClick={() => onSelect("devices")}
+          aria-current={current === "devices" ? "page" : undefined}
+          aria-label={collapsed ? "虚拟设备" : undefined}
+          title={collapsed ? "虚拟设备" : undefined}>
+          <Fingerprint size={16} aria-hidden="true" />
+          <span className="nav-text">虚拟设备</span>
         </button>
 
         {providers.length > 0 && (

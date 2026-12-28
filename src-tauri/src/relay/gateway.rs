@@ -55,6 +55,18 @@ pub struct GatewayConfig {
     pub native_enabled: bool,
 }
 
+/// Device identity attached to one commercial-host request. Built from a
+/// virtual device record so check-in calls present that device's id and
+/// headers instead of the host machine's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommercialDevice {
+    pub device_id: String,
+    pub brand: String,
+    pub device_type: String,
+    pub os_version: String,
+    pub app_version: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContextProfile {
     Max,
@@ -935,6 +947,22 @@ impl Gateway {
         user_id: &str,
         body: Option<Value>,
     ) -> Result<Value, GatewayError> {
+        self.commercial_post_as(path, token, user_id, body, None).await
+    }
+
+    /// Commercial host POST with an optional virtual device identity. When
+    /// `device` is `Some`, `x-device-id` and the `x-device-*` / `x-os-version`
+    /// / `x-app-version` headers come from that identity instead of the host
+    /// machine; `x-machine-id` stays the host value. `None` keeps the original
+    /// host-device behaviour used by the legacy single-account check-in.
+    pub async fn commercial_post_as(
+        &self,
+        path: &str,
+        token: &str,
+        user_id: &str,
+        body: Option<Value>,
+        device: Option<&CommercialDevice>,
+    ) -> Result<Value, GatewayError> {
         let base = CHECKIN_BASE;
         #[cfg(test)]
         let base = if self.config.base_url.starts_with("http://127.0.0.1:") {
@@ -942,6 +970,13 @@ impl Gateway {
         } else {
             base
         };
+        // `reqwest::RequestBuilder::header` appends, so the device id is set
+        // exactly once: the virtual device's when given, the host machine's
+        // otherwise. The optional device headers are only added for virtual
+        // devices so the legacy single-account call stays byte-compatible.
+        let device_id = device
+            .map(|d| d.device_id.clone())
+            .unwrap_or_else(|| self.config.device_id.clone());
         let mut request = self
             .http
             .post(format!("{base}{path}"))
@@ -950,9 +985,16 @@ impl Gateway {
             .header("Authorization", format!("Cloud-IDE-JWT {token}"))
             .header("x-uid", user_id)
             .header("x-app-id", APP_ID)
-            .header("x-device-id", self.config.device_id.clone())
+            .header("x-device-id", device_id)
             .header("x-machine-id", self.config.machine_id.clone())
             .header("x-request-id", uuid::Uuid::new_v4().to_string());
+        if let Some(device) = device {
+            request = request
+                .header("x-device-brand", device.brand.clone())
+                .header("x-device-type", device.device_type.clone())
+                .header("x-os-version", device.os_version.clone())
+                .header("x-app-version", device.app_version.clone());
+        }
         request = match body {
             Some(value) => request.json(&value),
             None => request.body(""),
@@ -991,6 +1033,60 @@ impl Gateway {
             token,
             user_id,
             Some(json!({"req_source": 1})),
+        )
+        .await
+    }
+
+    /// Daily check-in status for a token, presented under a specific device
+    /// identity (virtual device pool). Reads `checked_in` (account dimension)
+    /// and `did_checked_in` (this device was already used today by any
+    /// account).
+    pub async fn checkin_status_for(
+        &self,
+        token: &str,
+        user_id: &str,
+        device: &CommercialDevice,
+    ) -> Result<Value, GatewayError> {
+        self.commercial_post_as(
+            "/trae/api/v2/ug/checkin_credits/status",
+            token,
+            user_id,
+            Some(json!({"req_source": 1})),
+            Some(device),
+        )
+        .await
+    }
+
+    /// Claim today's check-in credits under a specific device identity.
+    pub async fn checkin_claim_for(
+        &self,
+        token: &str,
+        user_id: &str,
+        device: &CommercialDevice,
+    ) -> Result<Value, GatewayError> {
+        self.commercial_post_as(
+            "/trae/api/v2/ug/checkin_credits/claim",
+            token,
+            user_id,
+            Some(json!({"req_source": 1})),
+            Some(device),
+        )
+        .await
+    }
+
+    /// Real-time usage/credits summary for an account token (commercial host).
+    pub async fn usage_as(
+        &self,
+        token: &str,
+        user_id: &str,
+        device: &CommercialDevice,
+    ) -> Result<Value, GatewayError> {
+        self.commercial_post_as(
+            "/trae/api/v2/pay/ide_user_ent_usage",
+            token,
+            user_id,
+            Some(json!({"require_usage": true, "req_source": 1})),
+            Some(device),
         )
         .await
     }
@@ -1532,6 +1628,64 @@ impl SseEvent {
     }
 }
 
+/// Queue lifecycle notifications emitted by Trae before model generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueEvent {
+    Start,
+    Update(Option<u64>),
+    End,
+}
+
+/// Parse a Trae SSE frame into a queue notice. Raw Chat and native v5 both
+/// emit `queue_begin`, `request_wait_in_queue` (`position`) and `queue_end`.
+pub fn queue_event(event: &str, data: &Value) -> Option<QueueEvent> {
+    match event {
+        "queue_begin" => Some(QueueEvent::Start),
+        "request_wait_in_queue" => {
+            let position = data.get("position").and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64))
+                    .or_else(|| v.as_str()?.trim().parse::<u64>().ok())
+            });
+            Some(QueueEvent::Update(position))
+        }
+        "queue_end" => Some(QueueEvent::End),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod queue_event_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_queue_lifecycle_and_position_forms() {
+        assert_eq!(
+            queue_event("queue_begin", &json!({"queue_id":"opaque"})),
+            Some(QueueEvent::Start)
+        );
+        assert_eq!(
+            queue_event("request_wait_in_queue", &json!({"position":155})),
+            Some(QueueEvent::Update(Some(155)))
+        );
+        assert_eq!(
+            queue_event("request_wait_in_queue", &json!({"position":"42"})),
+            Some(QueueEvent::Update(Some(42)))
+        );
+        assert_eq!(
+            queue_event("request_wait_in_queue", &json!({"message":"queued"})),
+            Some(QueueEvent::Update(None))
+        );
+        assert_eq!(
+            queue_event("queue_end", &json!({})),
+            Some(QueueEvent::End)
+        );
+        assert_eq!(queue_event("output", &json!({"response":"ok"})), None);
+        assert_eq!(queue_event("progress_notice", &json!({"content":";Processing"})), None);
+    }
+}
+
 /// Split an SSE byte stream into (event, data) pairs.
 pub struct SseReader {
     buffer: Vec<u8>,
@@ -1741,5 +1895,123 @@ mod catalog_multiplier_tests {
         assert_eq!(MembershipInfo::trae_identity(2, None).plan, "Pro+");
         assert_eq!(MembershipInfo::trae_identity(4, None).plan, "Pro 试用");
         assert_eq!(MembershipInfo::trae_identity(100, None).plan, "Express");
+    }
+}
+
+#[cfg(test)]
+mod commercial_device_tests {
+    use super::*;
+    use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Seen {
+        calls: Arc<Mutex<Vec<(String, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)>>>,
+    }
+
+    async fn record(
+        State(seen): State<Seen>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+        seen.calls.lock().unwrap().push((
+            "path".into(),
+            get("x-uid").unwrap_or_default(),
+            get("x-device-id"),
+            get("x-device-brand"),
+            get("x-device-type"),
+            get("x-os-version"),
+            get("x-app-version"),
+        ));
+        // Every check-in request must carry exactly one x-device-id and a
+        // JSON body whose req_source is 1 (IDE).
+        assert_eq!(
+            headers.get_all("x-device-id").iter().count(),
+            1,
+            "x-device-id must not be duplicated"
+        );
+        assert_eq!(body["req_source"], json!(1));
+        Json(json!({"code":0,"data":{"enable":true,"checked_in":false,"did_checked_in":false,"credits":10,"ok":true}}))
+    }
+
+    async fn spawn() -> (String, Seen) {
+        let seen = Seen::default();
+        let app = Router::new()
+            .route("/trae/api/v2/ug/checkin_credits/status", post(record))
+            .route("/trae/api/v2/ug/checkin_credits/claim", post(record))
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, seen)
+    }
+
+    fn gateway(base: &str) -> Gateway {
+        let mut config = GatewayConfig::from_env();
+        config.base_url = base.to_string();
+        config.device_id = "9999000011112222".into();
+        Gateway::new(config)
+    }
+
+    fn virtual_device() -> CommercialDevice {
+        CommercialDevice {
+            device_id: "1234567890123456".into(),
+            brand: "Apple".into(),
+            device_type: "macos".into(),
+            os_version: "macOS 15.2".into(),
+            app_version: "default".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn commercial_post_as_presents_the_given_device_identity() {
+        let (base, seen) = spawn().await;
+        let gateway = gateway(&base);
+        let device = virtual_device();
+        let status = gateway.checkin_status_for("tok-a", "uid-a", &device).await.unwrap();
+        assert_eq!(status["data"]["checked_in"], json!(false));
+        let claim = gateway.checkin_claim_for("tok-a", "uid-a", &device).await.unwrap();
+        assert_eq!(claim["code"], json!(0));
+        let calls = seen.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        for (_, uid, device_id, brand, kind, os, app) in calls {
+            assert_eq!(uid, "uid-a");
+            assert_eq!(device_id.as_deref(), Some("1234567890123456"));
+            assert_eq!(brand.as_deref(), Some("Apple"));
+            assert_eq!(kind.as_deref(), Some("macos"));
+            assert_eq!(os.as_deref(), Some("macOS 15.2"));
+            assert_eq!(app.as_deref(), Some("default"));
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_checkin_calls_keep_the_host_device_identity() {
+        let (base, seen) = spawn().await;
+        let gateway = gateway(&base);
+        gateway.checkin_status("tok-a", "uid-a").await.unwrap();
+        let calls = seen.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        let (_, uid, device_id, brand, kind, os, app) = calls[0].clone();
+        assert_eq!(uid, "uid-a");
+        assert_eq!(device_id.as_deref(), Some("9999000011112222"), "host device id stays for legacy calls");
+        assert!(brand.is_none() && kind.is_none() && os.is_none() && app.is_none());
+    }
+
+    #[tokio::test]
+    async fn two_tokens_present_two_virtual_devices_and_keep_their_own_body() {
+        let (base, seen) = spawn().await;
+        let gateway = gateway(&base);
+        let mut second = virtual_device();
+        second.device_id = "2234567890123456".into();
+        second.device_type = "windows".into();
+        gateway.checkin_status_for("tok-a", "uid-a", &virtual_device()).await.unwrap();
+        gateway.checkin_claim_for("tok-b", "uid-b", &second).await.unwrap();
+        let calls = seen.calls.lock().unwrap().clone();
+        assert_eq!(calls[0].2.as_deref(), Some("1234567890123456"));
+        assert_eq!(calls[0].1, "uid-a");
+        assert_eq!(calls[1].2.as_deref(), Some("2234567890123456"));
+        assert_eq!(calls[1].4.as_deref(), Some("windows"));
+        assert_eq!(calls[1].1, "uid-b");
     }
 }

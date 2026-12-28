@@ -1,6 +1,6 @@
 import { Interactions } from "./components/Interactions";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { useUsage } from "./useCredits";
+import { primeProviderUsage, useUsage } from "./useCredits";
 import { RefreshCw } from "lucide-react";
 import {
   appInfo,
@@ -41,8 +41,10 @@ import { Sidebar, isSettingsPage } from "./components/Sidebar";
 import { useAccountSwitches } from "./components/ProviderActivity";
 import { CloudAccounts } from "./components/CloudAccounts";
 import { CheckinPage } from "./components/CheckinPage";
+import { VirtualDevicesPage } from "./components/VirtualDevicesPage";
 import { prefetchCloudUsage } from "./cloudUsageCache";
 import { UpdatePage, useUpdates } from "./components/UpdatePage";
+import { UpdatePrompt } from "./components/UpdatePrompt";
 import { WorkBuddyPage } from "./components/WorkBuddyPage";
 import {
   createPreviewKey,
@@ -111,6 +113,31 @@ function parseUsage(raw: Record<string, unknown>): UsageView {
 }
 
 const fetchTraeUsage = async () => parseUsage(await providerUsage());
+const fetchWorkbuddyUsage = async (): Promise<UsageView> => {
+  const raw = await workbuddyUsage();
+  return { balance: raw.balance ?? null, quota: raw.quota ?? null };
+};
+
+/**
+ * Warm the provider-page quota cache in the background right after launch.
+ * The UI paints the last confirmed numbers from localStorage first and only
+ * swaps them when the official value arrives, so the meter never flickers.
+ */
+async function prefetchProviderUsage() {
+  const tasks: Promise<unknown>[] = [
+    fetchTraeUsage()
+      .then((usage) => {
+        if (usage.balance != null) primeProviderUsage("trae", usage);
+      })
+      .catch(() => undefined),
+    fetchWorkbuddyUsage()
+      .then((usage) => {
+        if (usage.balance != null) primeProviderUsage("workbuddy", usage);
+      })
+      .catch(() => undefined),
+  ];
+  await Promise.all(tasks);
+}
 
 export default function App() {
   const demo = !inTauri();
@@ -154,7 +181,10 @@ export default function App() {
   const theme = pendingTheme ?? (demo ? previewTheme : savedTheme);
 
   useEffect(() => {
-    if (!demo) prefetchCloudUsage();
+    if (!demo) {
+      prefetchCloudUsage();
+      void prefetchProviderUsage();
+    }
   }, [demo]);
 
   useLayoutEffect(() => {
@@ -443,7 +473,7 @@ export default function App() {
   const details = current.endsWith("/interactions");
   const providers = useMemo(() => config?.providers ?? [], [config]);
   const provider = providers.find((p) => p.id === current.split("/")[0]) ?? null;
-  const page = current === "auto" || current === "cloud" || current === "checkin" || isSettingsPage(current) ? current : provider?.id ?? "overview";
+  const page = current === "auto" || current === "cloud" || current === "checkin" || current === "devices" || isSettingsPage(current) ? current : provider?.id ?? "overview";
   const modelsByProvider = useMemo(() => {
     const grouped: Record<string, ModelInfo[]> = {};
     for (const item of providers) grouped[item.id] = [];
@@ -610,6 +640,8 @@ export default function App() {
               onRefresh={demo ? undefined : () => void refreshModels()} />
           ) : page === "checkin" ? (
             <CheckinPage />
+          ) : page === "devices" ? (
+            <VirtualDevicesPage />
           ) : page === "cloud" ? (
             <CloudAccounts
               providers={providers}
@@ -703,6 +735,11 @@ export default function App() {
           )}
         </div>
       </main>
+      <UpdatePrompt
+        demo={demo}
+        currentVersion={info?.version}
+        onOpenDetails={() => open("updates")}
+      />
     </div>
   );
 }

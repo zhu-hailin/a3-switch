@@ -2383,6 +2383,51 @@ impl WorkBuddy {
         self.cloud_usage_cache.lock().await.remove(uid);
     }
 
+    /// Check in one saved WorkBuddy account (manual per-account button).
+    /// Only an account that is actually present and usable takes part; the
+    /// call never touches any other account and never switches the active one.
+    pub async fn cloud_checkin_one(
+        &self,
+        uid: &str,
+    ) -> Result<CloudCheckinResult, WorkBuddyError> {
+        let uid = uid.trim();
+        if uid.is_empty() {
+            return Err(WorkBuddyError::Other("账号标识不能为空。".into()));
+        }
+        let (_, targets) = self.cloud_targets().await;
+        let Some((_, credential, _)) = targets
+            .into_iter()
+            .find(|(existing, _, _)| existing == uid)
+        else {
+            return Err(WorkBuddyError::Other(
+                "找不到该账号，请先重新登录或刷新账号列表。".into(),
+            ));
+        };
+        let result = tokio::time::timeout(Duration::from_secs(20), async {
+            self.cloud_checkin_for(uid, &credential).await
+        })
+        .await;
+        let result = match result {
+            Ok(result) => result,
+            Err(_) => Err(WorkBuddyError::Other("签到超时".into())),
+        };
+        match result {
+            Ok(outcome) => {
+                self.cloud_usage_cache.lock().await.remove(uid);
+                Ok(CloudCheckinResult {
+                    uid: uid.to_string(),
+                    outcome: Some(outcome),
+                    error: None,
+                })
+            }
+            Err(error) => Ok(CloudCheckinResult {
+                uid: uid.to_string(),
+                outcome: None,
+                error: Some(error.to_string()),
+            }),
+        }
+    }
+
     pub async fn cloud_checkin_all(&self) -> CloudCheckinReport {
         let (active_uid, targets) = self.cloud_targets().await;
         let work = targets.into_iter().map(|(uid, credential, _)| async move {
@@ -4453,6 +4498,76 @@ mod tests {
         assert!(b_outcome.already);
         assert_eq!(b_outcome.credit, 0);
         assert!(b.error.is_none());
+        task.abort();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cloud_checkin_one_touches_only_the_chosen_account() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_route = calls.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let domain = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/billing/meter/daily-checkin",
+            post(move |headers: axum::http::HeaderMap| {
+                let calls = calls_for_route.clone();
+                async move {
+                    let who = headers["authorization"].to_str().unwrap_or("").to_string();
+                    if who == "Bearer token-b" {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"code":0,"data":{
+                            "credit":50,"streak_days":2,"cumulative_days":2,"tomorrow_credit":50
+                        }}))
+                    } else {
+                        panic!("account a must not be checked in: {who}");
+                    }
+                }
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("test-app");
+        let path = dir.join(AUTH_FILE_NAME);
+        let active_a = WorkBuddyAuth {
+            access_token: "token-a".into(),
+            refresh_token: "refresh-a".into(),
+            uid: "acct-a".into(),
+            domain: domain.clone(),
+            ..Default::default()
+        };
+        wb_session::save(&path, &active_a, false).unwrap();
+        let client = WorkBuddy::from_path(&dir, path.clone());
+        let login_b = LoginResult {
+            auth: WorkBuddyAuth {
+                access_token: "token-b".into(),
+                refresh_token: "refresh-b".into(),
+                uid: "acct-b".into(),
+                domain: domain.clone(),
+                ..Default::default()
+            },
+            nickname: "朋友 B".into(),
+            avatar_url: String::new(),
+        };
+        client.add_cloud_account(&login_b).await.unwrap();
+        // Only acct-b is requested; acct-a's endpoint handler would panic if hit.
+        let result = client.cloud_checkin_one("acct-b").await.unwrap();
+        assert_eq!(result.uid, "acct-b");
+        let outcome = result.outcome.as_ref().unwrap();
+        assert_eq!(outcome.credit, 50);
+        assert_eq!(outcome.streak_days, 2);
+        assert!(!outcome.already);
+        assert!(result.error.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // Unknown accounts are refused without calling upstream.
+        assert!(client.cloud_checkin_one("nobody").await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // The active account is untouched by checking another account.
+        let view = client.cloud_accounts().await.unwrap();
+        assert_eq!(view.active_uid.as_deref(), Some("acct-a"));
         task.abort();
     }
 

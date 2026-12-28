@@ -117,6 +117,7 @@ code {
   display: grid;
   grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
   height: 100%;
+  transition: grid-template-columns var(--motion-surface) var(--motion-ease);
 }
 
 .sidebar-resizer {
@@ -130,6 +131,8 @@ code {
   cursor: col-resize;
   touch-action: none;
   outline: none;
+  transition: left var(--motion-surface) var(--motion-ease),
+    opacity var(--motion-view) var(--motion-ease);
 }
 
 .sidebar-resizer::after {
@@ -156,6 +159,10 @@ code {
 .shell[data-dragging] {
   cursor: col-resize;
   user-select: none;
+  transition: none;
+}
+.shell[data-dragging] .sidebar-resizer {
+  transition: none;
 }
 
 .sidebar {
@@ -165,17 +172,30 @@ code {
   padding: 16px 10px 10px;
   border-right: 1px solid var(--line);
   background: var(--sidebar);
+  overflow: hidden;
+  transition: padding var(--motion-surface) var(--motion-ease);
 }
 
 .sidebar-head {
   display: flex;
   align-items: center;
   gap: 4px;
+  min-height: 28px;
   margin: 0 0 18px;
+  transition: margin-bottom var(--motion-surface) var(--motion-ease),
+    gap var(--motion-surface) var(--motion-ease);
 }
 
 .sidebar-head .wordmark {
+  flex: none;
+  max-width: 140px;
   margin: 0 0 0 8px;
+  opacity: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  transition: max-width var(--motion-surface) var(--motion-ease),
+    opacity var(--motion-view) var(--motion-ease),
+    margin-left var(--motion-surface) var(--motion-ease);
 }
 
 .sidebar-toggle {
@@ -186,12 +206,15 @@ code {
   width: 26px;
   height: 26px;
   margin-left: auto;
+  margin-right: 0;
   border: 0;
   border-radius: 6px;
   background: transparent;
   color: var(--secondary);
   transition: background-color var(--motion-fast) var(--motion-ease),
-    color var(--motion-fast) var(--motion-ease);
+    color var(--motion-fast) var(--motion-ease),
+    margin-left var(--motion-surface) var(--motion-ease),
+    margin-right var(--motion-surface) var(--motion-ease);
 }
 .sidebar-toggle:hover {
   background: var(--hover);
@@ -202,7 +225,8 @@ code {
   grid-template-columns: 50px minmax(0, 1fr);
 }
 .shell[data-sidebar-collapsed] .sidebar-resizer {
-  display: none;
+  opacity: 0;
+  pointer-events: none;
 }
 .shell[data-sidebar-collapsed] .workspace-scroll {
   padding-left: 20px;
@@ -212,30 +236,61 @@ code {
   padding-inline: 6px;
 }
 .sidebar[data-collapsed] .sidebar-head {
-  flex-direction: column;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 12px;
+  gap: 0;
+  margin-bottom: 14px;
 }
 .sidebar[data-collapsed] .sidebar-head .wordmark {
-  display: none;
+  width: 0;
+  min-width: 0;
+  max-width: 0;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+.sidebar[data-collapsed] .nav-item.settings-back {
+  width: 100%;
+  opacity: 1;
+}
+.sidebar[data-collapsed] .sidebar-toggle {
+  /* Auto margins on both sides share free space equally, centering the
+     toggle and keeping its horizontal glide animatable. */
+  margin-left: auto;
+  margin-right: auto;
 }
 .sidebar[data-collapsed] .nav-label,
 .sidebar[data-collapsed] .nav-text,
 .sidebar[data-collapsed] .preview-label {
-  display: none;
+  max-width: 0;
+  opacity: 0;
+  transform: translateX(-4px);
+  pointer-events: none;
+}
+.sidebar[data-collapsed] .nav-label,
+.sidebar[data-collapsed] .preview-label {
+  max-height: 0;
+  margin: 0;
+  overflow: hidden;
 }
 .sidebar[data-collapsed] .settings-back {
-  min-width: 28px;
-  justify-content: center;
-  padding: 0;
+  transform: none;
 }
-.sidebar[data-collapsed] .sidebar-toggle {
-  margin-left: 0;
+.sidebar[data-collapsed] .sidebar-nav {
+  scrollbar-gutter: auto;
+  overflow-x: hidden;
+  padding-inline: 0;
+  gap: 8px;
+  transition: gap var(--motion-surface) var(--motion-ease),
+    padding var(--motion-surface) var(--motion-ease);
 }
-.sidebar[data-collapsed] .nav-item {
+.sidebar[data-collapsed] .nav-item,
+.sidebar[data-collapsed] .nav-item:has(.traffic-signal) {
   position: relative;
   justify-content: center;
+  width: 100%;
+  margin-inline: auto;
   padding: 6px 0;
   gap: 0;
 }
@@ -519,6 +574,7 @@ code {
   padding: 2px;
   overflow: auto;
   scrollbar-width: thin;
+  scrollbar-gutter: stable;
 }
 
 .cloud-name {
@@ -778,9 +834,23 @@ code {
 }
 
 .nav-label {
+  max-height: 20px;
   margin: 0 8px 2px;
+  overflow: hidden;
   color: var(--secondary);
   font-size: 11px;
+  opacity: 1;
+  transition: max-height var(--motion-surface) var(--motion-ease),
+    opacity var(--motion-view) var(--motion-ease),
+    margin var(--motion-surface) var(--motion-ease);
+}
+
+.nav-text {
+  max-width: 180px;
+  opacity: 1;
+  transition: opacity var(--motion-view) var(--motion-ease),
+    max-width var(--motion-surface) var(--motion-ease),
+    transform var(--motion-view) var(--motion-ease);
 }
 
 .nav-item {
@@ -796,7 +866,9 @@ code {
   font-size: 13px;
   text-align: left;
   transition: background-color var(--motion-fast) var(--motion-ease),
-    color var(--motion-fast) var(--motion-ease), transform var(--motion-fast) var(--motion-ease);
+    color var(--motion-fast) var(--motion-ease), transform var(--motion-fast) var(--motion-ease),
+    gap var(--motion-surface) var(--motion-ease),
+    padding var(--motion-surface) var(--motion-ease);
 }
 
 .nav-item:hover {
@@ -810,7 +882,8 @@ code {
   font-weight: 650;
 }
 
-.nav-item svg {
+.nav-item svg,
+.nav-item img {
   flex: none;
 }
 
@@ -831,9 +904,15 @@ code {
 }
 
 .preview-label {
+  max-height: 20px;
   margin: 0 4px 8px;
+  overflow: hidden;
   color: var(--secondary);
   font-size: 11px;
+  opacity: 1;
+  transition: max-height var(--motion-surface) var(--motion-ease),
+    opacity var(--motion-view) var(--motion-ease),
+    margin var(--motion-surface) var(--motion-ease);
 }
 
 .button.theme-toggle {
@@ -864,7 +943,18 @@ code {
   padding: 18px 24px 20px;
   scrollbar-width: thin;
   scrollbar-color: var(--control-line) transparent;
-  animation: page-in var(--motion-page) var(--motion-ease) both;
+  /* Reserve the scrollbar's space permanently: pages whose height hovers
+     around the viewport (e.g. the check-in list) then never shift sideways
+     when the scrollbar appears or disappears. */
+  scrollbar-gutter: stable;
+  transition: padding-left var(--motion-surface) var(--motion-ease);
+}
+
+/* Animate inner page content, never the scroll container itself: an opacity
+   fill-forwards layer on an overflow:auto container causes WebView2 tile
+   misalignment and unpainted text. `backwards` releases the layer on finish. */
+.workspace-scroll > * {
+  animation: page-in 150ms var(--motion-ease) backwards;
 }
 
 .page-content {
@@ -875,22 +965,22 @@ code {
 }
 
 @keyframes view-in {
-  from { opacity: .72; transform: translateY(4px); }
-  to { opacity: 1; transform: translateY(0); }
+  from { opacity: 0; transform: scale(.97); }
+  to { opacity: 1; transform: scale(1); }
 }
 
 @keyframes page-in {
-  from { opacity: .15; transform: translateY(8px); }
-  to { opacity: 1; transform: translateY(0); }
+  from { opacity: .35; }
+  to { opacity: 1; }
 }
 
 @keyframes sidebar-in {
-  from { opacity: .35; transform: translateX(-5px); }
-  to { opacity: 1; transform: translateX(0); }
+  from { opacity: .4; }
+  to { opacity: 1; }
 }
 
 .sidebar {
-  animation: sidebar-in var(--motion-view) var(--motion-ease) both;
+  animation: sidebar-in var(--motion-view) var(--motion-ease) backwards;
 }
 
 .page-heading {
@@ -1155,15 +1245,16 @@ code {
   color: var(--ink);
   box-shadow: 0 12px 30px rgb(0 0 0 / 14%);
   overflow: auto;
+  scrollbar-gutter: stable;
 }
 
 .key-dialog[open] {
-  animation: view-in var(--motion-view) var(--motion-ease) both;
+  animation: view-in var(--motion-view) var(--motion-ease) backwards;
 }
 
 .key-dialog::backdrop {
   background: rgb(17 19 21 / 28%);
-  animation: backdrop-in var(--motion-view) var(--motion-ease) both;
+  animation: backdrop-in var(--motion-view) var(--motion-ease) backwards;
 }
 
 @keyframes backdrop-in {
@@ -1846,4 +1937,70 @@ code {
 
 .path-text {
   overflow-wrap: anywhere;
+}
+
+/* ---- Trae account: virtual device used for check-in ---- */
+
+.cloud-account-device {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin-top: 1px;
+  font-size: 12px;
+}
+
+.cloud-device-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 1px 8px 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--subtle);
+  color: var(--secondary);
+  line-height: 1.7;
+}
+
+.cloud-device-pill > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cloud-device-pill-name {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.cloud-device-pill-os {
+  color: var(--secondary);
+  font-size: 11px;
+}
+
+.cloud-device-warn {
+  color: #8a5a12;
+  font-weight: 500;
+}
+
+:root[data-theme="dark"] .cloud-device-warn {
+  color: #f0c36a;
+}
+
+.cloud-device-info,
+.cloud-device-assign {
+  min-width: 0;
+  min-height: 22px;
+  padding: 1px 6px;
+  font-size: 12px;
+}
+
+.cloud-device-assign {
+  color: var(--action);
+  font-weight: 620;
+}
+
+:root[data-theme="dark"] .cloud-device-assign {
+  color: var(--action);
 }

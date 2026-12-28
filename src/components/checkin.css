@@ -202,3 +202,182 @@
     grid-column: 1 / -1;
   }
 }
+
+/* ---- Trae per-account availability (virtual device assigned or not) ---- */
+
+.checkin-trae-accounts {
+  display: grid;
+  gap: 0;
+  margin: 2px 0 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--background);
+  list-style: none;
+  overflow: hidden;
+}
+
+.checkin-trae-account {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 11px;
+}
+
+.checkin-trae-account + .checkin-trae-account {
+  border-top: 1px solid var(--line);
+}
+
+.checkin-trae-avatar {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: var(--selected);
+  color: var(--selected-ink);
+  font-size: 13px;
+  font-weight: 680;
+}
+
+.checkin-trae-main {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.checkin-trae-name {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 7px;
+  min-width: 0;
+}
+
+.checkin-trae-name strong {
+  overflow: hidden;
+  color: var(--ink);
+  font-size: 13.5px;
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.checkin-trae-tag {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--subtle);
+  color: var(--secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.65;
+  white-space: nowrap;
+}
+
+.checkin-trae-device {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  color: var(--secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.checkin-trae-device > span {
+  overflow: hidden;
+  color: var(--ink);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.checkin-trae-device em {
+  color: var(--secondary);
+  font-style: normal;
+  white-space: nowrap;
+}
+
+.checkin-trae-device.is-missing {
+  color: var(--secondary);
+  font-style: italic;
+}
+
+.checkin-trae-side {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.checkin-trae-status {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--subtle);
+  color: var(--secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.7;
+  white-space: nowrap;
+}
+
+.checkin-trae-status[data-tone="ok"] {
+  background: color-mix(in srgb, var(--online) 14%, transparent);
+  color: var(--online);
+}
+
+.checkin-trae-status[data-tone="bad"] {
+  background: var(--error-bg);
+  color: var(--error-text);
+}
+
+.checkin-trae-status[data-tone="warn"] {
+  background: color-mix(in srgb, #c98a1b 15%, transparent);
+  color: #8a5a12;
+}
+
+:root[data-theme="dark"] .checkin-trae-status[data-tone="warn"] {
+  background: color-mix(in srgb, #f0c36a 14%, transparent);
+  color: #f0c36a;
+}
+
+.checkin-trae-assign {
+  min-height: 26px;
+  padding: 2px 9px;
+  font-size: 12px;
+}
+
+@media (max-width: 640px) {
+  .checkin-trae-account {
+    grid-template-columns: 30px minmax(0, 1fr);
+  }
+  .checkin-trae-side {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+    padding-left: 39px;
+  }
+}
+
+/* ---- Locked provider (Doubao check-in currently unsupported) ---- */
+
+.checkin-card.is-locked {
+  opacity: 0.92;
+}
+
+.checkin-card.is-locked .checkin-provider-mark {
+  filter: grayscale(0.35);
+}
+
+.checkin-status-line[data-state="unavailable"] .checkin-status-pill {
+  border-color: var(--line);
+  background: var(--subtle);
+  color: var(--secondary);
+}
+
+.checkin-card.is-locked .checkin-message {
+  max-width: 62ch;
+}

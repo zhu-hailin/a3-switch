@@ -67,6 +67,14 @@ pub struct Detail {
     pub first: Option<u64>,
     pub thinking: Option<u64>,
     pub thought_ms: u64,
+    /// Completed time spent in upstream queue sessions, in milliseconds.
+    pub queue_ms: u64,
+    /// Live queue position while currently queued.
+    pub queue_position: Option<u64>,
+    /// First queue position reported during this turn.
+    pub queue_start_position: Option<u64>,
+    /// Milliseconds from request start when the current queue session began.
+    pub queue_since_ms: Option<u64>,
     pub fragments: usize,
     pub input: Option<u64>,
     pub cache_read: Option<u64>,
@@ -279,7 +287,60 @@ impl Trace {
             self.detail.thought_ms = self.ms() - self.detail.thinking.unwrap_or_default()
         }
     }
+    pub(super) fn queue_state(&self) -> (Option<u64>, Option<u64>) {
+        (self.detail.queue_since_ms, self.detail.queue_position)
+    }
+    pub(super) fn current_queue_session_ms(&self) -> u64 {
+        self.detail
+            .queue_since_ms
+            .map(|s| self.ms().saturating_sub(s))
+            .unwrap_or(0)
+    }
+    pub(super) fn queue_start_position(&self) -> Option<u64> {
+        self.detail.queue_start_position
+    }
+    #[cfg(test)]
+    pub(super) fn detail_for_test(&self) -> &Detail {
+        &self.detail
+    }
+    pub(super) fn stop_queue(&mut self) {
+        if let Some(since) = self.detail.queue_since_ms.take() {
+            self.detail.queue_ms = self
+                .detail
+                .queue_ms
+                .saturating_add(self.ms().saturating_sub(since));
+        }
+        self.detail.queue_position = None;
+    }
+    pub fn queue(&mut self, event: super::gateway::QueueEvent) {
+        use super::gateway::QueueEvent;
+        match event {
+            QueueEvent::Start => {
+                if self.detail.queue_since_ms.is_none() {
+                    self.detail.queue_since_ms = Some(self.ms());
+                }
+            }
+            QueueEvent::Update(position) => {
+                // `Update(None)` deliberately keeps the previous position to
+                // avoid flickering back to a position-less label.
+                if self.detail.queue_since_ms.is_none() {
+                    self.detail.queue_since_ms = Some(self.ms());
+                }
+                if let Some(p) = position {
+                    self.detail.queue_start_position.get_or_insert(p);
+                    self.detail.queue_position = Some(p);
+                }
+            }
+            QueueEvent::End => self.stop_queue(),
+        }
+        if self.detail.queue_since_ms.is_some() {
+            self.row.phase = "上游排队".to_string();
+        } else if self.row.phase == "上游排队" {
+            self.row.phase = "等待输出".to_string();
+        }
+    }
     pub fn thought(&mut self) {
+        self.stop_queue();
         let at = self.ms();
         self.detail.thinking.get_or_insert(at);
         self.detail.fragments += 1;
@@ -287,6 +348,7 @@ impl Trace {
         self.detail.thought_ms = at - self.detail.thinking.unwrap();
     }
     pub fn text(&mut self, text: &str) {
+        self.stop_queue();
         self.stop_thinking();
         self.row.phase = "返回正文".to_string();
         let at = self.ms();
@@ -301,6 +363,7 @@ impl Trace {
         self.append(i, text)
     }
     pub fn tool(&mut self, f: &ToolFragment) {
+        self.stop_queue();
         self.stop_thinking();
         self.row.phase = "调用工具".to_string();
         let i = if let Some(i) = self
@@ -369,7 +432,15 @@ impl Trace {
         self.detail.finish = Some(small(reason))
     }
     pub fn finish(&mut self, error: Option<&str>, exact: Option<u64>) {
+        self.stop_queue();
         self.stop_thinking();
+        if self.row.phase == "上游排队" {
+            self.row.phase = if error.is_some() {
+                "排队中断".to_string()
+            } else {
+                "等待输出".to_string()
+            };
+        }
         self.row.done = true;
         self.row.error = error.map(str::to_owned);
         if let Some(n) = exact {

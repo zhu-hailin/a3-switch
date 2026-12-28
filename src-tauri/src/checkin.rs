@@ -11,6 +11,14 @@ use tokio::sync::Mutex;
 
 pub const PROVIDERS: [&str; 3] = ["workbuddy", "trae", "doubao"];
 
+/// Doubao's daily check-in is temporarily unsupported: the official desktop
+/// client's activity endpoint rejects claims with a server-side system error
+/// (710010702), and the updated client locks its cookie database while
+/// running. The provider stays listed but is never attempted, and its stored
+/// state always reports this locked status.
+pub const DOUBAO_UNSUPPORTED: &str = "当前暂不支持签到";
+pub const DOUBAO_UNSUPPORTED_NOTE: &str = "官方活动签到暂不可用，已暂停该渠道";
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CheckinAuto {
@@ -121,14 +129,16 @@ impl CheckinManager {
             .unwrap_or_default();
         if !existed {
             data.auto.workbuddy = legacy_workbuddy_auto;
-            data.auto.doubao = true;
             data.version = 2;
             let _ = save_data(&path, &data);
         } else if data.version < 2 {
-            // Doubao's verified browser check-in is safe to run automatically,
-            // so enable its daily auto check-in for existing installs too.
-            data.auto.doubao = true;
             data.version = 2;
+            let _ = save_data(&path, &data);
+        }
+        // Doubao check-in is locked; make sure no stored preference keeps its
+        // automatic run enabled across restarts.
+        if data.auto.doubao {
+            data.auto.doubao = false;
             let _ = save_data(&path, &data);
         }
         data.version = data.version.max(2);
@@ -149,9 +159,97 @@ impl CheckinManager {
     }
 
     async fn set_auto(&self, provider: &str, enabled: bool) -> Result<(), String> {
+        if provider == "doubao" && enabled {
+            return Err("豆包签到当前暂不支持。".into());
+        }
         let mut data = self.data.lock().await;
         if !data.auto.set(provider, enabled) {
             return Err("未知的签到供应商。".into());
+        }
+        save_data(&self.path, &data)
+    }
+
+    /// Record a provider result captured by another multi-account path (the
+    /// virtual-device Trae check-in) without running the provider again.
+    pub(crate) async fn save_provider_run(
+        &self,
+        provider: &str,
+        status: &str,
+        message: &str,
+        reward: Option<i64>,
+        accounts: Vec<CheckinAccountRow>,
+        attempted: bool,
+    ) -> Result<(), String> {
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        self.record(
+            provider,
+            ProviderRun {
+                status: status.to_string(),
+                message: message.to_string(),
+                reward,
+                streak: None,
+                accounts,
+                attempted,
+            },
+            &today,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    async fn overview_for_test(&self, _today: &str) -> CheckinData {
+        let data = self.data.lock().await;
+        data.clone()
+    }
+
+    /// Merge per-account outcomes from a targeted single-account run into the
+    /// provider's record for today, keeping the other accounts' rows intact.
+    pub(crate) async fn merge_account_rows(
+        &self,
+        provider: &str,
+        rows: Vec<CheckinAccountRow>,
+        attempted: bool,
+    ) -> Result<(), String> {
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        let mut data = self.data.lock().await;
+        let entry = data
+            .last
+            .entry(provider.to_string())
+            .or_insert_with(|| CheckinLastRun {
+                date: today.clone(),
+                updated_at: Local::now().to_rfc3339(),
+                status: "unavailable".into(),
+                message: String::new(),
+                reward: None,
+                streak: None,
+                accounts: Vec::new(),
+            });
+        if entry.date != today {
+            entry.date = today.clone();
+            entry.accounts.clear();
+            entry.reward = None;
+            entry.streak = None;
+        }
+        for row in rows {
+            if let Some(existing) = entry.accounts.iter_mut().find(|item| item.uid == row.uid) {
+                *existing = row;
+            } else {
+                entry.accounts.push(row);
+            }
+        }
+        let (status, message) = summarize_account_rows(&entry.accounts);
+        let reward: i64 = entry
+            .accounts
+            .iter()
+            .filter(|item| item.status == "claimed")
+            .filter_map(|item| item.reward)
+            .sum();
+        entry.status = status;
+        entry.message = message;
+        entry.reward = (reward > 0).then_some(reward);
+        entry.updated_at = Local::now().to_rfc3339();
+        if attempted {
+            data.attempted.insert(provider.to_string(), today);
         }
         save_data(&self.path, &data)
     }
@@ -191,15 +289,37 @@ impl CheckinManager {
             ("doubao", "豆包"),
         ] {
             let (connected, account_count, note) = connection_state(state, id).await;
+            let locked = id == "doubao";
             providers.push(CheckinProviderView {
                 id,
                 name,
                 connected,
                 account_count,
                 connection_note: note,
-                auto: auto.get(id),
-                attempted_today: attempted.get(id).is_some_and(|date| date == &today),
-                last: last.get(id).cloned(),
+                // A locked provider is never auto-enabled and never reported
+                // as attempted, whatever older state files contain.
+                auto: if locked { false } else { auto.get(id) },
+                attempted_today: !locked && attempted.get(id).is_some_and(|date| date == &today),
+                last: if locked {
+                    Some(CheckinLastRun {
+                        date: today.clone(),
+                        updated_at: Local::now().to_rfc3339(),
+                        status: "unavailable".into(),
+                        message: DOUBAO_UNSUPPORTED.into(),
+                        reward: None,
+                        streak: None,
+                        accounts: vec![CheckinAccountRow {
+                            uid: "doubao-local".into(),
+                            nickname: "豆包桌面端".into(),
+                            status: "unavailable".into(),
+                            reward: None,
+                            streak: None,
+                            message: DOUBAO_UNSUPPORTED.into(),
+                        }],
+                    })
+                } else {
+                    last.get(id).cloned()
+                },
             });
         }
         CheckinOverview {
@@ -212,11 +332,12 @@ impl CheckinManager {
     pub async fn run_all(&self, state: &AppState) -> Result<CheckinOverview, String> {
         let _guard = self.run_lock.lock().await;
         let today = Local::now().format("%Y-%m-%d").to_string();
-        let (wb, trae, doubao) =
-            tokio::join!(run_workbuddy(state), run_trae(state), run_doubao(state),);
+        // Doubao is locked out of the run: its provider entry is recorded as
+        // unsupported without touching the network or the local cookie store.
+        let (wb, trae) = tokio::join!(run_workbuddy(state), run_trae(state));
         self.record("workbuddy", wb, &today).await?;
         self.record("trae", trae, &today).await?;
-        self.record("doubao", doubao, &today).await?;
+        self.record("doubao", run_doubao(), &today).await?;
         Ok(self.overview(state).await)
     }
 
@@ -248,7 +369,7 @@ impl CheckinManager {
             let run = match provider {
                 "workbuddy" => run_workbuddy(state).await,
                 "trae" => run_trae(state).await,
-                "doubao" => run_doubao(state).await,
+                "doubao" => continue,
                 _ => continue,
             };
             let summary = format!("{} {}", run.status, run.message);
@@ -375,16 +496,14 @@ async fn connection_state(state: &AppState, provider: &str) -> (bool, usize, Str
             (connected, count, note)
         }
         "doubao" => {
-            let status = tokio::task::spawn_blocking(doubao_checkin::local_status)
-                .await
-                .unwrap_or_default();
-            (status.connected, usize::from(status.connected), status.note)
+            // Doubao check-in is locked: no local session probe, no request.
+            (false, 0, DOUBAO_UNSUPPORTED_NOTE.to_string())
         }
         _ => (false, 0, "未知供应商".into()),
     }
 }
 
-fn status_from_accounts(accounts: &[CheckinAccountRow]) -> (String, String) {
+pub(crate) fn summarize_account_rows(accounts: &[CheckinAccountRow]) -> (String, String) {
     let claimed = accounts
         .iter()
         .filter(|row| row.status == "claimed")
@@ -394,6 +513,10 @@ fn status_from_accounts(accounts: &[CheckinAccountRow]) -> (String, String) {
         .filter(|row| row.status == "already" || row.status == "device")
         .count();
     let errors = accounts.iter().filter(|row| row.status == "error").count();
+    let unavailable = accounts
+        .iter()
+        .filter(|row| row.status == "unavailable")
+        .count();
     if claimed > 0 && errors > 0 {
         (
             "partial".into(),
@@ -410,6 +533,11 @@ fn status_from_accounts(accounts: &[CheckinAccountRow]) -> (String, String) {
         )
     } else if already > 0 {
         ("already".into(), format!("今日已签到 {already} 个"))
+    } else if errors == 0 && unavailable > 0 {
+        (
+            "unavailable".into(),
+            format!("{unavailable} 个账号未分配可用设备，暂不可签到"),
+        )
     } else {
         ("unavailable".into(), "没有可签到的账号".into())
     }
@@ -507,7 +635,7 @@ async fn run_workbuddy(state: &AppState) -> ProviderRun {
             }
         }
     }
-    let (status, message) = status_from_accounts(&rows);
+    let (status, message) = summarize_account_rows(&rows);
     ProviderRun {
         status,
         message,
@@ -519,219 +647,138 @@ async fn run_workbuddy(state: &AppState) -> ProviderRun {
 }
 
 async fn run_trae(state: &AppState) -> ProviderRun {
+    // Multi-account Trae check-in: every pool account claims through the
+    // virtual device it is bound to (account dimension: once per account per
+    // Beijing day; device dimension: a device is used by at most one account
+    // per day). Refusals never rebind or allocate a replacement device.
     let view = state.store.cloud_accounts().await;
-    let active = view
-        .accounts
-        .iter()
-        .find(|account| account.active)
-        .or_else(|| view.accounts.first());
-    let credential = match state.store.get().await {
-        Ok(credential) => credential,
-        Err(_) => {
-            return ProviderRun {
-                status: "unavailable".into(),
-                message: "未登录 Trae".into(),
-                reward: None,
-                streak: None,
-                accounts: Vec::new(),
-                attempted: view.active_uid.is_some() || active.is_some(),
+    let mut targets = Vec::new();
+    for account in &view.accounts {
+        if let Some(credential) = state.store.cloud_credential_for(&account.uid).await {
+            if !credential.token.trim().is_empty() {
+                targets.push(crate::trae_checkin::AccountTarget {
+                    uid: account.uid.clone(),
+                    nickname: account.nickname.clone(),
+                    token: credential.token,
+                });
             }
         }
-    };
-    let uid = if credential.user_id.trim().is_empty() {
-        view.active_uid.clone().unwrap_or_default()
-    } else {
-        credential.user_id.clone()
-    };
-    let nickname = active
-        .filter(|account| account.uid == uid)
-        .map(|account| account.nickname.clone())
-        .unwrap_or_else(|| "Trae 当前账号".into());
-    let result = state
-        .gateway
-        .checkin_claim(&credential.token, &credential.user_id)
-        .await;
-    let payload = match result {
-        Ok(payload) => payload,
-        Err(error) => {
-            return ProviderRun {
-                status: "error".into(),
-                message: error.to_string(),
-                reward: None,
-                streak: None,
-                accounts: vec![CheckinAccountRow {
-                    uid,
-                    nickname,
-                    status: "error".into(),
-                    reward: None,
-                    streak: None,
-                    message: error.to_string(),
-                }],
-                attempted: true,
-            }
-        }
-    };
-    let message = payload
-        .get("message")
-        .or_else(|| payload.get("msg"))
-        .and_then(|value| value.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let payload_code = payload.get("code").and_then(|value| value.as_i64());
-    let success = payload_code.is_none_or(|code| code == 0);
-    let already_device = payload_code == Some(9095);
-    // Read status for reward/streak metadata; the claim response remains the
-    // authority for whether this attempt succeeded.
-    let status_payload = state
-        .gateway
-        .checkin_status(&credential.token, &credential.user_id)
-        .await
-        .unwrap_or_default();
-    let credits = status_payload
-        .get("credits")
-        .and_then(|value| value.as_i64())
-        .or_else(|| payload.get("credits").and_then(|value| value.as_i64()));
-    let streak = status_payload
-        .get("streak_days")
-        .or_else(|| status_payload.get("consecutive_days"))
-        .and_then(|value| value.as_i64())
-        .or_else(|| payload.get("streak_days").and_then(|value| value.as_i64()));
-    if success {
-        state
-            .trae_usage_cache
-            .lock()
-            .await
-            .remove(credential.user_id.trim());
-        let stamp = chrono::Utc::now().to_rfc3339();
-        let _ = state
-            .config
-            .update(|cfg| {
-                if let Some(provider) = cfg.providers.iter_mut().find(|p| p.id == "trae") {
-                    provider.last_checkin_at = Some(stamp);
-                }
-            })
-            .await;
-        let row = CheckinAccountRow {
-            uid,
-            nickname,
-            status: "claimed".into(),
-            reward: credits,
-            streak,
-            message: if message.is_empty() {
-                "签到成功".into()
-            } else {
-                message.clone()
-            },
-        };
-        ProviderRun {
-            status: "claimed".into(),
-            message: "签到成功".into(),
-            reward: credits,
-            streak,
-            accounts: vec![row],
-            attempted: true,
-        }
-    } else if already_device {
-        let text = if message.is_empty() {
-            "本设备今日已签到".to_string()
-        } else {
-            message
-        };
-        ProviderRun {
-            status: "already".into(),
-            message: text.clone(),
-            reward: credits,
-            streak,
-            accounts: vec![CheckinAccountRow {
-                uid,
-                nickname,
-                status: "device".into(),
-                reward: credits,
-                streak,
-                message: text,
-            }],
-            attempted: true,
-        }
-    } else {
-        let text = if message.is_empty() {
-            "签到未成功，请稍后再试。".to_string()
-        } else {
-            message
-        };
-        ProviderRun {
-            status: "error".into(),
-            message: text.clone(),
+    }
+    if targets.is_empty() {
+        return ProviderRun {
+            status: "unavailable".into(),
+            message: "未登录 Trae".into(),
             reward: None,
             streak: None,
-            accounts: vec![CheckinAccountRow {
-                uid,
-                nickname,
-                status: "error".into(),
-                reward: None,
-                streak: None,
-                message: text,
-            }],
-            attempted: true,
+            accounts: Vec::new(),
+            attempted: view.active_uid.is_some() || !view.accounts.is_empty(),
+        };
+    }
+    let gateway = state.gateway.clone();
+    let devices = state.devices.clone_handle();
+    let client = crate::trae_checkin::GatewayClient(&gateway);
+    // Only accounts that already hold a virtual device may run. Everything
+    // else is reported as unavailable and waits for an explicit assignment.
+    let mut runnable = Vec::new();
+    let mut skipped: Vec<(String, String, &'static str)> = Vec::new();
+    for target in targets {
+        match devices.held_by(&target.uid).await {
+            Some(device) if device.state == "active" => runnable.push(target),
+            Some(_) => skipped.push((target.uid, target.nickname, "设备已停用 · 请先启用")),
+            None => skipped.push((target.uid, target.nickname, "不可用 · 请先分配虚拟设备")),
         }
+    }
+    if runnable.is_empty() {
+        return ProviderRun {
+            status: "unavailable".into(),
+            message: format!(
+                "{} 个账号还未分配可用的虚拟设备，暂不可签到",
+                skipped.len()
+            ),
+            reward: None,
+            streak: None,
+            accounts: skipped
+                .into_iter()
+                .map(|(uid, nickname, message)| CheckinAccountRow {
+                    uid,
+                    nickname,
+                    status: "unavailable".into(),
+                    reward: None,
+                    streak: None,
+                    message: message.into(),
+                })
+                .collect(),
+            attempted: false,
+        };
+    }
+    let report = crate::trae_checkin::check_accounts(&devices, &client, runnable, true).await;
+    if report.claimed {
+        state.trae_usage_cache.lock().await.clear();
+    }
+    let rows: Vec<CheckinAccountRow> = report
+        .results
+        .iter()
+        .map(|row| {
+            let status = match row.outcome.as_str() {
+                "claimed" => "claimed",
+                "already" => "already",
+                "device" => "device",
+                "no_device" | "disabled_device" | "activity_off" | "skipped" => "unavailable",
+                _ => "error",
+            };
+            CheckinAccountRow {
+                uid: row.uid.clone(),
+                nickname: row.nickname.clone(),
+                status: status.into(),
+                reward: if row.outcome == "claimed" { row.reward } else { None },
+                streak: None,
+                message: row.message.clone(),
+            }
+        })
+        .chain(skipped.into_iter().map(|(uid, nickname, message)| CheckinAccountRow {
+            uid,
+            nickname,
+            status: "unavailable".into(),
+            reward: None,
+            streak: None,
+            message: message.into(),
+        }))
+        .collect();
+    let total_reward: i64 = report
+        .results
+        .iter()
+        .filter(|row| row.outcome == "claimed")
+        .filter_map(|row| row.reward)
+        .sum();
+    let (status, message) = summarize_account_rows(&rows);
+    ProviderRun {
+        status,
+        message,
+        reward: (total_reward > 0).then_some(total_reward),
+        streak: None,
+        accounts: rows,
+        attempted: !report.results.is_empty(),
     }
 }
 
-async fn run_doubao(state: &AppState) -> ProviderRun {
-    let _ = state;
-    match tokio::time::timeout(Duration::from_secs(120), doubao_checkin::run()).await {
-        Ok(Ok(outcome)) => {
-            let row = CheckinAccountRow {
-                uid: "doubao-local".into(),
-                nickname: "豆包桌面端".into(),
-                status: outcome.status.clone(),
-                reward: outcome.reward,
-                streak: outcome.streak,
-                message: outcome.message.clone(),
-            };
-            ProviderRun {
-                status: outcome.status.clone(),
-                message: outcome.message,
-                reward: outcome.reward,
-                streak: outcome.streak,
-                accounts: vec![row],
-                // The browser actually inspected Doubao's activity state, so
-                // periodic ticks should not reopen it every minute today; a
-                // fresh app launch still retries an unfinished/unavailable
-                // state through the startup check.
-                attempted: true,
-            }
-        }
-        Ok(Err(error)) => ProviderRun {
-            status: "error".into(),
-            message: error.clone(),
+fn run_doubao() -> ProviderRun {
+    // Doubao check-in is locked: this never performs a network request or
+    // reads the cookie store. It only reports the unsupported state, and
+    // nothing is marked as attempted so no scheduler or startup path retries.
+    ProviderRun {
+        status: "unavailable".into(),
+        message: DOUBAO_UNSUPPORTED.into(),
+        reward: None,
+        streak: None,
+        accounts: vec![CheckinAccountRow {
+            uid: "doubao-local".into(),
+            nickname: "豆包桌面端".into(),
+            status: "unavailable".into(),
             reward: None,
             streak: None,
-            accounts: vec![CheckinAccountRow {
-                uid: "doubao-local".into(),
-                nickname: "豆包桌面端".into(),
-                status: "error".into(),
-                reward: None,
-                streak: None,
-                message: error,
-            }],
-            attempted: true,
-        },
-        Err(_) => ProviderRun {
-            status: "error".into(),
-            message: "豆包签到超时，请先到官方页面核对，勿重复提交。".into(),
-            reward: None,
-            streak: None,
-            accounts: vec![CheckinAccountRow {
-                uid: "doubao-local".into(),
-                nickname: "豆包桌面端".into(),
-                status: "error".into(),
-                reward: None,
-                streak: None,
-                message: "豆包签到超时，请先到官方页面核对，勿重复提交。".into(),
-            }],
-            attempted: true,
-        },
+            message: DOUBAO_UNSUPPORTED.into(),
+        }],
+        attempted: false,
     }
 }
 
@@ -797,7 +844,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        assert_eq!(status_from_accounts(&rows).0, "partial");
+        assert_eq!(summarize_account_rows(&rows).0, "partial");
         let rows = vec![
             CheckinAccountRow {
                 status: "already".into(),
@@ -808,12 +855,12 @@ mod tests {
                 ..Default::default()
             },
         ];
-        assert_eq!(status_from_accounts(&rows).0, "claimed");
+        assert_eq!(summarize_account_rows(&rows).0, "claimed");
         let rows = vec![CheckinAccountRow {
             status: "error".into(),
             ..Default::default()
         }];
-        assert_eq!(status_from_accounts(&rows).0, "error");
+        assert_eq!(summarize_account_rows(&rows).0, "error");
     }
 
     #[test]
@@ -861,22 +908,123 @@ mod tests {
         let reopened = CheckinManager::load(dir.path(), false);
         assert!(reopened.auto_prefs().await.workbuddy);
         assert!(reopened.auto_prefs().await.trae);
-        assert!(reopened.auto_prefs().await.doubao);
+        assert!(!reopened.auto_prefs().await.doubao);
     }
 
     #[tokio::test]
-    async fn existing_v1_state_enables_doubao_auto_once() {
+    async fn doubao_auto_checkin_stays_locked_across_restarts() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("checkin.json");
         let old = serde_json::json!({
             "version": 1,
-            "auto": {"workbuddy": true, "trae": false, "doubao": false}
+            "auto": {"workbuddy": true, "trae": false, "doubao": true}
         });
         std::fs::write(&path, old.to_string()).unwrap();
         let manager = CheckinManager::load(dir.path(), false);
-        assert!(manager.auto_prefs().await.doubao);
+        assert!(!manager.auto_prefs().await.doubao);
+        assert!(manager.set_auto("doubao", true).await.is_err());
         manager.set_auto("doubao", false).await.unwrap();
         let reopened = CheckinManager::load(dir.path(), false);
         assert!(!reopened.auto_prefs().await.doubao);
+    }
+
+    #[test]
+    fn doubao_run_is_locked_without_attempting_anything() {
+        let run = run_doubao();
+        assert_eq!(run.status, "unavailable");
+        assert_eq!(run.message, DOUBAO_UNSUPPORTED);
+        assert!(!run.attempted);
+        assert_eq!(run.accounts.len(), 1);
+        assert_eq!(run.accounts[0].status, "unavailable");
+        assert_eq!(run.accounts[0].message, DOUBAO_UNSUPPORTED);
+        assert_eq!(run.accounts[0].nickname, "豆包桌面端");
+        assert!(DOUBAO_UNSUPPORTED.contains("暂不支持"));
+    }
+
+    #[tokio::test]
+    async fn per_account_merge_keeps_other_accounts_and_updates_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = CheckinManager::load(dir.path(), false);
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        manager
+            .record(
+                "workbuddy",
+                ProviderRun {
+                    status: "claimed".into(),
+                    message: "领取 1 个".into(),
+                    reward: Some(100),
+                    streak: Some(3),
+                    accounts: vec![
+                        CheckinAccountRow {
+                            uid: "acct-a".into(),
+                            nickname: "甲".into(),
+                            status: "claimed".into(),
+                            reward: Some(100),
+                            streak: Some(3),
+                            message: "签到成功".into(),
+                        },
+                        CheckinAccountRow {
+                            uid: "acct-b".into(),
+                            nickname: "乙".into(),
+                            status: "unavailable".into(),
+                            reward: None,
+                            streak: None,
+                            message: "今天还没有签到".into(),
+                        },
+                    ],
+                    attempted: true,
+                },
+                &today,
+            )
+            .await
+            .unwrap();
+        // Check in only acct-b: acct-a's row stays as it was.
+        manager
+            .merge_account_rows(
+                "workbuddy",
+                vec![CheckinAccountRow {
+                    uid: "acct-b".into(),
+                    nickname: "乙".into(),
+                    status: "claimed".into(),
+                    reward: Some(50),
+                    streak: Some(2),
+                    message: "签到成功".into(),
+                }],
+                true,
+            )
+            .await
+            .unwrap();
+        let view = manager.overview_for_test(&today).await;
+        let last = view.last.get("workbuddy").unwrap();
+        assert_eq!(last.accounts.len(), 2);
+        let a = last.accounts.iter().find(|r| r.uid == "acct-a").unwrap();
+        assert_eq!(a.status, "claimed");
+        assert_eq!(a.reward, Some(100));
+        let b = last.accounts.iter().find(|r| r.uid == "acct-b").unwrap();
+        assert_eq!(b.status, "claimed");
+        assert_eq!(b.reward, Some(50));
+        assert_eq!(last.status, "claimed");
+        assert_eq!(last.reward, Some(150));
+        // A failure for acct-b keeps acct-a's success and shows one error.
+        manager
+            .merge_account_rows(
+                "workbuddy",
+                vec![CheckinAccountRow {
+                    uid: "acct-b".into(),
+                    nickname: "乙".into(),
+                    status: "error".into(),
+                    reward: None,
+                    streak: None,
+                    message: "网络错误".into(),
+                }],
+                true,
+            )
+            .await
+            .unwrap();
+        let view = manager.overview_for_test(&today).await;
+        let last = view.last.get("workbuddy").unwrap();
+        assert_eq!(last.accounts.len(), 2);
+        assert_eq!(last.status, "partial");
+        assert_eq!(last.reward, Some(100));
     }
 }

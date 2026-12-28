@@ -170,6 +170,8 @@ export type ActiveRequest = {
   model: string;
   effort: ReasoningEffort | "light" | "extra_high" | null;
   streaming: boolean;
+  queue_since_ms: number | null;
+  queue_position: number | null;
 };
 
 export const relayActivity = (after: number | null) =>
@@ -230,6 +232,161 @@ export const checkinOverview = () => call<CheckinOverview>("checkin_overview");
 export const checkinSetAuto = (provider: string, enabled: boolean) =>
   call<CheckinOverview>("checkin_set_auto", { provider, enabled });
 export const checkinRun = () => call<CheckinOverview>("checkin_run");
+
+// --- Virtual devices (Trae multi-account check-in) ------------------------------
+
+export type DeviceProfile = {
+  brand: string;
+  deviceType: string;
+  osVersion: string;
+  appVersion: string;
+};
+
+export type DailyObservation = {
+  day: string;
+  uid: string;
+  deviceId: string;
+  checkedIn: boolean | null;
+  didCheckedIn: boolean | null;
+  outcome: "claimed" | "already" | "device" | "error" | null;
+  reward: number | null;
+  credits: number | null;
+  extraCredits: number | null;
+  message: string | null;
+  attemptedAt: string | null;
+};
+
+/** `active` in use · `disabled` held for its account · `archived` retired. */
+export type VirtualDeviceState = "active" | "disabled" | "archived";
+
+export type VirtualDeviceView = {
+  id: string;
+  name: string;
+  deviceId: string;
+  shortId: string;
+  profile: DeviceProfile;
+  state: VirtualDeviceState;
+  boundUid: string | null;
+  boundNickname: string | null;
+  accountAvailable: boolean;
+  createdAt: string;
+  boundAt: string | null;
+  disabledAt: string | null;
+  disabledReason: string | null;
+  disabledByNickname: string | null;
+  archivedAt: string | null;
+  archivedReason: string | null;
+  claims: number;
+  lastClaimedDay: string | null;
+  lastReward: number | null;
+  today: DailyObservation | null;
+};
+
+export type DeviceAccountBrief = {
+  uid: string;
+  nickname: string;
+  active: boolean;
+  refreshable: boolean;
+};
+
+export type DeviceHost = {
+  platform: string;
+  target: string;
+  osVersion: string;
+  deviceId: string;
+};
+
+export type DevicesOverview = {
+  today: string;
+  devices: VirtualDeviceView[];
+  /** Trae accounts with no held device (auto-allocation candidates). */
+  unbound: DeviceAccountBrief[];
+  accounts: DeviceAccountBrief[];
+  host: DeviceHost;
+};
+
+export type DeviceEvent = {
+  at: string;
+  kind: "bound" | "disabled" | "enabled" | "archived" | "restored" | "claim" | string;
+  uid: string;
+  nickname: string;
+  deviceId: string;
+  note: string;
+};
+
+export type TraeCheckinOutcome = {
+  uid: string;
+  nickname: string;
+  deviceId: string;
+  deviceName: string | null;
+  outcome:
+    | "claimed"
+    | "already"
+    | "device"
+    | "no_device"
+    | "disabled_device"
+    | "activity_off"
+    | "skipped"
+    | "error"
+    | string;
+  reward: number | null;
+  message: string;
+  checkedIn: boolean | null;
+  didCheckedIn: boolean | null;
+};
+
+export type TraeCheckinReport = {
+  day: string;
+  finishedAt: string;
+  claimed: boolean;
+  results: TraeCheckinOutcome[];
+  claimedCount: number;
+  alreadyCount: number;
+  deviceLimitedCount: number;
+  failedCount: number;
+};
+
+/** One Trae account as shown on the "账号签到" page. */
+export type TraeCheckinAccount = {
+  uid: string;
+  nickname: string;
+  active: boolean;
+  /** `assigned` (active device bound) · `no_device` · `disabled` */
+  state: "assigned" | "no_device" | "disabled" | string;
+  deviceName: string | null;
+  devicePlatform: string | null;
+  today: DailyObservation | null;
+};
+
+export type TraeCheckinQueue = {
+  day: string;
+  accounts: TraeCheckinAccount[];
+  readyCount: number;
+  unassignedCount: number;
+};
+
+export const virtualDevicesOverview = () => call<DevicesOverview>("virtual_devices_overview");
+export const virtualDevicesCreateSpare = (platform?: "windows" | "macos", name?: string) =>
+  call<DevicesOverview>("virtual_devices_create_spare", { platform: platform ?? null, name: name ?? null });
+export const virtualDevicesBind = (device: string, uid: string) =>
+  call<DevicesOverview>("virtual_devices_bind", { device, uid });
+export const virtualDevicesRename = (device: string, name: string) =>
+  call<DevicesOverview>("virtual_devices_rename", { device, name });
+export const virtualDevicesDisable = (device: string, reason?: string) =>
+  call<DevicesOverview>("virtual_devices_disable", { device, reason: reason ?? null });
+export const virtualDevicesEnable = (device: string) =>
+  call<DevicesOverview>("virtual_devices_enable", { device });
+export const virtualDevicesArchive = (device: string, reason?: string) =>
+  call<DevicesOverview>("virtual_devices_archive", { device, reason: reason ?? null });
+export const virtualDevicesRestore = (device: string) =>
+  call<DevicesOverview>("virtual_devices_restore", { device });
+export const virtualDevicesAssignAll = () => call<DevicesOverview>("virtual_devices_assign_all");
+export const virtualDevicesEvents = (limit?: number) =>
+  call<DeviceEvent[]>("virtual_devices_events", { limit: limit ?? null });
+export const traeCheckinRun = (claim = true, uids?: string[]) =>
+  call<TraeCheckinReport>("trae_checkin_run", { claim, uids: uids ?? null });
+/** Per-account Trae check-in availability (assigned device / needs assignment). */
+export const traeCheckinAccounts = () => call<TraeCheckinQueue>("trae_checkin_accounts");
 
 export type WorkBuddyStatus = {
   encrypted?: boolean;
@@ -299,6 +456,16 @@ export const traeCloudCancelAdd = () =>
   call<void>("trae_cloud_cancel_add");
 export const traeCloudSwitch = (uid: string) =>
   call<TraeCloudAccounts>("trae_cloud_switch", { uid });
+export type TraeCloudRenewResult = {
+  uid: string;
+  expiresAt: string | null;
+  error: string | null;
+};
+export type TraeCloudRenewReport = {
+  results: TraeCloudRenewResult[];
+};
+export const traeCloudRenew = () =>
+  call<TraeCloudRenewReport>("trae_cloud_renew");
 export const traeCloudRemove = (uid: string) =>
   call<TraeCloudAccounts>("trae_cloud_remove", { uid });
 export const traeCloudRename = (uid: string, name: string) =>
@@ -364,6 +531,23 @@ export type WorkBuddyCloudRenewReport = {
 };
 export const workbuddyCloudRenew = () =>
   call<WorkBuddyCloudRenewReport>("workbuddy_cloud_renew");
+
+export type WorkBuddyCloudCheckinResult = {
+  uid: string;
+  outcome: {
+    credit: number;
+    streakDays: number;
+    cumulativeDays: number;
+    tomorrowCredit: number;
+    already: boolean;
+    message: string;
+  } | null;
+  error: string | null;
+};
+
+/** Manual one-account WorkBuddy check-in (only that account is touched). */
+export const workbuddyCloudCheckin = (uid: string) =>
+  call<WorkBuddyCloudCheckinResult>("workbuddy_cloud_checkin", { uid });
 
 export const workbuddySetAuth = (input: {
   accessToken: string;
@@ -437,6 +621,7 @@ export type Interaction = {
   stream: boolean; bytes: number; messages: number; tools: number;
   converted: number | null; sent: number | null; upstream: number | null; headers: number | null;
   first: number | null; thinking: number | null; thought_ms: number; fragments: number;
+  queue_ms: number; queue_position: number | null; queue_start_position: number | null; queue_since_ms: number | null;
   cache_read: number | null; cache_write: number | null; credit: number | null; cache_unknown: boolean;
   input: number | null; raw: string | null; finish: string | null;
   parts: InteractionPart[]; clipped: boolean; dropped: boolean;

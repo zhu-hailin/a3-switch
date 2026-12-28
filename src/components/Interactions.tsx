@@ -28,11 +28,14 @@ export function Interactions({ provider, onBack }: { provider: string; onBack: (
       clearTimeout(timer);
     };
   }, [provider, epoch]);
-  // Only finished rows trigger a trajectory refresh: a streaming row bumps its
-  // revision several times a second and would otherwise re-fetch the page
-  // continuously while a reply is being generated.
+  // Finished rows and phase/queue transitions refresh the trajectory. Plain
+  // streaming tokens do not, so generating replies never re-fetch per token.
   const stamp = useMemo(
-    () => rows.map((row) => (row.done ? row.id + ":" + row.revision : row.id + ":live")).join(","),
+    () => rows.map((row) => {
+      if (row.done) return `${row.id}:${row.revision}`;
+      if (row.phase === "上游排队") return `${row.id}:q:${row.revision}`;
+      return `${row.id}:live:${row.phase}`;
+    }).join(","),
     [rows]
   );
   return (
