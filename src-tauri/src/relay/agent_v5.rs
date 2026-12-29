@@ -274,7 +274,7 @@ fn random_hex(bytes: usize) -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn text_of(content: Option<&Value>) -> String {
+pub(super) fn text_of(content: Option<&Value>) -> String {
     match content {
         Some(Value::String(text)) => text.clone(),
         Some(Value::Array(parts)) => parts
@@ -569,7 +569,8 @@ fn normalize_schema(parameters: Option<&Value>) -> (String, Value) {
     (value.to_string(), value)
 }
 
-/// Offered client functions in original wire order. `tool_choice: none`
+/// Offered client functions in stable name order, independent of the order
+/// the client listed them. `tool_choice: none`
 /// suppresses tools; a named function or `required` limits to what applies.
 pub fn declared_tools(tools: &[Value], choice: Option<&Value>) -> Vec<ToolDecl> {
     let (choice_kind, choice_name) = match choice {
@@ -629,6 +630,12 @@ pub fn declared_tools(tools: &[Value], choice: Option<&Value>) -> Vec<ToolDecl> 
             schema_value,
         });
     }
+    // Native v5 carries every declared tool in one prompt prefix. Clients
+    // (and their MCP servers) can list the same tools in a different order
+    // between turns; sorting keeps tools[]/mcp_tool_names byte-stable and
+    // lets the provider reuse the cached prefix. The Raw Chat path already
+    // sorts tool names in the same way.
+    out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
@@ -1083,7 +1090,87 @@ pub struct PendingCall {
     pub id: String,
     pub name: String,
     pub target: String,
+    /// Zero-based position the upstream reported for this call. Used to attach
+    /// id-less fragments and tool_call_done events to the right call.
+    pub index: Option<u64>,
+    /// Set from tool_call_done.status. Attached by tool_call_id first, index second.
+    pub done_status: Option<String>,
+    /// True only after `tool_call_done {status:"completed"}`; other terminal
+    /// statuses or a missing done event leave this false.
+    pub completed: bool,
+    /// Non-empty when `tool_call_done.status` was not `completed`.
+    pub bad_status: Option<String>,
     pieces: Vec<Value>,
+}
+
+fn parse_u64_field(d: &Value, key: &str) -> Option<u64> {
+    let v = d.get(key)?;
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    if let Some(n) = v.as_i64() {
+        return (n >= 0).then_some(n as u64);
+    }
+    if let Some(s) = v.as_str() {
+        return s.trim().parse::<u64>().ok();
+    }
+    None
+}
+
+/// Non-empty `tool_call_id` (or `id`) from a native tool event. An empty or
+/// non-string value is treated as absent, never stringified into an id.
+fn native_call_id(d: &Value) -> String {
+    for key in ["tool_call_id", "id"] {
+        if let Some(s) = d.get(key).and_then(Value::as_str) {
+            let s = s.trim();
+            if !s.is_empty() {
+                return s.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// Locate the PendingCall a tool_call_delta / tool_call_done refers to.
+/// Resolution order: exact tool_call_id, then index; an id-less, index-less
+/// fragment is only safe when exactly one call is still open.
+fn native_call_slot(calls: &mut Vec<PendingCall>, id: &str, index: Option<u64>) -> Result<usize, ApiError> {
+    if !id.is_empty() {
+        if let Some(pos) = calls.iter().position(|c| c.id == id) {
+            if index.is_some_and(|idx| {
+                calls[pos].index.is_some_and(|old| old != idx)
+                    || calls.iter().enumerate().any(|(i, c)| i != pos && c.index == Some(idx))
+            }) {
+                return Err(ApiError::upstream("Trae 并行工具调用的 ID 与索引冲突。"));
+            }
+            return Ok(pos);
+        }
+    }
+    if let Some(idx) = index {
+        if let Some(pos) = calls.iter().position(|c| c.index == Some(idx)) {
+            if !id.is_empty() && !calls[pos].id.is_empty() && id != calls[pos].id {
+                return Err(ApiError::upstream("Trae 并行工具调用的 ID 与索引冲突。"));
+            }
+            if !id.is_empty() && calls[pos].id.is_empty() {
+                calls[pos].id = id.to_string();
+            }
+            return Ok(pos);
+        }
+    }
+    if id.is_empty() && index.is_none() {
+        let mut open = calls.iter().enumerate().filter(|(_, c)| c.done_status.is_none());
+        if let Some((pos, _)) = open.next() {
+            if open.next().is_some() {
+                return Err(ApiError::upstream("Trae 并行工具参数缺少 ID 和索引，无法确认归属。"));
+            }
+            return Ok(pos);
+        }
+    }
+    let mut call = PendingCall::default();
+    call.id = id.to_string();
+    call.index = index;
+    calls.push(call);
+    Ok(calls.len() - 1)
 }
 
 /// Output from one native v5 HTTP turn, independent of the relay's API shape.
@@ -1105,6 +1192,8 @@ pub enum V5StreamEvent {
 /// Followed native context for `ToolSearch` and `DeferExecuteTool` rounds.
 #[derive(Clone)]
 pub struct V5Continuation {
+    pub(super) added_history: usize,
+    pub(super) can_resume: bool,
     pub context_id: String,
     /// Native turn id (`turn.user_message_id`), the key Trae books usage under.
     pub user_message_id: String,
@@ -1118,8 +1207,24 @@ pub struct V5Continuation {
 }
 
 impl V5Continuation {
+    fn apply_history(&mut self, event: &Value) {
+        let Some(id) = event["history"]["history_id"].as_str().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let replaced = event["replaces_history_ids"].as_array();
+        let removed = |old: &String| replaced.is_some_and(|ids| ids.iter().any(|v| v.as_str() == Some(old)));
+        let at = self.history_ids.iter().position(removed);
+        self.history_ids.retain(|old| !removed(old));
+        if !self.history_ids.iter().any(|v| v == id) {
+            self.history_ids.insert(at.unwrap_or(self.history_ids.len()), id.to_owned());
+            self.added_history += 1;
+        }
+    }
+
     pub fn from_template(template: &Value, context_id: String, history_ids: Vec<String>) -> Self {
         Self {
+            added_history: 0,
+            can_resume: true,
             context_id,
             user_message_id: template["turn"]["user_message_id"]
                 .as_str()
@@ -1293,6 +1398,7 @@ fn effective_usage(raw: &Value) -> Option<Value> {
 }
 
 pub struct V5Seen {
+    missing_history: bool,
     pub calls: Vec<super::convert::ToolFragment>,
     pub pending: Vec<PendingCall>,
     pub finish: String,
@@ -1319,6 +1425,7 @@ async fn read_one_round(
     let mut progress = std::time::Instant::now();
     let idle_limit = std::time::Duration::from_secs(240);
     let mut seen = V5Seen {
+        missing_history: false,
         calls: Vec::new(),
         pending: Vec::new(),
         finish: String::new(),
@@ -1398,12 +1505,11 @@ async fn read_one_round(
                         .unwrap_or_default();
                     if !ctx.is_empty() {
                         match cont.as_mut() {
-                            Some(c) if c.context_id.is_empty() => c.context_id = ctx,
+                            Some(c) => c.context_id = ctx,
                             None => {
                                 *cont =
                                     Some(V5Continuation::from_template(template, ctx, Vec::new()))
                             }
-                            _ => {}
                         }
                     } else if cont.is_none() {
                         *cont = Some(V5Continuation::from_template(
@@ -1414,17 +1520,16 @@ async fn read_one_round(
                     }
                 }
                 "history" => {
-                    if let Some(hid) = d
-                        .get("history")
-                        .and_then(|h| h.get("history_id"))
-                        .and_then(Value::as_str)
-                    {
-                        if let Some(c) = cont.as_mut() {
-                            if !c.history_ids.iter().any(|x| x == hid) {
-                                c.history_ids.push(hid.to_string());
-                            }
-                        }
+                    if let Some(c) = cont.as_mut() {
+                        c.apply_history(d);
                     }
+                }
+                "missing_history" => {
+                    if queue_open {
+                        emit(V5StreamEvent::Queue(super::gateway::QueueEvent::End));
+                    }
+                    seen.missing_history = true;
+                    return Ok(seen);
                 }
                 "reasoning_delta" => {
                     if let Some(delta) = d
@@ -1447,65 +1552,56 @@ async fn read_one_round(
                     }
                 }
                 "tool_call_delta" => {
-                    let id = d
-                        .get("tool_call_id")
-                        .map(|v| {
-                            v.as_str()
-                                .map(str::to_string)
-                                .unwrap_or_else(|| v.to_string())
-                        })
-                        .or_else(|| {
-                            d.get("id").map(|v| {
-                                v.as_str()
-                                    .map(str::to_string)
-                                    .unwrap_or_else(|| v.to_string())
-                            })
-                        })
-                        .or_else(|| {
-                            d.get("index").map(|v| {
-                                v.as_str()
-                                    .map(str::to_string)
-                                    .unwrap_or_else(|| v.to_string())
-                            })
-                        })
-                        .unwrap_or_default();
-                    if !id.is_empty() || d.get("tool_name").and_then(Value::as_str).is_some() {
-                        let key = if id.is_empty() {
-                            format!(
-                                "name:{}",
-                                d.get("tool_name").and_then(Value::as_str).unwrap_or("")
-                            )
-                        } else {
-                            id.clone()
-                        };
-                        let pos = calls.iter().position(|c| {
-                            (if c.id.is_empty() {
-                                format!("name:{}", c.name)
-                            } else {
-                                c.id.clone()
-                            }) == key
-                        });
-                        let index = pos.unwrap_or_else(|| {
-                            calls.push(PendingCall::default());
-                            calls.len() - 1
-                        });
-                        if !id.is_empty() {
-                            calls[index].id = id;
+                    // Native v5 sends tool_call_id, tool_name, index,
+                    // arguments_delta and execution_target on every delta.
+                    // tool_call_id is the primary key; index is the fallback;
+                    // anonymous continuations require one unambiguous open call.
+                    let id = native_call_id(d);
+                    let index = parse_u64_field(d, "index");
+                    let tool_name = d
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let piece = d.get("arguments_delta").filter(|v| !v.is_null());
+                    let target = d.get("execution_target").and_then(Value::as_str);
+                    let useful = piece.is_some_and(|p| p.as_str() != Some(""));
+                    if !id.is_empty() || index.is_some() || tool_name.is_some() || useful {
+                        let slot = native_call_slot(&mut calls, &id, index)?;
+                        if id.is_empty() && index.is_none() && calls[slot].name.is_empty() && tool_name.is_none() {
+                            return Err(ApiError::upstream("Trae 工具参数没有对应的未完成调用。"));
                         }
-                        if let Some(n) = d
-                            .get("tool_name")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            calls[index].name = n.to_string();
+                        if calls[slot].index.is_none() {
+                            calls[slot].index = index;
                         }
-                        if let Some(t) = d.get("execution_target").and_then(Value::as_str) {
-                            calls[index].target = t.to_string();
+                        if let Some(t) = target {
+                            calls[slot].target = t.to_string();
                         }
-                        if let Some(piece) = d.get("arguments_delta").filter(|v| !v.is_null()) {
-                            if piece.as_str() != Some("") {
-                                calls[index].pieces.push(piece.clone());
+                        if let Some(name) = tool_name {
+                            if calls[slot].name.is_empty() {
+                                calls[slot].name = name.to_string();
                             }
+                        }
+                        if let Some(piece) = piece.filter(|p| p.as_str() != Some("")) {
+                            calls[slot].pieces.push(piece.clone());
+                        }
+                        progress = std::time::Instant::now();
+                    }
+                }
+                "tool_call_done" => {
+                    // Terminal marker for one call: {tool_call_id, index, status}.
+                    // Attach it to the collected call (or create the slot so a
+                    // later delta can fill it). Only "completed" succeeds.
+                    let id = native_call_id(d);
+                    let index = parse_u64_field(d, "index");
+                    let status = d.get("status").and_then(Value::as_str).unwrap_or("");
+                    if (!id.is_empty() || index.is_some()) && !status.is_empty() {
+                        let slot = native_call_slot(&mut calls, &id, index)?;
+                        calls[slot].done_status = Some(status.to_string());
+                        if status == "completed" {
+                            calls[slot].completed = true;
+                        } else {
+                            calls[slot].bad_status = Some(status.to_string());
                         }
                         progress = std::time::Instant::now();
                     }
@@ -1550,12 +1646,88 @@ async fn read_one_round(
     // Native tool calls are materialized only once the turn completes. A
     // declared direct call, or a DeferExecuteTool call unwrapped to a declared
     // client function, is returned; ToolSearch stays internal to the loop.
-    if seen.finish == "tool_calls" && (calls.is_empty() || calls.iter().any(|c| c.name.is_empty())) {
+    //
+    // Slots with neither id/index, name, pieces, done marker nor a failed done
+    // status are ghosts (for example an event with no usable field) and are not
+    // calls.
+    let calls: Vec<PendingCall> = calls
+        .into_iter()
+        .filter(|c| {
+            c.bad_status.is_some()
+                || !c.id.is_empty()
+                || c.index.is_some()
+                || !c.name.is_empty()
+                || c.done_status.is_some()
+                || !c.pieces.is_empty()
+        })
+        .collect();
+    // tool_call_done is the native completion marker. Only "completed" closes a
+    // call successfully; a terminal non-completed status is reported explicitly
+    // with metadata only (id, index, tool name, status; never arguments).
+    if let Some(bad) = calls.iter().find(|c| c.bad_status.is_some()) {
+        super::log::write(&format!(
+            "trae native v5 tool call not completed id={:?} index={:?} name={:?} status={}",
+            bad.id,
+            bad.index,
+            bad.name,
+            bad.bad_status.as_deref().unwrap_or("")
+        ));
+        return Err(ApiError::upstream(format!(
+            "Trae 原生 v5 工具调用未完成: {} status={}",
+            if bad.name.is_empty() { &bad.id } else { &bad.name },
+            bad.bad_status.as_deref().unwrap_or("")
+        )));
+    }
+    let named_count = calls.iter().filter(|c| !c.name.is_empty()).count();
+    let nameless: Vec<String> = calls
+        .iter()
+        .filter(|c| c.name.is_empty())
+        .map(|c| {
+            format!(
+                "{}#{:?}:{}{}",
+                if c.id.is_empty() { "<no-id>" } else { &c.id },
+                c.index,
+                c.pieces.len(),
+                c.done_status
+                    .as_deref()
+                    .map(|s| format!(":{s}"))
+                    .unwrap_or_default()
+            )
+        })
+        .collect();
+    // A tool_calls finish with no named call at all (no delta accepted, only
+    // done markers, or only nameless fragments) stays an explicit retryable
+    // error; it must never degrade into a silent stop.
+    if seen.finish == "tool_calls" && named_count == 0 {
+        super::log::write(&format!(
+            "trae native v5 incomplete tool_calls: no named tool call (nameless={} detail=[{}])",
+            nameless.len(),
+            nameless.join(",")
+        ));
         return Err(ApiError::upstream(
             "Trae 返回了 tool_calls，但缺少完整的工具调用。请重试本轮。",
         ));
     }
-    seen.pending = calls.into_iter().filter(|c| !c.name.is_empty()).collect();
+    // At least one named call exists beside malformed nameless slots: keep the
+    // named calls (partial-success behavior), and record only metadata about
+    // what was dropped.
+    if named_count > 0 && !nameless.is_empty() {
+        super::log::write(&format!(
+            "trae native v5 dropped nameless tool calls count={} named={} finish={} detail=[{}]",
+            nameless.len(),
+            named_count,
+            seen.finish,
+            nameless.join(",")
+        ));
+    }
+    let pending: Vec<PendingCall> = calls.into_iter().filter(|c| !c.name.is_empty()).collect();
+    // A named, non-ToolSearch call implies a tool round even when the finish
+    // token was missing or not exactly "tool_calls" (missing finish_reason,
+    // "ToolCalls", "function_call", "call"). ToolSearch-only stays internal.
+    if seen.finish != "tool_calls" && pending.iter().any(|c| c.name != "ToolSearch") {
+        seen.finish = "tool_calls".to_string();
+    }
+    seen.pending = pending;
     if seen.pending.iter().any(|c| c.name != "ToolSearch") {
         let mut out = Vec::new();
         for call in seen.pending.iter().filter(|c| c.name != "ToolSearch") {
@@ -1662,20 +1834,24 @@ pub async fn run_v5_stream(
         Result<Option<super::gateway::SettledUsage>, String>,
     >,
     mut emit: impl FnMut(V5StreamEvent) -> Result<(), ApiError>,
-) -> Result<(), ApiError> {
-    let (mut response, receipt, declared) = first;
-    let template = receipt.template.clone();
+) -> Result<V5Continuation, ApiError> {
+    let (mut response, mut receipt, declared) = first;
+    let mut template = receipt.template.clone();
     let mut cont = Some(receipt.continuation.clone());
     let token = receipt.token.clone();
     let uid = receipt.uid.clone();
     let base_url = receipt.base_url.clone();
     let mut agg: Option<Value> = None;
     let mut settle_usage = Some(settle_usage);
+    let mut output_started = false;
     for _round in 0..MAX_DISCOVERY_ROUNDS {
         let mut emit_error: Option<ApiError> = None;
         let seen = {
             let sink = &mut emit;
             let mut forward = |ev: V5StreamEvent| {
+                if !matches!(&ev, V5StreamEvent::Queue(_)) {
+                    output_started = true;
+                }
                 if emit_error.is_none() {
                     if let Err(e) = sink(ev) {
                         emit_error = Some(e);
@@ -1694,6 +1870,25 @@ pub async fn run_v5_stream(
         };
         if let Some(e) = emit_error {
             return Err(e);
+        }
+        if seen.missing_history {
+            let missing = || ApiError::upstream("Trae 历史引用失效，请重试本轮。");
+            let backup = receipt.recovery.take().ok_or_else(missing)?;
+            backup.history.forget(&receipt.continuation.history_ids);
+            if output_started || _round != 0 || agg.is_some() {
+                return Err(missing());
+            }
+            let req = backup.request;
+            let (mut full, _, _, _) = build_v5_request_sticky_with_images(
+                &req.requested_model, &req.messages, &req.tools, req.choice.as_ref(),
+                req.effort, &uid, &req.session_seed, Utc::now(), backup.images.as_ref(),
+            )?;
+            full["turn"] = template["turn"].clone();
+            template = full;
+            cont = Some(V5Continuation::from_template(&template, String::new(), vec![]));
+            super::log::write("trae v5 missing_history: resending full input before output");
+            response = send_continuation(super::agent_native::seal_value(&template)?, &token, &uid, &base_url).await?;
+            continue;
         }
         if seen.stalled {
             return Err(ApiError::new(
@@ -1741,12 +1936,21 @@ pub async fn run_v5_stream(
                 emit(V5StreamEvent::Usage(effective))?;
             }
             let finish = seen.finish;
+            // Only confirmed native DeferExecuteTool IDs can be referenced by
+            // the next input.tool_results. Synthetic IDs require full replay.
+            if !seen.calls.iter().all(|out| seen.pending.iter().any(|p|
+                p.id == out.id && p.name == "DeferExecuteTool"
+            )) {
+                if let Some(c) = cont.as_mut() {
+                    c.can_resume = false;
+                }
+            }
             emit(V5StreamEvent::ToolCalls(seen.calls))?;
             emit(V5StreamEvent::Done {
                 finish_reason: Some(finish),
                 tool_calls: true,
             })?;
-            return Ok(());
+            return cont.ok_or_else(|| ApiError::upstream("Trae 缺少本轮上下文"));
         }
         let searches: Vec<&PendingCall> = seen
             .pending
@@ -1830,7 +2034,7 @@ pub async fn run_v5_stream(
             finish_reason: Some(seen.finish),
             tool_calls: false,
         })?;
-        return Ok(());
+        return cont.ok_or_else(|| ApiError::upstream("Trae 缺少本轮上下文"));
     }
     Err(ApiError::upstream("Trae 原生 v5 的工具发现轮次超过上限。"))
 }
@@ -2155,6 +2359,59 @@ mod tests {
         );
         assert!(declared_tools(&tools, Some(&json!("none"))).is_empty());
         assert_eq!(declared_tools(&tools, Some(&json!("auto"))).len(), 2);
+        // Same tools in a different client order must produce the identical
+        // declarations and prompt prefix so the provider can reuse its cache.
+        let reversed = vec![tools[1].clone(), tools[0].clone()];
+        let ordered = declared_tools(&tools, None);
+        let reordered = declared_tools(&reversed, None);
+        assert_eq!(
+            ordered.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["alpha", "beta"]
+        );
+        assert_eq!(
+            reordered.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["alpha", "beta"]
+        );
+        let (first, first_sealed, _, _) = build_v5_request(
+            "deepseek-v4.1-flash-1214",
+            &[json!({"role":"user","content":"Hello"})],
+            &tools,
+            None,
+            Effort::Low,
+            "123456789012345",
+            Utc::now(),
+        )
+        .unwrap();
+        let (second, second_sealed, _, _) = build_v5_request(
+            "deepseek-v4.1-flash-1214",
+            &[json!({"role":"user","content":"Hello"})],
+            &reversed,
+            None,
+            Effort::Low,
+            "123456789012345",
+            Utc::now(),
+        )
+        .unwrap();
+        let a = decode(&first_sealed);
+        let b = decode(&second_sealed);
+        assert_eq!(
+            a["run_context"]["capabilities"]["mcp_tool_names"],
+            b["run_context"]["capabilities"]["mcp_tool_names"]
+        );
+        assert_eq!(
+            a["input"]["user_message"]["messages"],
+            b["input"]["user_message"]["messages"]
+        );
+        assert_eq!(
+            first["run_context"]["capabilities"]["mcp_tools"][0]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>(),
+            vec!["alpha".to_string(), "beta".to_string()]
+        );
+        let _ = second;
         let messages = vec![json!({"role":"user","content":"Hello"})];
         let (_, _, _, declared) = build_v5_request(
             "glm-5.3-flash",
@@ -2247,6 +2504,328 @@ mod tests {
         let response = axum::http::Response::new(end).into();
         assert!(read_one_round(response, &mut None, &mut None, &json!({}), &mut |_| {}, &declared)
             .await.is_err());
+    }
+
+    // ---- native v5 tool_call_delta / tool_call_done materialization ----------
+    // Mock SSE sequences follow the observed native v5 event shapes:
+    // tool_call_delta {tool_call_id, tool_name, index, execution_target,
+    // arguments_delta} and tool_call_done {tool_call_id, index, status}, closed
+    // by request_completion {finish_reason, status}.
+
+    fn tc_wire(events: &[(&str, Value)]) -> String {
+        let mut wire = String::new();
+        for (name, data) in events {
+            wire.push_str(&format!("event: {name}\ndata: {data}\n\n"));
+        }
+        wire
+    }
+
+    fn tc_delta(id: &str, index: u64, name: &str, args: &str) -> (&'static str, Value) {
+        ("tool_call_delta", json!({
+            "tool_call_id": id, "tool_name": name, "index": index,
+            "execution_target": "client", "arguments_delta": args,
+        }))
+    }
+
+    fn tc_done(id: &str, index: u64, status: &str) -> (&'static str, Value) {
+        ("tool_call_done", json!({"tool_call_id": id, "index": index, "status": status}))
+    }
+
+    fn tc_completion(finish: &str) -> (&'static str, Value) {
+        ("request_completion", json!({"finish_reason": finish, "status": "completed"}))
+    }
+
+    fn tc_decls() -> Vec<ToolDecl> {
+        declared_tools(
+            &[
+                json!({"type":"function","function":{"name":"Bash","description":"Run a shell command","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}),
+                json!({"type":"function","function":{"name":"Read","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}),
+            ],
+            None,
+        )
+    }
+
+    async fn tc_round(wire: &str, declared: &[ToolDecl]) -> Result<V5Seen, ApiError> {
+        let response = axum::http::Response::new(wire.to_string()).into();
+        read_one_round(response, &mut None, &mut None, &json!({}), &mut |_| {}, declared).await
+    }
+
+    #[test]
+    fn history_replaces_in_order_without_duplicate_ids() {
+        let mut c = V5Continuation::from_template(&json!({}), "ctx".into(),
+            vec!["a".into(), "b".into(), "c".into()]);
+        let event = json!({"history":{"history_id":"compact"},"replaces_history_ids":["a","b"]});
+        c.apply_history(&event);
+        c.apply_history(&event);
+        assert_eq!(c.history_ids, ["compact","c"]);
+        assert_eq!(c.added_history, 1);
+    }
+
+    #[test]
+    fn anonymous_delta_requires_one_open_call() {
+        let mut calls = vec![];
+        native_call_slot(&mut calls, "a", Some(0)).unwrap();
+        native_call_slot(&mut calls, "b", Some(1)).unwrap();
+        assert!(native_call_slot(&mut calls, "", None).is_err());
+        assert!(native_call_slot(&mut calls, "c", Some(1)).is_err());
+        assert!(native_call_slot(&mut calls, "a", Some(1)).is_err());
+        calls[1].done_status = Some("completed".into());
+        assert_eq!(native_call_slot(&mut calls, "", None).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn v5_two_defer_deltas_with_done_complete_one_bash_call() {
+        let declared = tc_decls();
+        let wire = tc_wire(&[
+            ("reasoning_done", json!({})),
+            tc_delta("call_00_A", 0, "DeferExecuteTool", "{\"toolName\":\"Bash\","),
+            tc_delta("call_00_A", 0, "DeferExecuteTool", "\"params\":{\"command\":\"echo 1\"}}"),
+            ("token_usage", json!({"prompt_tokens":100,"completion_tokens":5,"total_tokens":105})),
+            tc_done("call_00_A", 0, "completed"),
+            tc_completion("tool_calls"),
+        ]);
+        let seen = tc_round(&wire, &declared).await.unwrap();
+        assert_eq!(seen.pending.len(), 1);
+        assert_eq!(seen.pending[0].id, "call_00_A");
+        assert_eq!(seen.pending[0].index, Some(0));
+        assert_eq!(seen.pending[0].done_status.as_deref(), Some("completed"));
+        assert!(seen.pending[0].completed);
+        assert!(seen.pending[0].bad_status.is_none());
+        assert_eq!(seen.calls.len(), 1);
+        assert_eq!(seen.calls[0].name, "Bash");
+        assert_eq!(seen.calls[0].id, "call_00_A");
+        let args: Value = serde_json::from_str(&seen.calls[0].arguments).unwrap();
+        assert_eq!(args["command"], "echo 1");
+    }
+
+    #[tokio::test]
+    async fn v5_fragment_without_id_or_name_merges_by_index() {
+        let declared = tc_decls();
+        // First delta is complete; the follow-up carries only index, target and
+        // arguments (no tool_call_id, no tool_name). 0.1.23 used to 502 here.
+        let wire = tc_wire(&[
+            tc_delta("call_00_F4", 0, "DeferExecuteTool", "{\"toolName\":\"Bash\","),
+            ("tool_call_delta", json!({"index":0,"execution_target":"client","arguments_delta":"\"params\":{\"command\":\"echo 1\"}}"})),
+            tc_done("call_00_F4", 0, "completed"),
+            tc_completion("tool_calls"),
+        ]);
+        let seen = tc_round(&wire, &declared).await.unwrap();
+        assert_eq!(seen.pending.len(), 1);
+        assert_eq!(seen.pending[0].id, "call_00_F4");
+        assert_eq!(seen.pending[0].pieces.len(), 2, "both pieces must be kept");
+        assert_eq!(seen.calls.len(), 1);
+        assert_eq!(seen.calls[0].name, "Bash");
+        let args: Value = serde_json::from_str(&seen.calls[0].arguments).unwrap();
+        assert_eq!(args["command"], "echo 1");
+    }
+
+    #[tokio::test]
+    async fn v5_done_only_with_tool_calls_finish_is_explicit_502() {
+        let declared = tc_decls();
+        let wire = tc_wire(&[
+            tc_done("call_00_F5", 0, "completed"),
+            tc_completion("tool_calls"),
+        ]);
+        let err = tc_round(&wire, &declared).await.err().expect("must be an explicit error");
+        assert_eq!(err.status, axum::http::StatusCode::BAD_GATEWAY);
+        assert_eq!(err.message, "Trae 返回了 tool_calls，但缺少完整的工具调用。请重试本轮。");
+    }
+
+    #[tokio::test]
+    async fn v5_empty_tool_name_string_with_tool_calls_finish_is_explicit_502() {
+        let declared = tc_decls();
+        let wire = tc_wire(&[
+            ("tool_call_delta", json!({
+                "tool_call_id": "call_00_F11", "tool_name": "", "index": 0,
+                "arguments_delta": "{\"toolName\":\"Bash\",\"params\":{\"command\":\"echo 1\"}}",
+            })),
+            tc_done("call_00_F11", 0, "completed"),
+            tc_completion("tool_calls"),
+        ]);
+        let err = tc_round(&wire, &declared).await.err().expect("must be an explicit error");
+        assert_eq!(err.status, axum::http::StatusCode::BAD_GATEWAY);
+        assert_eq!(err.message, "Trae 返回了 tool_calls，但缺少完整的工具调用。请重试本轮。");
+    }
+
+    #[tokio::test]
+    async fn v5_done_status_not_completed_is_error_not_success() {
+        let declared = tc_decls();
+        let wire = tc_wire(&[
+            tc_delta("call_00_F6", 0, "DeferExecuteTool", "{\"toolName\":\"Bash\",\"params\":{\"command\":\"echo 1\"}}"),
+            tc_done("call_00_F6", 0, "cancelled"),
+            tc_completion("tool_calls"),
+        ]);
+        let err = tc_round(&wire, &declared).await.err().expect("cancelled call must not run");
+        assert_eq!(err.status, axum::http::StatusCode::BAD_GATEWAY);
+        assert_eq!(err.message, "Trae 原生 v5 工具调用未完成: DeferExecuteTool status=cancelled");
+    }
+
+    #[tokio::test]
+    async fn v5_done_only_not_completed_reports_id_and_status() {
+        let declared = tc_decls();
+        let wire = tc_wire(&[
+            tc_done("call_00_F6B", 0, "failed"),
+            tc_completion("tool_calls"),
+        ]);
+        let err = tc_round(&wire, &declared).await.err().expect("failed call must be reported");
+        assert_eq!(err.message, "Trae 原生 v5 工具调用未完成: call_00_F6B status=failed");
+    }
+
+    #[tokio::test]
+    async fn v5_named_call_without_finish_reason_infers_tool_calls() {
+        let declared = tc_decls();
+        // request_completion carries status=completed but omits finish_reason;
+        // 0.1.23 turned this into finish="stop" and silently dropped the call.
+        let wire = tc_wire(&[
+            tc_delta("call_00_FA", 0, "DeferExecuteTool", "{\"toolName\":\"Bash\",\"params\":{\"command\":\"echo 1\"}}"),
+            tc_done("call_00_FA", 0, "completed"),
+            ("request_completion", json!({"status": "completed"})),
+        ]);
+        let seen = tc_round(&wire, &declared).await.unwrap();
+        assert_eq!(seen.finish, "tool_calls");
+        assert_eq!(seen.calls.len(), 1);
+        assert_eq!(seen.calls[0].name, "Bash");
+        let args: Value = serde_json::from_str(&seen.calls[0].arguments).unwrap();
+        assert_eq!(args["command"], "echo 1");
+    }
+
+    #[tokio::test]
+    async fn v5_unknown_finish_token_with_named_call_infers_tool_calls() {
+        let declared = tc_decls();
+        for finish in ["ToolCalls", "function_call", "call"] {
+            let wire = tc_wire(&[
+                tc_delta("call_00_FM", 0, "DeferExecuteTool", "{\"toolName\":\"Bash\",\"params\":{\"command\":\"echo 1\"}}"),
+                tc_done("call_00_FM", 0, "completed"),
+                tc_completion(finish),
+            ]);
+            let seen = tc_round(&wire, &declared).await.unwrap();
+            assert_eq!(seen.finish, "tool_calls", "finish={finish}");
+            assert_eq!(seen.calls.len(), 1, "finish={finish}");
+            assert_eq!(seen.calls[0].name, "Bash", "finish={finish}");
+        }
+    }
+
+    #[tokio::test]
+    async fn v5_tool_search_only_round_is_not_inferred_as_tool_calls() {
+        let declared = tc_decls();
+        // ToolSearch-only without a finish token stays internal (no inference);
+        // with finish=tool_calls it still reaches the discovery loop.
+        let wire = tc_wire(&[
+            tc_delta("s1", 0, "ToolSearch", "{\"tool_names\":[\"Bash\"]}"),
+            tc_done("s1", 0, "completed"),
+            ("request_completion", json!({"status": "completed"})),
+        ]);
+        let seen = tc_round(&wire, &declared).await.unwrap();
+        assert_eq!(seen.finish, "stop");
+        assert!(seen.calls.is_empty());
+        assert_eq!(seen.pending.len(), 1);
+        assert_eq!(seen.pending[0].name, "ToolSearch");
+    }
+
+    #[tokio::test]
+    async fn v5_parallel_two_calls_with_two_dones_return_two_calls() {
+        let declared = tc_decls();
+        let wire = tc_wire(&[
+            tc_delta("call_00_7A", 0, "DeferExecuteTool", "{\"toolName\":\"Bash\",\"params\":{\"command\":\"echo A\"}}"),
+            tc_delta("call_00_7B", 1, "DeferExecuteTool", "{\"toolName\":\"Read\",\"params\":{\"path\":\"a\"}}"),
+            tc_done("call_00_7A", 0, "completed"),
+            tc_done("call_00_7B", 1, "completed"),
+            tc_completion("tool_calls"),
+        ]);
+        let seen = tc_round(&wire, &declared).await.unwrap();
+        assert_eq!(seen.pending.len(), 2);
+        assert_eq!(seen.pending[0].id, "call_00_7A");
+        assert_eq!(seen.pending[1].id, "call_00_7B");
+        assert!(seen.pending.iter().all(|c| c.completed));
+        assert_eq!(seen.calls.len(), 2);
+        assert_eq!(seen.calls[0].name, "Bash");
+        assert_eq!(seen.calls[1].name, "Read");
+        let a0: Value = serde_json::from_str(&seen.calls[0].arguments).unwrap();
+        let a1: Value = serde_json::from_str(&seen.calls[1].arguments).unwrap();
+        assert_eq!(a0["command"], "echo A");
+        assert_eq!(a1["path"], "a");
+    }
+
+    #[tokio::test]
+    async fn v5_done_before_delta_same_id_still_resolves() {
+        let declared = tc_decls();
+        let wire = tc_wire(&[
+            tc_done("call_00_F8", 0, "completed"),
+            tc_delta("call_00_F8", 0, "DeferExecuteTool", "{\"toolName\":\"Bash\",\"params\":{\"command\":\"echo 1\"}}"),
+            tc_completion("tool_calls"),
+        ]);
+        let seen = tc_round(&wire, &declared).await.unwrap();
+        assert_eq!(seen.pending.len(), 1);
+        assert_eq!(seen.pending[0].id, "call_00_F8");
+        assert!(seen.pending[0].completed);
+        assert_eq!(seen.calls.len(), 1);
+        assert_eq!(seen.calls[0].name, "Bash");
+        let args: Value = serde_json::from_str(&seen.calls[0].arguments).unwrap();
+        assert_eq!(args["command"], "echo 1");
+    }
+
+    #[tokio::test]
+    async fn v5_only_completion_tool_calls_without_delta_is_explicit_502() {
+        let declared = tc_decls();
+        let wire = tc_wire(&[tc_completion("tool_calls")]);
+        let err = tc_round(&wire, &declared).await.err().expect("must be an explicit error");
+        assert_eq!(err.status, axum::http::StatusCode::BAD_GATEWAY);
+        assert_eq!(err.message, "Trae 返回了 tool_calls，但缺少完整的工具调用。请重试本轮。");
+    }
+
+    #[tokio::test]
+    async fn v5_named_call_with_malformed_sibling_keeps_named_and_logs_drop() {
+        let declared = tc_decls();
+        // index=1 opens a nameless slot; the named Bash call at index=0 must
+        // still run, and only the nameless slot is dropped.
+        let wire = tc_wire(&[
+            ("tool_call_delta", json!({"index":1,"arguments_delta":"{\"command\":\"echo orphan\"}"})),
+            tc_delta("call_00_7C", 0, "DeferExecuteTool", "{\"toolName\":\"Bash\",\"params\":{\"command\":\"echo 1\"}}"),
+            tc_done("call_00_7C", 0, "completed"),
+            tc_completion("tool_calls"),
+        ]);
+        let seen = tc_round(&wire, &declared).await.unwrap();
+        assert_eq!(seen.pending.len(), 1);
+        assert_eq!(seen.pending[0].id, "call_00_7C");
+        assert_eq!(seen.calls.len(), 1);
+        assert_eq!(seen.calls[0].name, "Bash");
+        let args: Value = serde_json::from_str(&seen.calls[0].arguments).unwrap();
+        assert_eq!(args["command"], "echo 1");
+    }
+
+    #[tokio::test]
+    async fn v5_nameless_ghost_with_no_fields_is_not_a_call() {
+        let declared = tc_decls();
+        // A tool_call_delta with no id, index, name or arguments has no usable
+        // field and must not turn a valid named call into a 502.
+        let wire = tc_wire(&[
+            ("tool_call_delta", json!({})),
+            tc_delta("call_00_G", 0, "DeferExecuteTool", "{\"toolName\":\"Bash\",\"params\":{\"command\":\"echo 1\"}}"),
+            tc_done("call_00_G", 0, "completed"),
+            tc_completion("tool_calls"),
+        ]);
+        let seen = tc_round(&wire, &declared).await.unwrap();
+        assert_eq!(seen.pending.len(), 1);
+        assert_eq!(seen.calls.len(), 1);
+        assert_eq!(seen.calls[0].name, "Bash");
+    }
+
+    #[tokio::test]
+    async fn v5_later_delta_without_name_same_id_keeps_arguments() {
+        let declared = tc_decls();
+        let wire = tc_wire(&[
+            tc_delta("call_00_F3", 0, "DeferExecuteTool", "{\"toolName\":\"Bash\","),
+            ("tool_call_delta", json!({"tool_call_id":"call_00_F3","index":0,"arguments_delta":"\"params\":{\"command\":\"echo 1\"}}"})),
+            tc_done("call_00_F3", 0, "completed"),
+            tc_completion("tool_calls"),
+        ]);
+        let seen = tc_round(&wire, &declared).await.unwrap();
+        assert_eq!(seen.pending.len(), 1);
+        assert_eq!(seen.pending[0].name, "DeferExecuteTool");
+        assert_eq!(seen.calls.len(), 1);
+        assert_eq!(seen.calls[0].name, "Bash");
+        let args: Value = serde_json::from_str(&seen.calls[0].arguments).unwrap();
+        assert_eq!(args["command"], "echo 1");
     }
 
     #[test]

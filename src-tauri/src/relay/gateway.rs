@@ -262,6 +262,7 @@ impl GatewayConfig {
 }
 
 pub struct Gateway {
+    pub(super) history: Arc<super::v5_history::History>,
     pub config: GatewayConfig,
     http: reqwest::Client,
     /// Per-account device identity (virtual-device pool binding). `None` for
@@ -521,6 +522,8 @@ pub enum BillingOutcome {
 
 #[derive(Clone)]
 pub struct NativeReceipt {
+    pub(super) history_key: [u8; 32],
+    pub(super) recovery: Option<NativeRecovery>,
     pub sealed: agent_native::SealedRequest,
     pub template: Value,
     pub continuation: agent_v5::V5Continuation,
@@ -531,6 +534,13 @@ pub struct NativeReceipt {
     pub base_url: String,
     pub request_bytes: usize,
     pub sent_at: Instant,
+}
+
+#[derive(Clone)]
+pub(super) struct NativeRecovery {
+    pub history: Arc<super::v5_history::History>,
+    pub request: NativeRequest,
+    pub images: Option<std::collections::BTreeMap<String, String>>,
 }
 
 impl std::fmt::Debug for NativeReceipt {
@@ -623,9 +633,11 @@ impl Gateway {
         if !self.native_task_available(&request.messages) {
             return Err(ApiError::bad_request("该请求不适用于 Trae 原生 v5 通道。"));
         }
-        let (template, sealed, model, declared) = agent_v5::build_v5_request_sticky_with_images(
+        let resume = self.history.resume(request, &cred.user_id);
+        let start = resume.as_ref().map_or(0, |r| r.start);
+        let (mut template, mut sealed, model, declared) = agent_v5::build_v5_request_sticky_with_images(
             &request.requested_model,
-            &request.messages,
+            &request.messages[start..],
             &request.tools,
             request.choice.as_ref(),
             request.effort,
@@ -634,9 +646,26 @@ impl Gateway {
             chrono::Utc::now(),
             image_ids,
         )?;
-        let continuation =
-            agent_v5::V5Continuation::from_template(&template, String::new(), Vec::new());
+        let mut ids = Vec::new();
+        let recovery = if let Some(resume) = resume {
+            ids = resume.ids;
+            // A fresh turn requires run_context. context_id is scoped to a single
+            // agent run (5100013 if reused with a new user_message_id).
+            template["history_id_list"] = json!(ids);
+            if let Some(results) = resume.results {
+                template["input"] = json!({"tool_results": {"results":results,
+                    "materials":{"goal":{"reason":4},"session_initial_items":null}}});
+            }
+            sealed = agent_native::seal_value(&template)?;
+            super::log::write(&format!("trae v5 history refs={} new_messages={} prior_messages={}",
+                ids.len(), request.messages.len()-start, start));
+            Some(NativeRecovery {history:self.history.clone(),request:request.clone(),images:image_ids.cloned()})
+        } else { None };
+        let mut continuation = agent_v5::V5Continuation::from_template(&template, String::new(), ids);
+        continuation.can_resume = image_ids.is_some() || !agent_native::contains_images(&request.messages);
         Ok(NativeReceipt {
+            history_key: super::v5_history::key(request, &cred.user_id),
+            recovery,
             sealed,
             template,
             continuation,
@@ -1098,6 +1127,7 @@ impl Gateway {
     pub fn new(config: GatewayConfig) -> Self {
         Self {
             config,
+            history: Arc::default(),
             device_resolver: std::sync::RwLock::new(None),
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(30))
@@ -2392,6 +2422,68 @@ mod native_image_tests {
             token: "tok-account-1".into(),
             user_id: "uid-account-1".into(),
             ..Credential::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn history_resume_is_scoped_and_missing_replays_only_before_output() {
+        let g = fake_gateway("http://127.0.0.1:1");
+        let mut req = NativeRequest {
+            requested_model: "deepseek-v4.1-flash-1214".into(),
+            messages: vec![json!({"role":"user","content":"first-secret"})],
+            tools: vec![],
+            choice: None,
+            effort: Effort::Auto,
+            session_seed: "a".into(),
+        };
+        let first = g.prepare_native_v5(&req, &cred(), None).unwrap();
+        req.messages.extend([
+            json!({"role":"assistant","content":"answer"}),
+            json!({"role":"user","content":"next-question"}),
+        ]);
+        for late in [false, true] {
+            let mut state = first.continuation.clone();
+            state.context_id = "old-run".into();
+            state.history_ids = vec!["h1".into(), "h2".into()];
+            g.history.save(first.history_key, state, "answer", &[]);
+            let uid = &first.uid;
+            assert!(g.history.resume(&req, "other").is_none());
+            let mut changed = req.clone();
+            changed.session_seed = "other".into();
+            assert!(g.history.resume(&changed, uid).is_none());
+            for i in [0, 1] {
+                let mut changed = req.clone();
+                changed.messages[i]["content"] = json!("edited");
+                assert!(g.history.resume(&changed, uid).is_none());
+            }
+            let receipt = g.prepare_native_v5(&req, &cred(), None).unwrap();
+            let t = &receipt.template;
+            assert_eq!(t["history_id_list"], json!(["h1","h2"]));
+            assert!(!t["run_context"].is_null() && t["context_id"].is_null());
+            assert!(!t["input"].to_string().contains("first-secret"));
+            assert!(t["input"].to_string().contains("next-question"));
+            let mut wire = String::new();
+            if late {
+                wire.push_str("event: output_text_delta\ndata: {\"delta\":\"partial\"}\n\n");
+            }
+            wire.push_str("event: missing_history\ndata: {}\n\n");
+            let sent = std::cell::Cell::new(0);
+            let result = agent_v5::run_v5_stream(
+                (axum::http::Response::new(wire).into(), receipt, vec![]),
+                |_, _, _, _| {
+                    sent.set(sent.get() + 1);
+                    Box::pin(async {
+                        Ok(axum::http::Response::new(
+                            "event: request_completion\ndata: {\"finish_reason\":\"stop\",\"status\":\"completed\"}\n\n".to_owned()
+                        ).into())
+                    })
+                },
+                || Box::pin(async { Ok(None) }),
+                |_| Ok(()),
+            ).await;
+            assert_eq!(sent.get(), usize::from(!late));
+            assert_eq!(result.is_ok(), !late);
+            assert!(g.history.resume(&req, uid).is_none());
         }
     }
 

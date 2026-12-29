@@ -2,6 +2,7 @@ mod access;
 pub mod activity;
 pub mod agent_native;
 pub mod agent_v5;
+mod v5_history;
 pub mod auth;
 pub mod config;
 pub mod convert;

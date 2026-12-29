@@ -262,7 +262,8 @@ A3Switch 根据账号真实会员身份与官方目录声明判断模型是否�
 
 A3Switch 默认把目录中已识别的 Trae 文本模型请求发往官方客户端原生生成接口 `/api/agent/v5/generate`（取代已被网关以 `4011 access_rejected [U002]` 拒绝的旧 `create_agent_task` 协议）。
 
-- **原生封包与路由**：请求使用原生 AES-GCM 封包，按模型目录函数（`solo_agent` / `solo_coder`）路由；历史压缩为与原生一致的单条会话输入；客户端工具经原生 MCP 的 `ToolSearch` / `DeferExecuteTool` 轮次执行后，再还原为标准的 OpenAI / Anthropic 工具调用。
+- **原生封包与路由**  请求使用原生 AES-GCM 封包，按模型目录函数（`solo_agent` / `solo_coder`）路由。客户端工具经原生 MCP 的 `ToolSearch` / `DeferExecuteTool` 轮次处理后，还原为标准的 OpenAI / Anthropic 工具调用。
+- **多轮续传**  客户端照常发送完整对话。账号、访问密钥、会话、模型参数、工具和历史均匹配时，A3Switch 用 `history_id_list` 引用历史，只提交新增用户消息或匹配的文本工具结果。跨轮新建 `run_context`，同一次运行内的工具发现沿用 `context_id`。最近 128 条引用在内存中保留 30 分钟。历史被编辑、工具结果含图片或报错时走全量输入。上游返回 `missing_history` 时，仅在首个请求尚无输出和用量时全量重发一次。缓存读取和积分见[对照测试](CACHE-TEST.md#trae-v5-多轮续传对照)。
 - **会话与账号粘性**：同一客户端会话在原生请求中保持固定的 `conversation_id`。A3 在内存中维护会话到首轮成功账号的绑定（最多 2048 条），后续请求优先回到该账号，且不修改全局「当前账号」设置；账号失效或模型被限流时回退原选择，自动切号仍按原规则最多重试一次。
 - **回退 Raw Chat 的条件**：满足以下任一情况时使用原 Raw Chat 通道：
   - 请求体显式设置 `"trae_channel":"raw"`；

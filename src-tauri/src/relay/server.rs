@@ -1458,6 +1458,7 @@ async fn collect_v5(
     mut on_event: impl FnMut(StreamEvent) -> Result<(), ApiError>,
 ) -> Result<(), ApiError> {
     let bill_gateway = gateway.clone();
+    let history_key = receipt.history_key;
     let bill_token = receipt.token.clone();
     let bill_base = receipt.base_url.clone();
     let bill_turn = receipt.continuation.user_message_id.clone();
@@ -1562,11 +1563,14 @@ async fn collect_v5(
     if let Some(e) = error {
         return Err(e);
     }
-    run?;
+    let continuation = run?;
     if !saw_output && !saw_reasoning && result.tool_parts.is_empty() {
         return Err(ApiError::upstream(
             "Trae 原生 v5 未返回文本、推理或客户端工具调用。",
         ));
+    }
+    if continuation.added_history >= 2 && matches!(result.finish.as_str(), "stop" | "tool_calls") {
+        gateway.history.save(history_key, continuation, &result.text_parts.concat(), &result.tool_parts);
     }
     Ok(())
 }
@@ -1579,12 +1583,64 @@ fn log_trae_route(
 ) {
     match native {
         Some(receipt) => super::log::write(&format!(
-            "{protocol}/trae route=native_v5 request_id={request_id} wire={wire:?} conversation_id={} model={} function={} effort={} stream_cache_fields=optional",
+            "{protocol}/trae route=native_v5 request_id={request_id} wire={wire:?} conversation_id={} model={} function={} effort={} stream_cache_fields=optional {}",
             receipt.continuation.turn["conversation_id"].as_str().unwrap_or("?"),
             receipt.model.config_name, receipt.model.function, receipt.model.level,
+            cache_fingerprint(&receipt.template, &receipt.declared),
         )),
         None => super::log::write(&format!("{protocol}/trae route=raw_chat request_id={request_id} wire={wire:?}")),
     }
+}
+
+/// Hex SHA-256 prefix of the text the model actually sees for this turn.
+///
+/// Cache hits depend on the provider receiving a byte-identical prefix; the
+/// fingerprint makes "the prefix changed between turns" distinguishable from
+/// "the prefix stayed the same but the upstream reported no cache read" in the
+/// relay log, without ever writing prompt text.
+fn short_sha256(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(bytes);
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+fn cache_fingerprint(template: &Value, declared: &[agent_v5::ToolDecl]) -> String {
+    let parts = template["input"]["user_message"]["messages"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .map(|part| {
+                    if part["type"] == "text" {
+                        format!("t:{}", part["text_content"].as_str().unwrap_or(""))
+                    } else {
+                        format!("i:{}", part["image_id"].as_str().unwrap_or(""))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let prompt = template["input"]["user_message"]["messages"][0]["text_content"]
+        .as_str()
+        .unwrap_or("");
+    let prefix_end = prompt
+        .char_indices()
+        .nth(4096)
+        .map(|(i, _)| i)
+        .unwrap_or(prompt.len());
+    let tools = declared
+        .iter()
+        .map(|t| format!("{}:{}:{}", t.name, t.description.len(), t.schema))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "prompt_sha256={} prompt_bytes={} prompt_prefix4k_sha256={} tools_sha256={} tools_count={}",
+        short_sha256(parts.as_bytes()),
+        prompt.len(),
+        short_sha256(prompt[..prefix_end].as_bytes()),
+        short_sha256(tools.as_bytes()),
+        declared.len(),
+    )
 }
 
 fn record_outcome(activity: &mut Pending, result: &StreamResult, outcome: &Result<(), ApiError>) {
@@ -1912,6 +1968,19 @@ async fn affinity_credential(
     Some((cred, uid))
 }
 
+fn scoped_lineage(body: &Value, headers: &axum::http::HeaderMap) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for key in ["authorization", "x-api-key"] {
+        if let Some(value) = headers.get(key) {
+            h.update(value.as_bytes());
+        }
+        h.update([0]);
+    }
+    h.update(agent_native::session_seed(body, headers));
+    format!("{:x}", h.finalize())
+}
+
 fn native_request_for(
     config_name: &str,
     messages: &[Value],
@@ -2096,7 +2165,7 @@ async fn openai_handler(
         Ok(m) => m,
         Err(e) => return failed(&mut activity, e),
     };
-    let session_lineage = agent_native::session_seed(&body, &headers);
+    let session_lineage = scoped_lineage(&body, &headers);
     let native_eligible = state.gateway.native_task_available(&messages)
         && body.get("trae_channel").and_then(Value::as_str) != Some("raw");
     let catalog_started = Instant::now();
@@ -2442,7 +2511,7 @@ async fn anthropic_handler(
         Err(e) => return failed(&mut activity, e),
     };
     timing.catalog_wait = catalog_started.elapsed();
-    let session_lineage = agent_native::session_seed(&body, &headers);
+    let session_lineage = scoped_lineage(&body, &headers);
     let req =
         match convert::from_anthropic(&body, &catalog.names) {
             Ok(r) => r,
@@ -5353,6 +5422,39 @@ mod tests {
         assert_eq!(out["credit"], 0.0736);
         assert_eq!(out["credit_source"], "trae_native_billing");
         assert!(out.get("magpie_cache_unknown").is_none());
+    }
+
+    #[test]
+    fn cache_fingerprint_is_stable_for_the_same_prompt_and_changes_with_prefix() {
+        let tools = [json!({"type":"function","function":{"name":"Read","parameters":{}}})];
+        let declared = agent_v5::declared_tools(&tools, None);
+        let template = |text: &str| {
+            json!({"input":{"user_message":{"messages":[{"type":"text","text_content":text}]}}})
+        };
+        let first = cache_fingerprint(&template("System: rules\n\nUser: hello"), &declared);
+        let same = cache_fingerprint(&template("System: rules\n\nUser: hello"), &declared);
+        assert_eq!(first, same, "identical prompt must fingerprint identically");
+        assert!(first.contains(&format!("prompt_bytes={}", "System: rules\n\nUser: hello".len())));
+        let grown = cache_fingerprint(
+            &template("System: rules\n\nUser: hello\n\nAssistant: hi\n\nUser: next"),
+            &declared,
+        );
+        assert_ne!(first, grown, "a longer history changes the prompt digest");
+        assert!(first.contains("prompt_prefix4k_sha256="));
+        assert!(first.contains("tools_count=1"));
+        // The tool catalog is part of the cache key: same prompt, different
+        // tools must be distinguishable in the log.
+        let more_tools = agent_v5::declared_tools(
+            &[
+                json!({"type":"function","function":{"name":"Read","parameters":{}}}),
+                json!({"type":"function","function":{"name":"Bash","parameters":{}}}),
+            ],
+            None,
+        );
+        let with_more = cache_fingerprint(&template("System: rules\n\nUser: hello"), &more_tools);
+        let tools_a = first.split("tools_sha256=").nth(1).unwrap().split(' ').next().unwrap();
+        let tools_b = with_more.split("tools_sha256=").nth(1).unwrap().split(' ').next().unwrap();
+        assert_ne!(tools_a, tools_b);
     }
 }
 

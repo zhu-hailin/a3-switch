@@ -132,3 +132,21 @@ Trae 同名模型在 63 个工具的流式对照中，两轮分别读取 0 / 12,
 | qwen4-max | — | — | 官方 v5 返回 HTTP 502 / `provider_failure code=1005 plan=5`；短消息复核仍失败，不推荐 |
 
 模型参数以账户目录、上游可用性和计费策略为准；本次每个模型只有一组两轮样本，不代表每次请求必命中。Gemini / GPT / Claude 等 `custom_model_*` 自定义配置、隐藏别名、旧模型和 DeepSeek-V4-Pro 系列不在本轮检测范围。各命中行的原始实测 JSON 在本机临时工作区 `_a3_work/cache-matrix/`，不是项目源码依赖。Auto 的 Trae 推荐仅由 [config.rs](src-tauri/src/relay/config.rs) 里的 `cache_recommended("trae", …)` 列出本表实测命中的 18 个模型；调用失败的 5 个未写入推荐。
+
+## Trae v5 多轮续传对照
+
+使用真实账号、同一会话和 `deepseek-v4.1-flash-1214`。首轮提供随机编号和合成前缀，后两轮要求复述编号。对照请求携带相同消息，每轮使用独立的本地转接实例以禁用本地历史复用。第 2 轮先续传，第 3 轮先全量。两种方式均答对。
+
+| 轮次 | 输入方式 | 历史引用数 | 输入 Token | 缓存读取 Token | 积分 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | 共用首轮 | 0 | 4280 | 0 | 0.0716 |
+| 2 | 续传 | 2 | 4345 | 0 | 0.0144 |
+| 2 | 全量 | 0 | 4299 | 0 | 0.0112 |
+| 3 | 续传 | 4 | 4412 | 0 | 0.0068 |
+| 3 | 全量 | 0 | 4321 | 0 | 0.0128 |
+
+续传每轮仅提交 1 条新消息。两轮合计续传 0.0212 积分，全量 0.0240 积分，两轮差异方向相反。上游仍按完整上下文统计输入，两组缓存读取均为 0。另测模拟工具调用和回执续传，分别消耗 0.0344、0.0072 积分，续轮带 4 条引用，模型答对随机回执，缓存读取均为 0。
+
+跨用户轮次沿用旧 `context_id` 返回 HTTP 403（5100013），同时传入旧 `context_id` 和新 `run_context` 返回 HTTP 400（4001）。成功组合为新 `run_context`、同一 `conversation_id` 和历史引用列表。
+
+手动复测会消耗 Trae 积分。使用仓库的短构建目录，执行 `cargo test --offline --locked --manifest-path src-tauri/Cargo.toml --bin a3-switch -- --ignored --exact release_regression::live_trae_history --nocapture`。核对日志 `history refs` 依次为 2、4、4，`SUMMARY` 依次给出实例、消息数、结束原因、输入 Token、缓存读取 Token、积分。
