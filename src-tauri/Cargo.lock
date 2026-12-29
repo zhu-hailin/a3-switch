@@ -4,7 +4,7 @@ version = 3
 
 [[package]]
 name = "a3-switch"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "aes",
  "aes-gcm",

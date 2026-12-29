@@ -1,3 +1,4 @@
+import { useFeedback } from "./Feedback";
 import { useEffect, useState } from "react";
 import { ChevronRight, Moon, Sun } from "lucide-react";
 import type { ReasoningEffort, RelayPrefs } from "../bindings";
@@ -47,7 +48,7 @@ export function SettingsPage({
 }: Props) {
   const [enabled, setEnabled] = useState<boolean | null>(demo ? false : null);
   const [saving, setSaving] = useState(false);
-  const [failure, setFailure] = useState("");
+  const { notify } = useFeedback();
   const [port, setPort] = useState(String(relay?.port ?? 15722));
 
   useEffect(() => {
@@ -58,7 +59,7 @@ export function SettingsPage({
         if (active) setEnabled(value);
       })
       .catch((error: unknown) => {
-        if (active) setFailure("读取开机自启状态失败。" + String(error));
+        if (active) notify("error", "开机自启", "读取开机自启状态失败。" + String(error));
       });
     return () => {
       active = false;
@@ -71,11 +72,10 @@ export function SettingsPage({
 
   async function update(value: boolean) {
     setSaving(true);
-    setFailure("");
     try {
       setEnabled(demo ? value : await startupSet(value));
     } catch (error) {
-      setFailure("保存开机自启设置失败。" + String(error));
+      notify("error", "开机自启", "保存开机自启设置失败。" + String(error));
     } finally {
       setSaving(false);
     }
@@ -273,11 +273,6 @@ export function SettingsPage({
       </section>
       )}
 
-      {failure && (
-        <p className="notice" role="alert">
-          {failure}
-        </p>
-      )}
     </div>
   );
 }

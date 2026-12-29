@@ -1,0 +1,10 @@
+[
+  { "id": "claude", "name": "Claude Code", "path": "", "format": "anthropic" },
+  { "id": "claude-desktop", "name": "Claude Desktop", "path": "", "format": "anthropic", "routing": true },
+  { "id": "codex", "name": "Codex", "path": "/v1", "format": "openai_chat", "routing": true },
+  { "id": "opencode", "name": "OpenCode", "path": "/v1", "format": "openai_chat" },
+  { "id": "dsh", "name": "DeepSeek Harness", "path": "/v1", "format": "openai_chat" },
+  { "id": "grokbuild", "name": "Grok Build", "path": "/v1", "format": "openai_chat", "routing": true },
+  { "id": "workbuddy", "name": "WorkBuddy", "path": "/v1/chat/completions", "format": "openai_chat" },
+  { "id": "zcode", "name": "ZCode", "path": "/v1", "format": "openai_chat" }
+]

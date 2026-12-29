@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod account_pool;
+mod cc_switch;
 mod checkin;
 #[allow(dead_code)]
 mod doubao_checkin;
@@ -1967,6 +1968,7 @@ pub fn run() {
             update::open_releases,
             update::open_external,
             update::open_update_folder,
+            cc_switch::cc_switch_import,
             relay_status,
             relay_start,
             relay_activity,

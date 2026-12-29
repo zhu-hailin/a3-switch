@@ -2,6 +2,7 @@ import { ChevronRight } from "lucide-react";
 import type { AppConfig, CreatedKey, RelayStatus, WorkBuddyStatus } from "../bindings";
 import { AccessKeys } from "./AccessKeys";
 import { CopyButton } from "./CopyButton";
+import { CcSwitchImport } from "./CcSwitchImport";
 import { ProviderMark, providerName } from "./icons";
 
 type Props = {
@@ -71,7 +72,10 @@ export function OverviewPage({
             <dt>公共地址</dt>
             <dd className="endpoint-value">
               <code>{endpoint(status, config)}</code>
-              <CopyButton value={endpoint(status, config)} label="复制接口地址" />
+              <div className="section-actions">
+                <CopyButton value={endpoint(status, config)} label="复制接口地址" />
+                <CcSwitchImport port={status?.running ? status.port : null} />
+              </div>
             </dd>
           </div>
           {status?.lanAddresses.length ? (

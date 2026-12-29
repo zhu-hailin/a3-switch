@@ -1,5 +1,9 @@
 # A3Switch
 
+[MIT 许可证](LICENSE)
+
+导入弹窗的部分品牌图标来自 [Lobe Icons](https://github.com/lobehub/lobe-icons)（[MIT](src/assets/agents/LICENSE)）。
+
 Windows 本地转接工具：在本机提供 **OpenAI**（`/v1/chat/completions`）与 **Anthropic**（`/v1/messages`）兼容接口，把请求转发到 **Trae** 或 **WorkBuddy**，并提供多账号池、自动切号、签到与虚拟设备管理、模型测速、实时状态和调用轨迹。
 
 桌面端常驻系统托盘，关闭主窗口不会中断转接服务；不修改第三方客户端（Claude Code、DSH、Pi 等）的本地文件或配置。
@@ -82,6 +86,14 @@ Windows 本地转接工具：在本机提供 **OpenAI**（`/v1/chat/completions`
 - **客户端配置**：Base URL 填 `http://127.0.0.1:15722/v1`，API Key 填任一有效访问密钥。兼容客户端自动在末尾再拼一层 `/v1` 的情况，并支持 `/messages/count_tokens` 本地估算。
 - **旧路径迁移**：此前使用 `/wb/v1` 的客户端请改用 `/v1`，刷新模型列表后选择带 `（WorkBuddy）` 标记的模型。
 
+### 导入 CC Switch
+
+启动转接服务，在「总览 → 公共地址」点击「导入 CC Switch」，选择 Agent，核对地址后在 CC Switch 中确认导入。通过 [CC Switch 导入协议](https://github.com/farion1231/cc-switch/blob/main/docs/guides/deeplink-site-integration-guide-en.md) 传递本机地址、默认密钥和模型 `auto`。更换端口或默认密钥后，请同步更新 CC Switch 配置。
+
+- Claude Code 和 Claude Desktop 使用 Anthropic 根地址。Claude Desktop 使用模型映射，需开启 CC Switch 本地路由。
+- Codex、Grok Build、OpenCode、DeepSeek Harness 和 ZCode 使用 OpenAI Chat Completions 的 `/v1` 地址。Codex 和 Grok Build 需开启 CC Switch 本地路由来转换协议。
+- WorkBuddy 使用完整的 `/v1/chat/completions` 地址。
+
 ### 模型 ID 与供应商选择
 
 - `/v1/models` 返回带供应商标记的模型 ID，例如 `deepseek-v4.1-flash（WorkBuddy）`；未带标记的模型默认走 Trae，仅手改显示名无效。
@@ -102,6 +114,8 @@ Windows 本地转接工具：在本机提供 **OpenAI**（`/v1/chat/completions`
 | 设置 | 通用设置、转接服务（端口、监听地址、思考深度）、管理模型、关于与更新 |
 
 「账号切换」「账号签到」和「Auto 模式」页内的供应商分页选择会分别记忆，互不干扰。
+
+操作结果显示在窗口右上角，最多同时显示四条。通知正文自动换行，卡片随内容增高。鼠标悬停可保留通知，移开后自动渐隐，也可单独关闭。删除设备、移除账号和清理失效账号时会弹出确认框，按 Esc 可取消。
 
 ## 账号管理
 

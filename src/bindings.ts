@@ -139,6 +139,7 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
 
 // --- commands ----------------------------------------------------------------
 
+export const importToCcSwitch = (agent: string) => call<void>("cc_switch_import", { agent });
 export const relayStatus = () => call<RelayStatus>("relay_status");
 
 export const relayStart = (opts?: { port?: number; bind?: string; key?: string }) =>

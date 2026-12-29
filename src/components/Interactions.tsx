@@ -1,3 +1,4 @@
+import { useFeedback } from "./Feedback";
 import { useEffect, useMemo, useState } from "react";
 import { ArrowLeft, Trash2 } from "lucide-react";
 import { interactionClear, interactionList, type InteractionRow } from "../bindings";
@@ -9,7 +10,7 @@ import "./interactions.css";
 export function Interactions({ provider, onBack }: { provider: string; onBack: () => void }) {
   const [rows, setRows] = useState<InteractionRow[]>([]);
   const [epoch, refresh] = useState(0);
-  const [clearError, setClearError] = useState(false);
+  const { notify } = useFeedback();
   useEffect(() => {
     let live = true;
     let timer: number;
@@ -52,11 +53,10 @@ export function Interactions({ provider, onBack }: { provider: string; onBack: (
             onClick={async () => {
               try {
                 await interactionClear(provider);
-                setClearError(false);
                 setRows([]);
                 refresh((value) => value + 1);
               } catch {
-                setClearError(true);
+                notify("error", "清空记录失败", "请稍后重试。");
               }
             }}
           >
@@ -65,7 +65,6 @@ export function Interactions({ provider, onBack }: { provider: string; onBack: (
           </button>
         </div>
       </header>
-      {clearError && <p className="ix-error">清空失败，请重试</p>}
       <Trajectory provider={provider} stamp={stamp} />
     </section>
   );

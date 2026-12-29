@@ -1,3 +1,4 @@
+import { useFeedback } from "./Feedback";
 import { useEffect, useRef, useState } from "react";
 import {
   Check,
@@ -33,18 +34,17 @@ export function useUpdates(demo: boolean) {
   const [release, setRelease] = useState<Release | null>(demo ? demoRelease : null);
   const [saving, setSaving] = useState<"check" | "download" | "install" | null>(null);
   const [saved, setSaved] = useState("");
-  const [failure, setFailure] = useState("");
+  const { notify } = useFeedback();
 
   async function check() {
     if (demo || saving) return;
     setSaving("check");
-    setFailure("");
     setRelease(null);
     setSaved("");
     try {
       setRelease(await checkUpdate());
     } catch (err) {
-      setFailure(String(err));
+      notify("error", "应用更新失败", String(err));
     } finally {
       setSaving(null);
     }
@@ -53,11 +53,10 @@ export function useUpdates(demo: boolean) {
   async function download() {
     if (demo || saving || !release) return;
     setSaving("download");
-    setFailure("");
     try {
       setSaved(await downloadUpdate(release.asset.id));
     } catch (err) {
-      setFailure(String(err));
+      notify("error", "应用更新失败", String(err));
     } finally {
       setSaving(null);
     }
@@ -66,24 +65,22 @@ export function useUpdates(demo: boolean) {
   async function install() {
     if (demo || saving || !saved || !release) return;
     setSaving("install");
-    setFailure("");
     try {
       await installUpdate(release.asset.id);
     } catch (err) {
-      setFailure(String(err));
+      notify("error", "应用更新失败", String(err));
       setSaving(null);
     }
   }
 
   async function open(target: () => Promise<void>) {
-    setFailure("");
     try {
       await target();
     } catch (err) {
-      setFailure(String(err));
+      notify("error", "应用更新失败", String(err));
     }
   }
-  return { check, download, install, open, release, saving, saved, failure, busy: saving !== null };
+  return { check, download, install, open, release, saving, saved, busy: saving !== null };
 }
 
 type Props = { appInfo: AppInfo | null; demo: boolean; updates: ReturnType<typeof useUpdates> };
@@ -109,7 +106,7 @@ function platformLabel(platform?: string) {
 }
 
 export function UpdatePage({ appInfo, demo, updates }: Props) {
-  const { release, saving, saved, failure, busy, check } = updates;
+  const { release, saving, saved, busy, check } = updates;
   const checked = useRef(false);
   useEffect(() => {
     if (demo || checked.current || release) return;
@@ -235,7 +232,6 @@ export function UpdatePage({ appInfo, demo, updates }: Props) {
             </div>
           )}
         </div>
-        {failure && <p className="notice" role="alert">{failure}</p>}
       </section>
 
       {release?.notes && (

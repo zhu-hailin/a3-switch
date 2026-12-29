@@ -583,17 +583,6 @@ code {
   gap: 8px;
 }
 
-.cloud-error {
-  margin: 0;
-  padding: 9px 12px;
-  border: 1px solid var(--error-line);
-  border-radius: 6px;
-  background: var(--error-bg);
-  color: var(--error-text);
-  font-size: 13px;
-  overflow-wrap: anywhere;
-}
-
 .cloud-account-list {
   display: grid;
   gap: 7px;
@@ -1186,6 +1175,84 @@ code {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.endpoint-value {
+  flex-wrap: wrap;
+}
+
+.endpoint-value .section-actions {
+  margin-left: auto;
+}
+
+.cc-agents {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.cc-agents label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background-color .15s, border-color .15s;
+}
+
+.cc-agents label:hover { background: var(--hover); }
+.cc-agents label:has(:checked) {
+  background: var(--selected);
+  border-color: var(--action);
+  color: var(--selected-ink);
+}
+
+.cc-agents label:has(:focus-visible) { outline: 2px solid var(--focus); }
+.cc-agents label > svg { margin-left: auto; flex: none; }
+
+.cc-logo {
+  position: relative;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  background: center / contain no-repeat;
+}
+
+.cc-logo[data-agent^="claude"] { background-image: url("./assets/agents/claude-color.svg"); }
+.cc-logo[data-agent="dsh"] { background-image: url("./assets/agents/deepseek-color.svg"); }
+.cc-logo[data-agent="workbuddy"] { background-image: url("./assets/workbuddy.png"); }
+.cc-logo[data-agent="codex"] { background-image: url("./assets/agents/openai.svg"); }
+.cc-logo[data-agent="grokbuild"] { background-image: url("./assets/agents/grok.svg"); }
+.cc-logo[data-agent="opencode"] {
+  background-image: url("./assets/agents/opencode.svg"), linear-gradient(#ccc, #ccc);
+  background-size: contain, 8px 10px;
+}
+.cc-logo[data-agent="zcode"] {
+  background: #fafafa url("./assets/agents/zai.svg") center / 14px no-repeat;
+  filter: invert(1);
+  border-radius: 5px;
+}
+:root[data-theme="dark"] .cc-logo:is([data-agent="codex"], [data-agent="grokbuild"]) {
+  filter: invert(1);
+}
+
+.cc-logo svg {
+  position: absolute;
+  right: -3px;
+  bottom: -2px;
+  background: var(--background);
+  border-radius: 2px;
+}
+
+.cc-preview {
+  display: grid;
+  gap: 6px;
+  min-height: 42px;
+  align-content: center;
+  color: var(--secondary);
+  font-size: 12px;
 }
 
 .endpoint-value, .model-count {

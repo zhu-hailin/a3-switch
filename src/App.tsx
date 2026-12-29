@@ -1,3 +1,4 @@
+import { useFeedback } from "./components/Feedback";
 import { Interactions } from "./components/Interactions";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { primeProviderUsage, useUsage } from "./useCredits";
@@ -157,7 +158,7 @@ export default function App() {
     return hash || "overview";
   });
   const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const { notify } = useFeedback();
   const [ready, setReady] = useState(demo);
   const [previewTheme, setPreviewTheme] = useState(readPreviewTheme);
   const [sidebarWidth, setSidebarWidth] = useState(readSidebarWidth);
@@ -193,13 +194,12 @@ export default function App() {
 
   async function changeTheme(next: Theme) {
     if (next === theme || pendingTheme) return;
-    setError(null);
     if (demo) {
       setPreviewTheme(next);
       try {
         window.localStorage.setItem(previewThemeKey, next);
       } catch {
-        setError("浏览器无法记住主题设置。");
+        notify("error", "操作失败", "浏览器无法记住主题设置。");
       }
       return;
     }
@@ -209,7 +209,7 @@ export default function App() {
       const settings = await settingsUpdate({ theme: next });
       setConfig((previous) => previous ? { ...previous, settings } : previous);
     } catch (e) {
-      setError("主题保存失败。" + message(e));
+      notify("error", "保存主题失败", message(e));
     } finally {
       setPendingTheme(null);
     }
@@ -273,7 +273,7 @@ export default function App() {
         await refresh();
         if (live) loadSlow();
       } catch (e) {
-        if (live) setError(message(e));
+        if (live) notify("error", "读取本机状态失败", message(e));
       } finally {
         if (live) setReady(true);
       }
@@ -285,7 +285,6 @@ export default function App() {
 
   const toggleRelay = async () => {
     setBusy("relay");
-    setError(null);
     try {
       if (status?.running) {
         await relayStop();
@@ -298,7 +297,7 @@ export default function App() {
       }
       await refresh();
     } catch (e) {
-      setError(message(e));
+      notify("error", "转接服务操作失败", message(e));
     } finally {
       setBusy(null);
     }
@@ -319,11 +318,10 @@ export default function App() {
 
   const authorizeWorkbuddy = async () => {
     setBusy("authorize");
-    setError(null);
     try {
       await saveWorkbuddyAuth(null);
     } catch (e) {
-      setError(message(e));
+      notify("error", "WorkBuddy 授权失败", message(e));
       open("workbuddy");
     } finally {
       setBusy(null);
@@ -344,14 +342,10 @@ export default function App() {
   /** Browser login issues both accessToken and refreshToken so renewal can work. */
   const loginWorkbuddy = async () => {
     setBusy("login");
-    setError(null);
     try {
       await workbuddyLogin();
       wbUsage.reset();
       await Promise.all([loadWorkbuddy(true), refresh()]);
-    } catch (e) {
-      setError(message(e));
-      throw e;
     } finally {
       setBusy(null);
     }
@@ -359,12 +353,11 @@ export default function App() {
 
   const savePrefs = async (patch: Partial<RelayPrefs>) => {
     setBusy("prefs");
-    setError(null);
     try {
       const relay = await relayPrefsUpdate(patch);
       setConfig((previous) => (previous ? { ...previous, relay } : previous));
     } catch (e) {
-      setError(message(e));
+      notify("error", "保存转接设置失败", message(e));
     } finally {
       setBusy(null);
     }
@@ -372,12 +365,11 @@ export default function App() {
 
   const saveSettings = async (patch: Partial<Settings>) => {
     setBusy("settings");
-    setError(null);
     try {
       const settings = demo && config ? { ...config.settings, ...patch } : await settingsUpdate(patch);
       setConfig((previous) => (previous ? { ...previous, settings } : previous));
     } catch (e) {
-      setError(message(e));
+      notify("error", "保存设置失败", message(e));
     } finally {
       setBusy(null);
     }
@@ -388,21 +380,20 @@ export default function App() {
   useEffect(() => {
     const previous = lastSwitches.current;
     lastSwitches.current = switches;
-    if (switches.trae > previous.trae) void refreshAfterTraeChange().catch(e => setError(message(e)));
+    if (switches.trae > previous.trae) void refreshAfterTraeChange().catch(e => notify("error", "刷新 Trae 账号失败", message(e)));
     if (switches.workbuddy > previous.workbuddy) {
       wbUsage.reset();
-      void Promise.all([loadWorkbuddy(true), refresh()]).catch(e => setError(message(e)));
+      void Promise.all([loadWorkbuddy(true), refresh()]).catch(e => notify("error", "刷新 WorkBuddy 账号失败", message(e)));
     }
   }, [switches]);
 
   const setProviderEnabled = async (id: string, enabled: boolean) => {
     setBusy("provider");
-    setError(null);
     try {
       await providerUpdate(id, { enabled });
       await refresh();
     } catch (e) {
-      setError(message(e));
+      notify("error", "更新供应商状态失败", message(e));
     } finally {
       setBusy(null);
     }
@@ -425,7 +416,6 @@ export default function App() {
 
   const setSelectedModels = useCallback(async (changes: ModelSelection[]) => {
     setBusy("models");
-    setError(null);
     try {
       if (!demo) {
         await Promise.all(changes.map(({ id, ...patch }) => providerUpdate(id, patch)));
@@ -438,7 +428,7 @@ export default function App() {
         }),
       });
     } catch (e) {
-      setError("保存模型选择失败。" + message(e));
+      notify("error", "保存模型选择失败", message(e));
       await refresh().catch(() => undefined);
     } finally {
       setBusy(null);
@@ -447,7 +437,6 @@ export default function App() {
 
   async function refreshModels() {
     setBusy("refreshModels");
-    setError(null);
     try {
       const [trae, workbuddy] = await Promise.allSettled([
         listModels(true), workbuddyModels(true),
@@ -464,7 +453,7 @@ export default function App() {
       } else {
         failures.push("WorkBuddy 刷新失败。" + message(workbuddy.reason));
       }
-      if (failures.length) setError(failures.join(" "));
+      for (const failure of failures) notify("error", "刷新模型失败", failure);
     } finally {
       setBusy(null);
     }
@@ -631,7 +620,6 @@ export default function App() {
 
       <main className="workspace">
         <div className="workspace-scroll" key={current}>
-          {error && <div className="notice" role="alert">{error}</div>}
           {!ready ? (
             <p className="empty" role="status">正在读取本机状态…</p>
           ) : page === "auto" ? (
@@ -727,7 +715,7 @@ export default function App() {
               onToggleRelay={() => void toggleRelay()}
               wb={wb}
               onAuthorize={() => void authorizeWorkbuddy()}
-              onLogin={() => void loginWorkbuddy().catch(() => {})}
+              onLogin={() => void loginWorkbuddy().catch(e => notify("error", "WorkBuddy 登录失败", message(e)))}
               onCreateKey={createAccessKey}
               onDeleteKey={deleteAccessKey}
               onOpenProvider={open}

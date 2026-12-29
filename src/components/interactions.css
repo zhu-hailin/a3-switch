@@ -50,7 +50,6 @@
 .ix-preview { background: var(--subtle); padding: 5px 10px 10px; border-radius: 6px; }
 .ix-preview button { margin-left: auto; }
 .ix pre { -webkit-user-select: none; user-select: none; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 230px; overflow: auto; scrollbar-gutter: stable; color: var(--ink); font: 12px/1.55 var(--font-code); }
-.ix .ix-error { color: var(--error-text); }
 .ix-running { position: relative; display: flex; flex-direction: column; align-items: flex-start; margin-top: 17px; padding-top: 4px; color: var(--ix-running-ink); line-height: 22px; -webkit-user-select: none; user-select: none; }
 .ix-running-divider { position: absolute; top: 0; left: 0; right: 0; height: 1px; background: var(--line); pointer-events: none; }
 .ix-running-content { display: inline-flex; align-items: center; min-width: 0; gap: 6px; margin-top: 4px; height: 28px; }

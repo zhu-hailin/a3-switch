@@ -1,6 +1,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import { FeedbackProvider } from "./components/Feedback";
 import { ActivityFeed } from "./components/ProviderActivity";
 import "./styles.css";
 
@@ -23,7 +24,9 @@ for (const type of ["copy", "cut", "selectstart", "contextmenu", "dragstart"]) {
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <ActivityFeed>
-      <App />
+      <FeedbackProvider>
+        <App />
+      </FeedbackProvider>
     </ActivityFeed>
   </React.StrictMode>
 );

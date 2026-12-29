@@ -1008,9 +1008,21 @@ async fn serve_callback(listener: TcpListener, state: Arc<PendingState>) {
                 guard.callback = Some(params);
             }
         }
-        let body = "<!doctype html><meta charset=\"utf-8\"><title>A3Switch</title>\
-<body style=\"font-family:system-ui;padding:40px;text-align:center\">\
-<h2>登录已完成</h2><p>可以关闭此页面，回到 A3Switch 查看结果。</p></body>";
+        let body = concat!(
+            r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>登录已完成 · A3Switch</title>
+<style>
+  :root { color-scheme: light dark }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; font-family: system-ui, sans-serif }
+  main { padding: 24px; text-align: center }
+  svg { width: 72px; height: 72px }
+  h1 { margin: 20px 0 8px; font-size: 24px }
+  p { margin: 0; opacity: .72; line-height: 1.65 }
+</style><body><main>"#,
+            include_str!("../../../src/assets/a3switch-logo.svg"),
+            "<h1>登录已完成</h1><p>可以关闭此页面，回到 A3Switch 查看结果。</p></main></body></html>"
+        );
         let _ = write_http_response(&mut socket, 200, "OK", body).await;
         break;
     }
@@ -1340,6 +1352,7 @@ mod tests {
         assert_eq!(response.status().as_u16(), 200);
         let body = response.text().await.unwrap();
         assert!(body.contains("登录已完成"), "{body}");
+        assert!(body.contains(include_str!("../../../src/assets/a3switch-logo.svg")));
 
         // Poll returns the exchanged account.
         let mut result = None;

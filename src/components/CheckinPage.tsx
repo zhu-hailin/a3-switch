@@ -1,3 +1,4 @@
+import { useFeedback } from "./Feedback";
 import { useCallback, useEffect, useState } from "react";
 import { CalendarCheck, Check, Clock3, LoaderCircle, Plus } from "lucide-react";
 import {
@@ -453,7 +454,7 @@ export function CheckinPage() {
   const [loading, setLoading] = useState(!demo);
   const [running, setRunning] = useState(false);
   const [saving, setSaving] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const { notify } = useFeedback();
   const [assigning, setAssigning] = useState<TraeCheckinAccount | null>(null);
   const [pool, setPool] = useState<DevicesOverview | null>(null);
 
@@ -485,9 +486,8 @@ export function CheckinPage() {
       setOverview(next);
       setTraeQueue(queue);
       setWbAccounts(wb.accounts);
-      setError(null);
     } catch (cause) {
-      if (!quiet) setError(cause instanceof Error ? cause.message : String(cause));
+      if (!quiet) notify("error", "读取签到状态失败", cause instanceof Error ? cause.message : String(cause));
     } finally {
       if (!quiet) setLoading(false);
     }
@@ -505,11 +505,10 @@ export function CheckinPage() {
   const toggleAuto = async (provider: string, enabled: boolean) => {
     if (demo) return;
     setSaving(provider);
-    setError(null);
     try {
       setOverview(await checkinSetAuto(provider, enabled));
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      notify("error", "保存签到设置失败", cause instanceof Error ? cause.message : String(cause));
     } finally {
       setSaving(null);
     }
@@ -518,10 +517,15 @@ export function CheckinPage() {
   const run = async () => {
     if (demo || running || overview?.running) return;
     setRunning(true);
-    setError(null);
     try {
       const next = await checkinRun();
       setOverview(next);
+      for (const { name, last } of next.providers) {
+        if (!last) continue;
+        const tone = last.status === "error" ? "error"
+          : ["partial", "device", "unavailable"].includes(last.status) ? "warning" : "success";
+        notify(tone, name + " · " + statusLabel(last.status), last.message);
+      }
       void refreshCloudUsage("workbuddy", true);
       void refreshCloudUsage("trae", true);
       requestProviderUsageRefresh("workbuddy");
@@ -529,7 +533,7 @@ export function CheckinPage() {
       // Refresh per-account Trae availability and today facts.
       void traeCheckinAccounts().then(setTraeQueue).catch(() => undefined);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      notify("error", "签到失败", cause instanceof Error ? cause.message : String(cause));
       await load(true);
     } finally {
       setRunning(false);
@@ -542,17 +546,16 @@ export function CheckinPage() {
   const checkinWorkbuddyAccount = async (account: WorkBuddyCloudAccount) => {
     if (demo || checkingUid || running) return;
     setCheckingUid(account.uid);
-    setError(null);
     try {
       const result = await workbuddyCloudCheckin(account.uid);
       void refreshCloudUsage("workbuddy", true);
       requestProviderUsageRefresh("workbuddy");
       await load(true);
-      if (result.error) setError(result.error);
+      if (result.error) notify("error", "WorkBuddy 签到失败", result.error);
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause);
       await load(true);
-      setError(message);
+      notify("error", "WorkBuddy 签到失败", message);
     } finally {
       setCheckingUid(null);
     }
@@ -562,7 +565,6 @@ export function CheckinPage() {
   const checkinTraeAccount = async (account: TraeCheckinAccount) => {
     if (demo || checkingUid || running) return;
     setCheckingUid(account.uid);
-    setError(null);
     try {
       const report = await traeCheckinRun(true, [account.uid]);
       void refreshCloudUsage("trae", true);
@@ -570,12 +572,12 @@ export function CheckinPage() {
       await load(true);
       const row = report.results.find((item) => item.uid === account.uid);
       if (row && (row.outcome === "error" || row.outcome === "device" || row.outcome === "disabled_device" || row.outcome === "activity_off")) {
-        setError(row.message || "签到未成功，请稍后再试。");
+        notify("error", "Trae 签到失败", row.message || "请稍后再试。");
       }
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause);
       await load(true);
-      setError(message);
+      notify("error", "Trae 签到失败", message);
     } finally {
       setCheckingUid(null);
     }
@@ -598,7 +600,6 @@ export function CheckinPage() {
         </button>
       </header>
 
-      {error && <p className="cloud-error" role="alert">{error}</p>}
       <ProviderTabs
         label="签到供应商分页"
         value={providerTab}

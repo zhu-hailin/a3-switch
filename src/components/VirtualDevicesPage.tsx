@@ -1,9 +1,8 @@
+import { useFeedback } from "./Feedback";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArchiveRestore,
-  Check,
-  CircleAlert,
   Info,
   LockKeyhole,
   LoaderCircle,
@@ -13,7 +12,6 @@ import {
   RefreshCw,
   Trash2,
   UserRound,
-  X,
 } from "lucide-react";
 import {
   inTauri,
@@ -417,25 +415,18 @@ export function VirtualDevicesPage() {
   const [overview, setOverview] = useState<DevicesOverview | null>(demo ? demoOverview : null);
   const [loading, setLoading] = useState(!demo);
   const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const { notify, confirmAction } = useFeedback();
   const [dialog, setDialog] = useState<DialogState>({ kind: "none" });
   const alive = useRef(true);
-  const noticeTimer = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     alive.current = true;
     return () => {
       alive.current = false;
-      if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
     };
   }, []);
 
-  const flash = useCallback((text: string) => {
-    setNotice(text);
-    if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
-    noticeTimer.current = window.setTimeout(() => setNotice(null), 3600);
-  }, []);
+  const flash = useCallback((text: string) => notify("success", text), [notify]);
 
   const load = useCallback(async (quiet = false) => {
     if (demo) return;
@@ -444,9 +435,8 @@ export function VirtualDevicesPage() {
       const next = await virtualDevicesOverview();
       if (!alive.current) return;
       setOverview(next);
-      setError(null);
     } catch (cause) {
-      if (alive.current && !quiet) setError(errText(cause));
+      if (alive.current && !quiet) notify("error", "虚拟设备", errText(cause));
     } finally {
       if (alive.current && !quiet) setLoading(false);
     }
@@ -463,11 +453,10 @@ export function VirtualDevicesPage() {
 
   const mutate = useCallback(async (key: string, action: () => Promise<DevicesOverview>, success?: string) => {
     if (demo) {
-      flash("预览模式不会修改设备");
+      notify("info", "预览模式不会修改设备");
       return false;
     }
     setBusy(key);
-    setError(null);
     try {
       const next = await action();
       if (!alive.current) return false;
@@ -475,7 +464,7 @@ export function VirtualDevicesPage() {
       if (success) flash(success);
       return true;
     } catch (cause) {
-      if (alive.current) setError(errText(cause));
+      if (alive.current) notify("error", "虚拟设备", errText(cause));
       return false;
     } finally {
       if (alive.current) setBusy(null);
@@ -500,7 +489,7 @@ export function VirtualDevicesPage() {
   if (!overview) {
     return (
       <div className="page-content vdev-page">
-        <p className="cloud-error" role="alert">{error ?? "读取设备失败"}</p>
+        <p className="empty">读取设备失败</p>
         <button type="button" className="button" onClick={() => void load()}>重试</button>
       </div>
     );
@@ -526,12 +515,12 @@ export function VirtualDevicesPage() {
     onArchive: (reason: string) =>
       mutate(`archive:${device.id}`, () => virtualDevicesArchive(device.id, reason || undefined), "已归档"),
     onRestore: () => void mutate(`restore:${device.id}`, () => virtualDevicesRestore(device.id), "已恢复"),
-    onDelete: () => {
+    onDelete: async () => {
       const owner = device.boundNickname ?? (device.boundUid ? "已移除的账号" : null);
       const hint = owner
-        ? `确定永久删除设备「${device.name}」吗？\n它当前绑定给账号「${owner}」，删除后该账号会解除绑定、需要重新分配设备（并要求重新登录注册该设备才能签到）。此操作不可恢复。`
-        : `确定永久删除设备「${device.name}」吗？删除后不可恢复，其设备号将不再可用。`;
-      if (!window.confirm(hint)) return;
+        ? `删除「${device.name}」后，账号「${owner}」将解除绑定。需要重新分配设备并登录后才能签到。此操作无法撤销。`
+        : `删除「${device.name}」后，设备号将不再可用。此操作无法撤销。`;
+      if (!await confirmAction({ title: "永久删除设备", text: hint, action: "永久删除", danger: true })) return;
       void mutate(`delete:${device.id}`, () => virtualDevicesDelete(device.id), "已删除设备");
     },
     onAssign: () => setDialog({ kind: "assign", device }),
@@ -552,22 +541,6 @@ export function VirtualDevicesPage() {
           </button>
         </div>
       </header>
-
-      {error && (
-        <p className="cloud-error vdev-alert" role="alert">
-          <CircleAlert size={14} aria-hidden="true" />
-          <span>{error}</span>
-          <button type="button" className="vdev-alert-close" aria-label="关闭" onClick={() => setError(null)}>
-            <X size={13} aria-hidden="true" />
-          </button>
-        </p>
-      )}
-      {notice && (
-        <p className="vdev-notice" role="status">
-          <Check size={14} aria-hidden="true" />
-          {notice}
-        </p>
-      )}
 
       <section className="vdev-section" aria-labelledby="vdev-accounts-title">
         <div className="vdev-section-head">

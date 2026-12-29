@@ -1,3 +1,4 @@
+import { useFeedback } from "./Feedback";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   inTauri,
@@ -176,22 +177,23 @@ function usePool(
   accounts: { uid: string; nickname: string; active: boolean }[],
   props: Pick<Props, "providers" | "onToggleSwitch">,
   busy: string | null, setBusy: (v: string | null) => void,
-  setError: (v: string | null) => void, reload: () => Promise<void>, disabled: boolean,
+  report: (v: string) => void, reload: () => Promise<void>, disabled: boolean,
   sort: AccountSort, onSortChange: (sort: AccountSort) => void,
 ) {
   const [states, setStates] = useState<Record<string, PoolHealth>>({});
-  const [notice, setNotice] = useState("");
+  const { notify, confirmAction } = useFeedback();
+  const providerName = id === "trae" ? "Trae" : "WorkBuddy";
   const switches = useAccountSwitches()[id];
   const last = useRef(switches);
   const enabled = props.providers.find(p => p.id === id)?.autoSwitch ?? false;
   const invalid = accounts.filter(a => !a.active && states[a.uid] === "invalid");
   const activeInvalid = accounts.some(a => a.active && states[a.uid] === "invalid");
-  const reset = () => { setStates({}); setNotice(""); };
+  const reset = () => setStates({});
   useEffect(() => {
     if (last.current === switches) return;
     last.current = switches;
     reset();
-    setNotice("已自动切换账号");
+    notify("info", providerName + " 已自动切换账号");
     void reload();
   }, [switches]);
   useEffect(() => {
@@ -202,11 +204,16 @@ function usePool(
     const clean = action === "clean";
     if (clean) {
       const names = invalid.map(a => a.nickname + " · " + maskUid(a.uid)).join("\n");
-      if (!invalid.length || !window.confirm(`清理以下 ${invalid.length} 个失效账号？\n${names}\n\n将复检后删除本机保存的凭据。当前账号和已恢复的账号会保留。`)) return;
+      if (!invalid.length) return;
+      const confirmed = await confirmAction({
+        title: "清理 " + providerName + " 失效账号",
+        text: `将复检以下 ${invalid.length} 个账号并移除失效凭据。当前账号和已恢复的账号会保留。\n\n${names}`,
+        action: "确认清理",
+        danger: true,
+      });
+      if (!confirmed) return;
     }
     setBusy("pool-" + action);
-    setError(null);
-    setNotice("");
     try {
       if (action === "switch") {
         await props.onToggleSwitch(id, !enabled);
@@ -219,12 +226,12 @@ function usePool(
       const removed = values.filter(s => s === "removed").length;
       const ready = values.filter(s => s === "ready").length;
       const rejected = values.filter(s => s === "rejected").length;
-      setNotice(clean ? `已清理 ${removed} 个，保留 ${invalid.length - removed} 个`
+      notify("info", providerName + (clean ? " 账号清理" : " 账号检测"), clean ? `已清理 ${removed} 个，保留 ${invalid.length - removed} 个`
         : `正常 ${ready} / ${accounts.length}${rejected ? `，会话被拒 ${rejected}` : ""}`);
       await reload();
-      if (result.errors.length) setError(result.errors.join("；"));
+      if (result.errors.length) report(result.errors.join("；"));
     } catch (e) {
-      setError(reason(e));
+      report(reason(e));
     } finally {
       setBusy(null);
     }
@@ -261,7 +268,7 @@ function usePool(
           </select>
         </label>
         <span className="cloud-account-meta" role="status">
-          {notice}{activeInvalid && " · 当前账号失效，切换后可清理"}
+          {activeInvalid && "当前账号失效，切换后可清理"}
         </span>
         <button className="button cloud-renew" aria-pressed={enabled} aria-label={(id === "trae" ? "Trae" : "WorkBuddy") + " 自动切号"}
           disabled={locked} onClick={() => void run("switch")}
@@ -288,7 +295,9 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
   const [usageLoading, setUsageLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const { notify, confirmAction } = useFeedback();
+  const reportWorkBuddy = (text: string) => notify("error", "WorkBuddy 账号", text);
+  const reportTrae = (text: string) => notify("error", "Trae 账号", text);
   const [editingUid, setEditingUid] = useState<string | null>(null);
   const [providerTab, setProviderTab] = useStoredTab<"workbuddy" | "trae">(
     "a3switch.cloud-provider-tab", "workbuddy", ["workbuddy", "trae"]
@@ -300,8 +309,6 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
   const [traeLoading, setTraeLoading] = useState(true);
   const [traeUsageLoading, setTraeUsageLoading] = useState(true);
   const [traeBusy, setTraeBusy] = useState<string | null>(null);
-  const [traeError, setTraeError] = useState<string | null>(null);
-  const [traeNotice, setTraeNotice] = useState<string | null>(null);
   const [traeRenews, setTraeRenews] = useState<Record<string, TraeCloudRenewResult>>({});
   const [traeEditingUid, setTraeEditingUid] = useState<string | null>(null);
   const [traeDraftName, setTraeDraftName] = useState("");
@@ -345,11 +352,10 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
       const next = await workbuddyCloudAccounts(refresh);
       if (alive.current) {
         setData(next);
-        setError(null);
         setEditingUid((uid) => (uid && next.accounts.some((account) => account.uid === uid) ? uid : null));
       }
     } catch (cause) {
-      if (alive.current) setError(reason(cause));
+      if (alive.current) reportWorkBuddy(reason(cause));
     } finally {
       if (alive.current) setLoading(false);
     }
@@ -379,11 +385,10 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
       const next = await traeCloudAccounts(refresh);
       if (alive.current) {
         setTraeData(next);
-        setTraeError(null);
         setTraeEditingUid((uid) => (uid && next.accounts.some((account) => account.uid === uid) ? uid : null));
       }
     } catch (cause) {
-      if (alive.current) setTraeError(reason(cause));
+      if (alive.current) reportTrae(reason(cause));
     } finally {
       if (alive.current) setTraeLoading(false);
     }
@@ -420,7 +425,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
       if (document.hidden) return;
       void workbuddyCloudAccounts().then(next => {
         if (live) setData(next);
-      }).catch(e => { if (live) setError(reason(e)); });
+      }).catch(e => { if (live) reportWorkBuddy(reason(e)); });
     };
     const timer = window.setInterval(read, 60000);
     document.addEventListener("visibilitychange", read);
@@ -448,10 +453,10 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
     try { window.localStorage.setItem("a3switch.cloud-sort.trae", next); } catch { /* ignore */ }
   }, []);
 
-  const wbPool = usePool("workbuddy", data?.accounts ?? [], poolProps, busy, setBusy, setError,
+  const wbPool = usePool("workbuddy", data?.accounts ?? [], poolProps, busy, setBusy, reportWorkBuddy,
     async () => { await load(); await loadUsages(true); }, refreshing || loading || usageLoading,
     workbuddySort, changeWorkbuddySort);
-  const traePool = usePool("trae", traeData?.accounts ?? [], poolProps, traeBusy, setTraeBusy, setTraeError,
+  const traePool = usePool("trae", traeData?.accounts ?? [], poolProps, traeBusy, setTraeBusy, reportTrae,
     async () => { await loadTrae(); await loadTraeUsages(true); }, refreshing || traeLoading || traeUsageLoading,
     traeSort, changeTraeSort);
 
@@ -474,7 +479,6 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
   const addAccount = async (account?: WorkBuddyCloudAccount) => {
     if (!inTauri() || busy !== null) return;
     setBusy(account ? "reauth:" + account.uid : "login");
-    setError(null);
     try {
       const next = await workbuddyCloudLogin(account?.uid);
       if (!alive.current) return;
@@ -482,10 +486,10 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
       setRenews({});
       void loadUsages(true);
       const updated = next.accounts.find(a => a.uid === (account?.uid ?? next.activeUid));
-      if (account && !updated?.refreshable) setError("未获得新的续期授权，请重新登录原账号。");
+      if (account && !updated?.refreshable) reportWorkBuddy("未获得新的续期授权，请重新登录原账号。");
       if (updated?.active) await onWorkbuddyChanged();
     } catch (cause) {
-      if (alive.current) setError(reason(cause));
+      if (alive.current) reportWorkBuddy(reason(cause));
     } finally {
       if (alive.current) setBusy(null);
     }
@@ -494,14 +498,13 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
   const switchAccount = async (account: WorkBuddyCloudAccount) => {
     if (!inTauri() || busy !== null) return;
     setBusy(`switch:${account.uid}`);
-    setError(null);
     try {
       const next = await workbuddyCloudSwitch(account.uid);
       if (alive.current) setData(next);
       void loadUsages();
       await onWorkbuddyChanged();
     } catch (cause) {
-      if (alive.current) setError(reason(cause));
+      if (alive.current) reportWorkBuddy(reason(cause));
       try {
         const next = await workbuddyCloudAccounts();
         if (alive.current) setData(next);
@@ -516,19 +519,18 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
   const removeAccount = async (account: WorkBuddyCloudAccount) => {
     if (!inTauri() || busy !== null) return;
     const hint = account.active
-      ? `确定删除当前正在使用的账号「${account.nickname}」吗？将移除本机保存的该账号凭据；如果还有其它已保存账号，会自动切换到下一个。`
-      : `确定删除账号「${account.nickname}」吗？将移除本机保存的该账号凭据。`;
-    if (!window.confirm(hint)) {
+      ? `将移除当前账号「${account.nickname}」在本机保存的凭据。如果还有其他账号，会自动切换到下一个。`
+      : `将移除账号「${account.nickname}」在本机保存的凭据。`;
+    if (!await confirmAction({ title: "删除 WorkBuddy 账号", text: hint, action: "删除账号", danger: true })) {
       return;
     }
     setBusy(`remove:${account.uid}`);
-    setError(null);
     try {
       const next = await workbuddyCloudRemove(account.uid);
       if (alive.current) setData(next);
       void loadUsages();
     } catch (cause) {
-      if (alive.current) setError(reason(cause));
+      if (alive.current) reportWorkBuddy(reason(cause));
     } finally {
       if (alive.current) setBusy(null);
     }
@@ -537,7 +539,6 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
   const startRename = (account: WorkBuddyCloudAccount) => {
     setEditingUid(account.uid);
     setDraftName(account.nickname);
-    setError(null);
   };
 
   const cancelRename = () => {
@@ -549,7 +550,6 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
   const saveRename = async (account: WorkBuddyCloudAccount) => {
     if (!inTauri() || busy !== null) return;
     setBusy(`rename:${account.uid}`);
-    setError(null);
     try {
       const next = await workbuddyCloudRename(account.uid, draftName);
       if (alive.current) {
@@ -558,7 +558,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
         setDraftName("");
       }
     } catch (cause) {
-      if (alive.current) setError(reason(cause));
+      if (alive.current) reportWorkBuddy(reason(cause));
     } finally {
       if (alive.current) setBusy(null);
     }
@@ -567,7 +567,6 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
   const importTrae = async () => {
     if (!inTauri() || traeBusy !== null) return;
     setTraeBusy("import");
-    setTraeError(null);
     try {
       const next = await traeCloudImport();
       if (alive.current) setTraeData(next);
@@ -575,7 +574,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
       void loadPool();
       await onTraeChanged();
     } catch (cause) {
-      if (alive.current) setTraeError(reason(cause));
+      if (alive.current) reportTrae(reason(cause));
     } finally {
       if (alive.current) setTraeBusy(null);
     }
@@ -592,22 +591,11 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
     }
   };
 
-  const addTraeAccount = async (skipConfirm = false) => {
+  // The login method dialog already explains and confirms the client reset.
+  const addTraeAccount = async () => {
     if (!inTauri() || traeBusy !== null || busy !== null) return;
-    if (
-      !skipConfirm &&
-      !window.confirm(
-        "添加账号前需要先完全退出 Trae CN 客户端（包括托盘和后台进程）。\n\n" +
-          "A3Switch 会备份 Trae 登录文件，清除本机 Trae 的登录状态并打开 Trae CN。" +
-          "请在打开的 Trae CN 中登录要添加的账号，登录成功后会自动加入账号池。\n\n" +
-          "已保存的账号不会失效，当前使用的 Trae 账号也不会改变。是否继续？"
-      )
-    ) {
-      return;
-    }
     const run = ++traeAddRun.current;
     setTraeBusy("add-prepare");
-    setTraeError(null);
     setTraeAddBackup(null);
     try {
       const prepared = await traeCloudPrepareAdd();
@@ -659,7 +647,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
       }
     } catch (cause) {
       if (alive.current && traeAddRun.current === run) {
-        setTraeError(reason(cause));
+        reportTrae(reason(cause));
         void traeCloudCancelAdd().catch(() => undefined);
         try {
           const next = await traeCloudAccounts();
@@ -679,7 +667,6 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
   const renewTraeAll = async () => {
     if (!inTauri() || traeBusy !== null || !traeData?.accounts.length) return;
     setTraeBusy("renew-all");
-    setTraeError(null);
     setTraeRenews({});
     try {
       const report = await traeCloudRenew();
@@ -689,7 +676,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
       void loadTraeUsages(true);
       await onTraeChanged();
     } catch (cause) {
-      if (alive.current) setTraeError(reason(cause));
+      if (alive.current) reportTrae(reason(cause));
     } finally {
       if (alive.current) setTraeBusy(null);
     }
@@ -698,14 +685,13 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
   const switchTrae = async (account: TraeCloudAccount) => {
     if (!inTauri() || traeBusy !== null) return;
     setTraeBusy(`switch:${account.uid}`);
-    setTraeError(null);
     try {
       const next = await traeCloudSwitch(account.uid);
       if (alive.current) setTraeData(next);
       void loadTraeUsages();
       await onTraeChanged();
     } catch (cause) {
-      if (alive.current) setTraeError(reason(cause));
+      if (alive.current) reportTrae(reason(cause));
       try {
         const next = await traeCloudAccounts();
         if (alive.current) setTraeData(next);
@@ -720,13 +706,12 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
   const removeTrae = async (account: TraeCloudAccount) => {
     if (!inTauri() || traeBusy !== null) return;
     const hint = account.active
-      ? `确定删除当前正在使用的账号「${account.nickname}」吗？将移除本机保存的该账号凭据；如果还有其它已保存账号，会自动切换到下一个。`
-      : `确定删除账号「${account.nickname}」吗？将移除本机保存的该账号凭据。`;
-    if (!window.confirm(hint)) {
+      ? `将移除当前账号「${account.nickname}」在本机保存的凭据。如果还有其他账号，会自动切换到下一个。`
+      : `将移除账号「${account.nickname}」在本机保存的凭据。`;
+    if (!await confirmAction({ title: "删除 Trae 账号", text: hint, action: "删除账号", danger: true })) {
       return;
     }
     setTraeBusy(`remove:${account.uid}`);
-    setTraeError(null);
     try {
       const next = await traeCloudRemove(account.uid);
       if (alive.current) setTraeData(next);
@@ -736,7 +721,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
       void loadPool();
       void onTraeChanged();
     } catch (cause) {
-      if (alive.current) setTraeError(reason(cause));
+      if (alive.current) reportTrae(reason(cause));
     } finally {
       if (alive.current) setTraeBusy(null);
     }
@@ -745,7 +730,6 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
   const startTraeRename = (account: TraeCloudAccount) => {
     setTraeEditingUid(account.uid);
     setTraeDraftName(account.nickname);
-    setTraeError(null);
   };
 
   const cancelTraeRename = () => {
@@ -757,7 +741,6 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
   const saveTraeRename = async (account: TraeCloudAccount) => {
     if (!inTauri() || traeBusy !== null) return;
     setTraeBusy(`rename:${account.uid}`);
-    setTraeError(null);
     try {
       const next = await traeCloudRename(account.uid, traeDraftName);
       if (alive.current) {
@@ -766,7 +749,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
         setTraeDraftName("");
       }
     } catch (cause) {
-      if (alive.current) setTraeError(reason(cause));
+      if (alive.current) reportTrae(reason(cause));
     } finally {
       if (alive.current) setTraeBusy(null);
     }
@@ -775,12 +758,11 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
   const toggleAutoRenew = async () => {
     if (!inTauri() || busy !== null || !data) return;
     setBusy("renew");
-    setError(null);
     try {
       const next = await workbuddyCloudSetAutoRenew(!data.autoRenew);
       if (alive.current) setData(next);
     } catch (cause) {
-      if (alive.current) setError(reason(cause));
+      if (alive.current) reportWorkBuddy(reason(cause));
     } finally {
       if (alive.current) setBusy(null);
     }
@@ -789,7 +771,6 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
   const renewAll = async () => {
     if (!inTauri() || busy !== null || !data?.accounts.length) return;
     setBusy("renew-all");
-    setError(null);
     try {
       const report = await workbuddyCloudRenew();
       if (!alive.current) return;
@@ -798,7 +779,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
       void loadUsages(true);
       await onWorkbuddyChanged();
     } catch (cause) {
-      if (alive.current) setError(reason(cause));
+      if (alive.current) reportWorkBuddy(reason(cause));
     } finally {
       if (alive.current) setBusy(null);
     }
@@ -870,7 +851,6 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
         </div>
 
         {wbPool.controls}
-        {error && <p className="cloud-error" role="alert">{error}</p>}
 
         {loading && !data ? (
           <p className="empty">正在读取…</p>
@@ -1056,8 +1036,6 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
         </div>
 
         {traePool.controls}
-        {traeError && <p className="cloud-error" role="alert">{traeError}</p>}
-        {traeNotice && <p className="cloud-add-hint" role="status">{traeNotice}</p>}
         {traeBusy === "add-wait" && traeAddBackup && (
           <p className="cloud-add-hint" role="status">
             <span>请在已打开的 Trae CN 中登录要添加的账号，登录成功后会自动加入账号池，当前使用账号不会改变。</span>
@@ -1249,7 +1227,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
           }}
           onTraeClient={() => {
             setLoginMethod(false);
-            void addTraeAccount(true);
+            void addTraeAccount();
           }}
         />
       )}
@@ -1263,14 +1241,11 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
             void loadTraeUsages(true);
             void loadPool();
             void onTraeChanged();
-            setTraeNotice(
+            notify("success", "Trae 登录成功",
               existed
                 ? `已用设备「${deviceName}」重新登录已有账号，登录态与设备绑定已更新。`
                 : `已用设备「${deviceName}」登录并加入账号池：${name}`,
             );
-            window.setTimeout(() => {
-              if (alive.current) setTraeNotice(null);
-            }, 8000);
           }}
         />
       )}

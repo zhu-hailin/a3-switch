@@ -37,60 +37,6 @@
   flex: none;
 }
 
-/* ---- alerts ---- */
-
-.vdev-page .vdev-alert {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 9px 10px 9px 11px;
-  border-radius: 9px;
-}
-
-.vdev-alert svg {
-  flex: none;
-  margin-top: 1px;
-}
-
-.vdev-alert > span {
-  flex: 1 1 auto;
-  min-width: 0;
-  line-height: 1.55;
-}
-
-.vdev-alert-close {
-  display: inline-grid;
-  place-items: center;
-  flex: none;
-  width: 22px;
-  height: 22px;
-  margin: -1px -2px 0 0;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: inherit;
-  opacity: .75;
-}
-
-.vdev-alert-close:hover {
-  background: color-mix(in srgb, var(--vdev-danger) 12%, transparent);
-  opacity: 1;
-}
-
-.vdev-notice {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  margin: 0;
-  padding: 7px 12px;
-  border: 1px solid var(--vdev-ok-line);
-  border-radius: 9px;
-  background: var(--vdev-ok-bg);
-  color: var(--vdev-ok);
-  font-size: 12.5px;
-  line-height: 1.5;
-}
-
 /* ---- sections ---- */
 
 .vdev-section {

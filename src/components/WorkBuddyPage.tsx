@@ -1,3 +1,4 @@
+import { useFeedback } from "./Feedback";
 import { useEffect, useState, type ReactNode } from "react";
 import {
   inTauri,
@@ -57,7 +58,12 @@ export function WorkBuddyPage({
   const [uid, setUid] = useState("");
   const [domain, setDomain] = useState("");
   const [saving, setSaving] = useState(false);
-  const [failure, setFailure] = useState("");
+  const { notify } = useFeedback();
+  const [authFailed, setAuthFailed] = useState(false);
+  useEffect(() => {
+    if (wb?.failure) notify("error", "WorkBuddy 连接失败", wb.failure);
+    else if (wb?.warning) notify("warning", "WorkBuddy", wb.warning);
+  }, [notify, wb?.failure, wb?.warning]);
   const [mode, setMode] = useState<"authorize" | "login" | "manual" | null>(null);
   const expired = /HTTP (401|403)|已过期/.test(wb?.failure ?? "");
   const canAuthorize = !!(configured || wb?.savedAuth);
@@ -71,7 +77,7 @@ export function WorkBuddyPage({
   const submit = async (action: "authorize" | "manual") => {
     setMode(action);
     setSaving(true);
-    setFailure("");
+    setAuthFailed(false);
     try {
       await onSaveAuth(action === "authorize" ? null : {
         accessToken: accessToken.trim(),
@@ -82,7 +88,8 @@ export function WorkBuddyPage({
       setAccessToken("");
       setRefreshToken("");
     } catch (error) {
-      setFailure(String(error instanceof Error ? error.message : error));
+      setAuthFailed(true);
+      notify("error", "WorkBuddy 授权失败", String(error instanceof Error ? error.message : error));
     } finally {
       setSaving(false);
       setMode(null);
@@ -92,13 +99,14 @@ export function WorkBuddyPage({
   const login = async () => {
     setMode("login");
     setSaving(true);
-    setFailure("");
+    setAuthFailed(false);
     try {
       await onLogin();
       setAccessToken("");
       setRefreshToken("");
     } catch (error) {
-      setFailure(String(error instanceof Error ? error.message : error));
+      setAuthFailed(true);
+      notify("error", "WorkBuddy 授权失败", String(error instanceof Error ? error.message : error));
     } finally {
       setSaving(false);
       setMode(null);
@@ -153,15 +161,12 @@ export function WorkBuddyPage({
           <p className="muted">请在浏览器中完成 WorkBuddy 登录；成功后会自动接入并开启自动续期。</p>
         )}
         {!connected && canAuthorize && !running && <p className="muted">请先在总览启动转接服务。</p>}
-        {wb?.warning && <p className="notice is-bad" role="alert">{wb.warning}</p>}
-        {failure && <p className="notice is-bad" role="alert">{failure}</p>}
-        {wb?.failure && <p className="notice is-bad" role="alert">{wb.failure}</p>}
       </AccountPanel>
 
       <QuotaPanel provider={provider.id} usage={usage} />
 
       {wb && (!configured || expired) && (
-        <details className="section wb-credentials" open={!canAuthorize || expired || !!failure}>
+        <details className="section wb-credentials" open={!canAuthorize || expired || authFailed}>
           <summary>手动接入</summary>
           <div className="credential-form">
             <label>
