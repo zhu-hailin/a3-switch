@@ -25,7 +25,20 @@ export function fixture(pair) {
 // Use one instance for both paths of a conversation only when it must retain
 // the previous answer. In cross mode B3 resumes the *full* B2, on instance 1.
 async function compare(ask, mode, pair) {
-  assert(["paired", "cross"].includes(mode), "A3_HISTORY_MODE 应为 paired 或 cross");
+  if (mode === "prefix") {
+    // Stay on one explicit session, without appending the previous answer.
+    // The condition is local telemetry only and never enters the request.
+    const session = randomUUID();
+    const original = fixture(pair).prompts[0];
+    const changed = original.replace(/^T/, "t");
+    assert(changed !== original, "首字节变化未生效");
+    for (const condition of ["original", "repeat", "changed", "restored"]) {
+      const content = condition === "changed" ? changed : original;
+      await ask({ group: "prefix", condition, session, messages: [{ role: "user", content }] }, 0, false, "4");
+    }
+    return;
+  }
+  assert(["paired", "cross"].includes(mode), "A3_HISTORY_MODE 应为 paired、cross 或 prefix");
   const make = (group, pair) => ({
     group, session: randomUUID(), messages: [], ...fixture(pair),
   });
@@ -133,9 +146,9 @@ async function live() {
   const lines = pipe[Symbol.asyncIterator]();
   const rows = [], sessions = new Map(), previous = new Map(), traces = new Map();
   const started = Date.now();
-  async function ask({ group, session, messages, tools }, slot, resume, expected) {
+  async function ask({ group, condition, session, messages, tools }, slot, resume, expected) {
     const now = Date.now();
-    const row = { group, turn: (messages.length + 1) / 2, slot, messages: messages.length,
+    const row = { group, condition, turn: (messages.length + 1) / 2, slot, messages: messages.length,
       resume, startMs: now - started, gapMs: previous.has(group) ? now - previous.get(group) : null };
     rows.push(row);
     try {
@@ -188,7 +201,11 @@ async function live() {
       full: r => r.group !== "tool" && r.turn > 1 && !r.resume,
       resumed: r => r.group !== "tool" && r.resume,
       all: () => true,
-    })) console.error("TOTAL", name, JSON.stringify(totals(rows.filter(filter))));
+    })) {
+      if (mode !== "prefix" || name === "all") {
+        console.error("TOTAL", name, JSON.stringify(totals(rows.filter(filter))));
+      }
+    }
   }
 }
 

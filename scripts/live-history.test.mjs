@@ -80,8 +80,8 @@ test("only an unobserved output may use the Anthropic zero placeholder", () => {
 
 // Exercise the same subprocess/pipe handshake used by Rust without supplier
 // credentials or a connection to any service beyond these loopback fixtures.
-async function simulate(t, mode, disabled = false) {
-  const targets = [], data = [], ids = new Map();
+async function simulate(t, mode, { disabled = false, mutate } = {}) {
+  const targets = [], data = [], ids = new Map(), requests = [];
   for (const slot of [0, 1, 2]) {
     const snapshots = new Set();
     let n = 0;
@@ -90,8 +90,9 @@ async function simulate(t, mode, disabled = false) {
       for await (const chunk of req) body += chunk;
       const { messages: m, tools, model, reasoning_effort } = JSON.parse(body);
       const id = req.headers["x-session-id"];
+      requests.push({ slot, id, body });
       if (!ids.has(id)) ids.set(id, ids.size + 1);
-      const resume = snapshots.has(id) && !disabled;
+      const resume = m.length > 1 && snapshots.has(id) && !disabled;
       snapshots.add(id);
       const call = tools && m.length === 1;
       const codes = m[0].content.match(/[a-f0-9]{8}/g);
@@ -109,6 +110,7 @@ async function simulate(t, mode, disabled = false) {
         { type: "stream", observed: true, total: 9, output: 1, read: 7, write: null },
         { type: "bill", total: 9, output: 1, read: 0, write: null, credit: null }],
         trace: { n: ++n, ...counts(usage) } };
+      if (requests.length === 3) mutate?.({ send, content, usage });
       res.end(JSON.stringify({ content: [content], stop_reason: call ? "tool_use" : "end_turn", usage }));
     });
     server.listen(0, "127.0.0.1");
@@ -127,7 +129,7 @@ async function simulate(t, mode, disabled = false) {
   const [exit] = await once(child, "close");
   const rows = stderr.split(/\r?\n/).filter(s => s.startsWith("SUMMARY ")).map(s => JSON.parse(s.slice(8)));
   assert(!stderr.includes("11223344") && !stderr.includes("aabbccdd"));
-  return { exit, rows, stderr };
+  return { exit, rows, stderr, requests };
 }
 
 for (const mode of ["paired", "cross"]) {
@@ -142,8 +144,42 @@ for (const mode of ["paired", "cross"]) {
 }
 
 test("correct answers with history disabled stop at first missed resume", async t => {
-  const { exit, rows, stderr } = await simulate(t, "paired", true);
+  const { exit, rows, stderr } = await simulate(t, "paired", { disabled: true });
   assert.equal(exit, 1, stderr);
   assert.equal(rows.length, 2);
   assert.match(stderr, /历史引用数量与预期路径不符/);
+});
+
+test("prefix sends four single-turn requests on one route, changing only the first ASCII byte", async t => {
+  const { exit, rows, stderr, requests } = await simulate(t, "prefix");
+  assert.equal(exit, 0, stderr);
+  assert.deepEqual(rows.map(r => r.condition), ["original", "repeat", "changed", "restored"]);
+  assert(rows.every(r => r.group === "prefix" && r.turn === 1 && r.ok && !r.resume && r.attempts[0].refs === 0));
+  assert.equal(requests.length, 4);
+  const [first, repeat, changed, restored] = requests;
+  assert(first.id && requests.every(r => r.id === first.id && r.slot === 0));
+  assert(first.body === repeat.body && first.body === restored.body);
+  const { messages, tools } = JSON.parse(first.body);
+  assert.equal(tools, undefined);
+  assert.deepEqual(messages, [{ role: "user", content: fixture("11223344,aabbccdd").prompts[0] }]);
+  assert.equal(Buffer.byteLength(first.body), Buffer.byteLength(changed.body));
+  assert(changed.body !== first.body && changed.body === first.body.replace("Text exercise.", "text exercise."));
+  const totals = stderr.split(/\r?\n/).filter(s => s.startsWith("TOTAL "));
+  assert.equal(totals.length, 1);
+  assert.match(totals[0], /^TOTAL all /);
+  assert.equal(JSON.parse(totals[0].slice(10)).passed, 4);
+});
+
+test("prefix stops on history, session, source or answer drift", async t => {
+  for (const [mutate, expected] of [
+    [({ send }) => { send.refs = 1; }, /历史引用数量/],
+    [({ send }) => { send.session = 2; }, /上游会话发生变化/],
+    [({ usage }) => { usage.trae_usage_sources.stream.read = 0; }, /trae_usage_sources/],
+    [({ content }) => { content.text = "5"; }, /答案或工具回执错误/],
+  ]) {
+    const { exit, rows, stderr } = await simulate(t, "prefix", { mutate });
+    assert.equal(exit, 1, stderr);
+    assert.match(stderr, expected);
+    assert.equal(rows.length, 3);
+  }
 });
