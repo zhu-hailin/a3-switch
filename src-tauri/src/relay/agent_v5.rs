@@ -143,15 +143,24 @@ pub fn resolve_model(requested: &str, effort: super::effort::Effort) -> Option<V
     })
 }
 
-/// Native v5 request headers, including the encrypted-body pin/time.
+/// Native v5 request headers, including the encrypted-body pin/time. The
+/// device identity is the account's bound device (see
+/// `gateway::DeviceIdentity`), so `x-device-id` / `x-machine-id` /
+/// `x-device-brand` / `x-device-cpu` / `x-device-type` / `x-os-version`
+/// match the device the account was logged in under.
 pub fn v5_headers(
     token: &str,
-    uid: &str,
-    machine_id: &str,
+    ide_version: &str,
+    device: &super::gateway::DeviceIdentity,
     sealed: &SealedRequest,
 ) -> Vec<(String, String)> {
     let trace = random_hex(16);
     let span = random_hex(8);
+    let device_type = if device.device_type.trim().is_empty() {
+        "windows".to_string()
+    } else {
+        device.device_type.clone()
+    };
     vec![
         ("Content-Type".into(), "application/json".into()),
         ("Accept".into(), "*/*".into()),
@@ -163,15 +172,16 @@ pub fn v5_headers(
         ("x-app-id".into(), super::agent_native::NATIVE_APP_ID.into()),
         ("x-app-version".into(), V5_VERSION.into()),
         ("x-app-version-code".into(), V5_VERSION_CODE.into()),
-        ("x-ide-version".into(), V5_VERSION.into()),
+        // Generation validates the IDE version separately from the app version.
+        ("x-ide-version".into(), ide_version.into()),
         ("x-ide-version-code".into(), V5_VERSION_CODE.into()),
         ("x-ide-version-type".into(), "stable".into()),
-        ("x-device-id".into(), uid.into()),
-        ("x-device-brand".into(), "All Series".into()),
-        ("x-device-cpu".into(), "Intel".into()),
-        ("x-device-type".into(), "windows".into()),
-        ("x-machine-id".into(), machine_id.into()),
-        ("x-os-version".into(), "Windows 11 Pro".into()),
+        ("x-device-id".into(), device.device_id.clone()),
+        ("x-device-brand".into(), device.brand.clone()),
+        ("x-device-cpu".into(), device.cpu.clone()),
+        ("x-device-type".into(), device_type.clone()),
+        ("x-machine-id".into(), device.machine_id.clone()),
+        ("x-os-version".into(), device.os_version.clone()),
         ("x-user-region".into(), "CN".into()),
         ("x-harness".into(), "1".into()),
         ("x-bridge-transport".into(), "aha".into()),
@@ -194,7 +204,7 @@ pub fn v5_headers(
         ),
         ("x-lscbd-aid".into(), "787976".into()),
         ("x-ss-dp".into(), "787976".into()),
-        ("x-lscbd-platform".into(), "windows".into()),
+        ("x-lscbd-platform".into(), device_type),
         ("x-ahanet-timeout".into(), "86400".into()),
         (
             "x-tt-trace-id".into(),
@@ -207,6 +217,53 @@ pub fn v5_headers(
         ("x-request-pin".into(), sealed.pin.clone()),
         ("x-requested-at".into(), sealed.at.clone()),
         ("x-requested-at-ms".into(), sealed.at_ms.clone()),
+    ]
+}
+
+/// Plain-JSON headers for the multimodal resource endpoints
+/// (`get_resource_upload_url`, `commit_resource_upload_result`). Same client
+/// identity as v5 minus the sealed-body pin/time, which those calls do not carry.
+pub fn upload_headers(token: &str, device: &super::gateway::DeviceIdentity) -> Vec<(String, String)> {
+    let trace = random_hex(16);
+    let span = random_hex(8);
+    let device_type = if device.device_type.trim().is_empty() {
+        "windows".to_string()
+    } else {
+        device.device_type.clone()
+    };
+    vec![
+        ("Content-Type".into(), "application/json".into()),
+        ("Accept".into(), "application/json".into()),
+        ("User-Agent".into(), "TraeClient/TTNet".into()),
+        ("Authorization".into(), format!("Cloud-IDE-JWT {token}")),
+        ("x-ide-token".into(), token.into()),
+        ("app-version".into(), V5_VERSION.into()),
+        ("package-type".into(), "stable_cn".into()),
+        ("x-app-id".into(), super::agent_native::NATIVE_APP_ID.into()),
+        ("x-app-version".into(), V5_VERSION.into()),
+        ("x-app-version-code".into(), V5_VERSION_CODE.into()),
+        ("x-ide-version".into(), V5_VERSION.into()),
+        ("x-ide-version-code".into(), V5_VERSION_CODE.into()),
+        ("x-ide-version-type".into(), "stable".into()),
+        ("x-device-id".into(), device.device_id.clone()),
+        ("x-device-brand".into(), device.brand.clone()),
+        ("x-device-cpu".into(), device.cpu.clone()),
+        ("x-device-type".into(), device_type.clone()),
+        ("x-machine-id".into(), device.machine_id.clone()),
+        ("x-os-version".into(), device.os_version.clone()),
+        ("x-user-region".into(), "CN".into()),
+        ("x-harness".into(), "1".into()),
+        ("x-bridge-transport".into(), "aha".into()),
+        ("x-agent-host-type".into(), "0".into()),
+        ("x-lgw-req-sdk-type".into(), "3".into()),
+        ("x-custom-trace-id".into(), trace.clone()),
+        ("traceparent".into(), format!("00-{trace}-{span}-01")),
+        ("x-flow-traceparent".into(), format!("04-{trace}-{span}-01")),
+        ("x-request-id".into(), format!("req_{}", uuid::Uuid::new_v4())),
+        ("x-trae-request-id".into(), format!("req_{}", random_hex(12))),
+        ("x-lscbd-aid".into(), "787976".into()),
+        ("x-ss-dp".into(), "787976".into()),
+        ("x-lscbd-platform".into(), device_type),
     ]
 }
 
@@ -242,7 +299,97 @@ fn text_of(content: Option<&Value>) -> String {
 /// Simplified upstream `flatten`: one text prompt with roles encoded, leading
 /// system/developer prompts lifted to `system`. Later system reminders are not
 /// hoisted so appended history keeps the previous prompt as a prefix.
+#[cfg(test)]
 fn flatten_messages(messages: &[Value]) -> (String, String) {
+    let (prompt, system, _ids) = flatten_messages_for(messages, None, false);
+    (prompt, system)
+}
+
+/// One picture reference encountered while reading the conversation: the
+/// SHA-256 of its decoded bytes (the upload cache key) or `None` for a link or
+/// unsupported kind that cannot be uploaded.
+fn picture_sha(part: &Value) -> Option<String> {
+    let url = super::media::inline_image(part)?;
+    let text = url.as_str()?;
+    super::media::parse_data_url(text).map(|image| image.sha256)
+}
+
+/// Resolve all ids in prompt order, or mark the entire turn unseen.
+fn ordered_picture_ids(messages: &[Value], image_ids: &BTreeMap<String, String>) -> Option<Vec<String>> {
+    let mut ids = Vec::new();
+    for message in messages {
+        let role = message.get("role").and_then(Value::as_str).unwrap_or("");
+        if !matches!(role, "user" | "tool" | "function") {
+            continue;
+        }
+        let Some(blocks) = message.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for block in blocks {
+            let Some(kind) = block.get("type").and_then(Value::as_str) else {
+                continue;
+            };
+            if !matches!(kind, "image" | "image_url" | "input_image") {
+                continue;
+            }
+            ids.push(image_ids.get(&picture_sha(block)?)?.clone());
+        }
+    }
+    Some(ids)
+}
+
+fn user_text_with_pictures(
+    content: Option<&Value>,
+    count: &mut usize,
+    sees: bool,
+) -> String {
+    match content {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| match part {
+                Value::String(s) => Some(s.clone()),
+                Value::Object(_) => {
+                    let kind = part.get("type").and_then(Value::as_str);
+                    match kind {
+                        Some("image") | Some("image_url") | Some("input_image") => {
+                            if sees {
+                                *count += 1;
+                                Some(format!("[Image #{}]", *count))
+                            } else {
+                                Some(super::media::UNSEEN_IMAGE_MARKER.to_string())
+                            }
+                        }
+                        Some("text") | None => {
+                            part.get("text").and_then(Value::as_str).map(str::to_string)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// `flatten_messages` with optional pictures. When `image_ids` is `Some` and
+/// `sees` is true and every picture has an uploaded id, each picture in a user
+/// turn becomes `[Image #N]` (N numbered by appearance across the turn) and
+/// `ids` lists the N-th picture's upload id; otherwise pictures are described
+/// to the model as unseen and `ids` stays empty — a picture is never silently
+/// missing. Returns `(prompt, system, ids)`.
+fn flatten_messages_for(
+    messages: &[Value],
+    image_ids: Option<&BTreeMap<String, String>>,
+    sees: bool,
+) -> (String, String, Vec<String>) {
+    let ids = image_ids.filter(|_| sees)
+        .and_then(|map| ordered_picture_ids(messages, map))
+        .unwrap_or_default();
+    let mut picture_count = 0;
     let mut leading_system = Vec::new();
     let mut index = 0;
     while index < messages.len() {
@@ -285,7 +432,17 @@ fn flatten_messages(messages: &[Value]) -> (String, String) {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_ascii_lowercase();
-        let text = text_of(m.get("content")).trim().to_string();
+        // User turns and tool results can carry pictures the model is asked
+        // about; both get the `[Image #N]` placeholder and count toward the
+        // picture parts. Assistant/system content is text only.
+        let with_pictures = matches!(role.as_str(), "user" | "tool" | "function");
+        let text = if with_pictures {
+            user_text_with_pictures(m.get("content"), &mut picture_count, !ids.is_empty())
+                .trim()
+                .to_string()
+        } else {
+            text_of(m.get("content")).trim().to_string()
+        };
         match role.as_str() {
             "system" | "developer" => blocks.push(format!("System: {text}")),
             "user" => {
@@ -347,7 +504,7 @@ fn flatten_messages(messages: &[Value]) -> (String, String) {
             }
         }
     }
-    (blocks.join("\n\n"), leading_system.join("\n\n"))
+    (blocks.join("\n\n"), leading_system.join("\n\n"), ids)
 }
 
 fn char_boundary_suffix(text: &str, count: usize) -> String {
@@ -599,6 +756,7 @@ fn build_v5_request_inner(
     uid: &str,
     fixed_conversation_id: Option<&str>,
     now: chrono::DateTime<Utc>,
+    image_ids: Option<&BTreeMap<String, String>>,
 ) -> Result<(Value, SealedRequest, V5Model, Vec<ToolDecl>), ApiError> {
     let resolved = resolve_model(requested_model, effort).ok_or_else(|| {
         ApiError::bad_request(format!(
@@ -607,8 +765,8 @@ fn build_v5_request_inner(
         ))
     })?;
     let declared = declared_tools(tools, choice);
-    let (mut prompt, system) = flatten_messages(messages);
-    if prompt.trim().is_empty() && system.trim().is_empty() {
+    let (mut prompt, system, mut sent_ids) = flatten_messages_for(messages, image_ids, true);
+    if prompt.trim().is_empty() && system.trim().is_empty() && sent_ids.is_empty() {
         return Err(ApiError::bad_request("原生 v5 请求没有可发送的消息内容。"));
     }
     let with_sys = |sys: &str, p: &str| {
@@ -628,6 +786,19 @@ fn build_v5_request_inner(
         return Err(ApiError::bad_request("原生 v5 请求裁剪后没有内容。"));
     }
     prompt = whole;
+    if prompt.trim().is_empty() && sent_ids.is_empty() {
+        return Err(ApiError::bad_request("原生 v5 请求裁剪后没有内容。"));
+    }
+    // A prompt that was cut from the front keeps its newest tail; a picture
+    // that is not referenced in the kept text is still sent as its own part,
+    // so the model still sees it. No sent id is dropped by the cut.
+    let mut user_parts: Vec<Value> = Vec::new();
+    if !prompt.trim().is_empty() {
+        user_parts.push(json!({"type": "text", "text_content": prompt}));
+    }
+    for image_id in sent_ids.drain(..) {
+        user_parts.push(json!({"type": "image", "image_id": image_id}));
+    }
     let mut template: Value = serde_json::from_str(V5_TEMPLATE_JSON)
         .map_err(|e| ApiError::internal(format!("内置 v5 模板损坏: {e}")))?;
     let user_message_id = random_hex(12);
@@ -657,7 +828,10 @@ fn build_v5_request_inner(
     template["options"]["reasoning_effort_level"] = json!(resolved.level);
     {
         let um = &mut template["input"]["user_message"];
-        um["messages"] = json!([{"type": "text", "text_content": prompt}]);
+        // Text leads, then one image part per uploaded picture, in the order
+        // their `[Image #N]` placeholders appear in the prompt. The client's
+        // own v5 message carries the pictures exactly this way.
+        um["messages"] = Value::Array(user_parts);
         um["skill_list_changed"] = json!(false);
         um["materials"]["chat_memory_context"] = json!({
             "user_profile": null, "project_memory": null, "recent_topics": []
@@ -749,6 +923,36 @@ pub fn build_v5_request(
         uid,
         None,
         now,
+        None,
+    )
+}
+
+/// Like `build_v5_request`, with the uploaded ids of the conversation's
+/// inline pictures keyed by the SHA-256 of their bytes. When every picture
+/// has an id the user message carries `[Image #N]` placeholders and one
+/// `{type: "image", image_id}` part per picture; otherwise the text marks
+/// each picture as unseen and no image part is sent.
+#[cfg(test)]
+pub fn build_v5_request_with_images(
+    requested_model: &str,
+    messages: &[Value],
+    tools: &[Value],
+    choice: Option<&Value>,
+    effort: super::effort::Effort,
+    uid: &str,
+    now: chrono::DateTime<Utc>,
+    image_ids: &BTreeMap<String, String>,
+) -> Result<(Value, SealedRequest, V5Model, Vec<ToolDecl>), ApiError> {
+    build_v5_request_inner(
+        requested_model,
+        messages,
+        tools,
+        choice,
+        effort,
+        uid,
+        None,
+        now,
+        Some(image_ids),
     )
 }
 
@@ -761,6 +965,32 @@ pub fn build_v5_request_sticky(
     uid: &str,
     session_seed: &str,
     now: chrono::DateTime<Utc>,
+) -> Result<(Value, SealedRequest, V5Model, Vec<ToolDecl>), ApiError> {
+    build_v5_request_sticky_with_images(
+        requested_model,
+        messages,
+        tools,
+        choice,
+        effort,
+        uid,
+        session_seed,
+        now,
+        None,
+    )
+}
+
+/// `build_v5_request_sticky` with uploaded picture ids (see
+/// `build_v5_request_with_images`).
+pub fn build_v5_request_sticky_with_images(
+    requested_model: &str,
+    messages: &[Value],
+    tools: &[Value],
+    choice: Option<&Value>,
+    effort: super::effort::Effort,
+    uid: &str,
+    session_seed: &str,
+    now: chrono::DateTime<Utc>,
+    image_ids: Option<&BTreeMap<String, String>>,
 ) -> Result<(Value, SealedRequest, V5Model, Vec<ToolDecl>), ApiError> {
     // Stable conversation identifier per client lineage, 32 lowercase hex
     // characters as in the desktop client's turn.conversation_id.
@@ -777,6 +1007,7 @@ pub fn build_v5_request_sticky(
         uid,
         Some(&hex[..32]),
         now,
+        image_ids,
     )
 }
 
@@ -1673,7 +1904,15 @@ mod tests {
         assert_eq!(vars["unique_user_id"], "123456789012345");
         assert_eq!(vars["raw_input"], "Follow project rules.\n\nUser: Reply OK");
         assert_eq!(t["turn"]["conversation_id"].as_str().unwrap().len(), 32);
-        let headers = v5_headers("secret-tok", "123456789012345", "mid", &sealed);
+        let device = crate::relay::gateway::DeviceIdentity {
+            device_id: "123456789012345".into(),
+            machine_id: "mid".into(),
+            brand: "83DG".into(),
+            cpu: "Intel".into(),
+            device_type: "windows".into(),
+            os_version: "Windows 11".into(),
+        };
+        let headers = v5_headers("secret-tok", "1.107.1", &device, &sealed);
         let header = |n: &str| {
             headers
                 .iter()
@@ -1681,7 +1920,9 @@ mod tests {
                 .map(|(_, v)| v.as_str())
                 .unwrap()
         };
-        assert_eq!(header("x-ide-version"), "3.4.44");
+        assert_eq!(header("x-ide-version"), "1.107.1");
+        assert_eq!(header("x-app-version"), V5_VERSION);
+        assert_eq!(header("app-version"), V5_VERSION);
         assert_eq!(header("x-ide-version-code"), "20261222");
         assert_eq!(header("x-request-pin"), sealed.pin);
         assert_eq!(header("x-requested-at"), sealed.at);
@@ -1698,6 +1939,199 @@ mod tests {
             t["input"]["user_message"]["materials"]["chat_memory_context"]["recent_topics"]
                 .is_array()
         );
+    }
+
+    fn picture_url(payload: &str) -> String {
+        format!("data:image/png;base64,{payload}")
+    }
+
+    fn picture_sha(url: &str) -> String {
+        super::super::media::parse_data_url(url).unwrap().sha256
+    }
+
+    #[test]
+    fn v5_image_parts_follow_the_text_and_use_image_ids_in_order() {
+        let a = picture_url("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+        let b = picture_url("AAAA");
+        let messages = vec![
+            json!({"role":"system","content":"Be brief."}),
+            json!({"role":"user","content":[
+                {"type":"text","text":"what is this?"},
+                {"type":"image_url","image_url":{"url":a}},
+                {"type":"image_url","image_url":{"url":b}}
+            ]}),
+        ];
+        let mut ids = BTreeMap::new();
+        ids.insert(picture_sha(&a), "store/a.png".to_string());
+        ids.insert(picture_sha(&b), "override/b".to_string());
+        let now = Utc::now();
+        let (_, sealed, _, _) = build_v5_request_with_images(
+            "deepseek-v4.1-flash-1214",
+            &messages,
+            &[],
+            None,
+            Effort::Auto,
+            "123456789012345",
+            now,
+            &ids,
+        )
+        .unwrap();
+        let plain = decode(&sealed);
+        let parts = plain["input"]["user_message"]["messages"].as_array().unwrap();
+        assert_eq!(parts.len(), 3, "one text part then one image part per picture");
+        assert_eq!(parts[0]["type"], "text");
+        let text = parts[0]["text_content"].as_str().unwrap();
+        assert!(text.contains("what is this?"), "prompt keeps the question: {text}");
+        assert!(text.contains("[Image #1]") && text.contains("[Image #2]"), "placeholders in order: {text}");
+        assert_eq!(parts[1]["type"], "image");
+        assert_eq!(parts[1]["image_id"], "store/a.png");
+        assert_eq!(parts[2]["type"], "image");
+        assert_eq!(parts[2]["image_id"], "override/b");
+        // No raw base64 of the pictures leaks into the prompt text.
+        assert!(!text.contains("iVBORw0KGgo"));
+    }
+
+    #[test]
+    fn v5_image_only_turn_sends_image_part_and_no_empty_text() {
+        let a = picture_url("AAAA");
+        let messages = vec![json!({"role":"user","content":[
+            {"type":"image_url","image_url":{"url":a}}
+        ]})];
+        let mut ids = BTreeMap::new();
+        ids.insert(picture_sha(&a), "store/only.png".to_string());
+        let (_, sealed, _, _) = build_v5_request_with_images(
+            "deepseek-v4.1-flash-1214",
+            &messages,
+            &[],
+            None,
+            Effort::Auto,
+            "123456789012345",
+            Utc::now(),
+            &ids,
+        )
+        .unwrap();
+        let plain = decode(&sealed);
+        let parts = plain["input"]["user_message"]["messages"].as_array().unwrap();
+        // The placeholder line "User: [Image #1]" stays in the text part; the
+        // image part follows it. This matches the client's own message list.
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[0]["text_content"], "User: [Image #1]");
+        assert_eq!(parts[1]["type"], "image");
+        assert_eq!(parts[1]["image_id"], "store/only.png");
+    }
+
+    #[test]
+    fn v5_missing_image_id_marks_unseen_and_sends_no_image_part() {
+        let a = picture_url("AAAA");
+        let b = picture_url("BBBB");
+        let messages = vec![json!({"role":"user","content":[
+            {"type":"text","text":"compare"},
+            {"type":"image_url","image_url":{"url":a}},
+            {"type":"image_url","image_url":{"url":b}}
+        ]})];
+        // Only one of the two pictures has an upload id: the whole turn goes
+        // text-only with both marked unseen, never one picture silently gone.
+        let mut ids = BTreeMap::new();
+        ids.insert(picture_sha(&a), "store/a.png".to_string());
+        let (_, sealed, _, _) = build_v5_request_with_images(
+            "deepseek-v4.1-flash-1214",
+            &messages,
+            &[],
+            None,
+            Effort::Auto,
+            "123456789012345",
+            Utc::now(),
+            &ids,
+        )
+        .unwrap();
+        let plain = decode(&sealed);
+        let parts = plain["input"]["user_message"]["messages"].as_array().unwrap();
+        assert_eq!(parts.len(), 1, "text only, no image part");
+        let text = parts[0]["text_content"].as_str().unwrap();
+        assert!(!text.contains("[Image #"));
+        assert_eq!(text.matches(super::super::media::UNSEEN_IMAGE_MARKER).count(), 2);
+        assert!(text.contains("compare"));
+    }
+
+    #[test]
+    fn v5_remote_link_image_is_marked_unseen_not_uploaded() {
+        let messages = vec![json!({"role":"user","content":[
+            {"type":"text","text":"look"},
+            {"type":"image_url","image_url":{"url":"https://example.com/a.png"}}
+        ]})];
+        let ids = BTreeMap::new();
+        let (_, sealed, _, _) = build_v5_request_with_images(
+            "deepseek-v4.1-flash-1214",
+            &messages,
+            &[],
+            None,
+            Effort::Auto,
+            "123456789012345",
+            Utc::now(),
+            &ids,
+        )
+        .unwrap();
+        let plain = decode(&sealed);
+        let parts = plain["input"]["user_message"]["messages"].as_array().unwrap();
+        assert_eq!(parts.len(), 1);
+        let text = parts[0]["text_content"].as_str().unwrap();
+        assert!(text.contains(super::super::media::UNSEEN_IMAGE_MARKER));
+        assert!(!text.contains("https://example.com/a.png"));
+    }
+
+    #[test]
+    fn v5_text_only_request_is_unchanged_by_the_image_feature() {
+        let messages = vec![json!({"role":"user","content":"hi"})];
+        let (plain, _, _, _) = build_v5_request(
+            "deepseek-v4.1-flash-1214",
+            &messages,
+            &[],
+            None,
+            Effort::Auto,
+            "123456789012345",
+            Utc::now(),
+        )
+        .unwrap();
+        let parts = plain["input"]["user_message"]["messages"].as_array().unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[0]["text_content"], "User: hi");
+    }
+
+    #[test]
+    fn v5_picture_in_a_tool_result_is_uploaded_and_visible() {
+        let a = picture_url("AAAA");
+        let messages = vec![
+            json!({"role":"user","content":"read the screenshot"}),
+            json!({"role":"assistant","content":"reading","tool_calls":[{"id":"c1","type":"function","function":{"name":"read","arguments":"{\"path\":\"shot.png\"}"}}]}),
+            json!({"role":"tool","tool_call_id":"c1","name":"read","content":[
+                {"type":"text","text":"Read image"},
+                {"type":"image_url","image_url":{"url":a}}
+            ]}),
+        ];
+        let mut ids = BTreeMap::new();
+        ids.insert(picture_sha(&a), "store/tool-shot.png".to_string());
+        let (_, sealed, _, _) = build_v5_request_with_images(
+            "deepseek-v4.1-flash-1214",
+            &messages,
+            &[],
+            None,
+            Effort::Auto,
+            "123456789012345",
+            Utc::now(),
+            &ids,
+        )
+        .unwrap();
+        let plain = decode(&sealed);
+        let parts = plain["input"]["user_message"]["messages"].as_array().unwrap();
+        assert_eq!(parts.len(), 2, "text plus the tool picture");
+        let text = parts[0]["text_content"].as_str().unwrap();
+        assert!(text.contains("read the screenshot"));
+        assert!(text.contains("Tool result (call_id=c1, name=read):"));
+        assert!(text.contains("[Image #1]"), "tool picture placeholder: {text}");
+        assert_eq!(parts[1]["type"], "image");
+        assert_eq!(parts[1]["image_id"], "store/tool-shot.png");
     }
 
     #[test]

@@ -78,6 +78,30 @@ fn image_block(block: &Value) -> Option<Value> {
     }))
 }
 
+/// Normalize an OpenAI `image_url` part into the gateway's object form.
+///
+/// OpenAI clients send either `{"type":"image_url","image_url":{"url":...}}`
+/// or the older `{"type":"image_url","image_url":"data:..."}` / plain `url`.
+/// The gateway only accepts the object form, so a string is wrapped and a
+/// malformed part (missing or empty URL) is dropped rather than forwarded.
+fn openai_image_block(block: &Value) -> Option<Value> {
+    let field = block.get("image_url")?;
+    let url = field
+        .as_str()
+        .or_else(|| field.get("url").and_then(Value::as_str))?;
+    if url.is_empty() {
+        return None;
+    }
+    let mut out = json!({
+        "type": "image_url",
+        "image_url": {"url": url}
+    });
+    if let Some(detail) = field.get("detail").and_then(Value::as_str) {
+        out["image_url"]["detail"] = json!(detail);
+    }
+    Some(out)
+}
+
 /// Build the gateway content list for one message: text first, then images.
 ///
 /// Ordering matters for the vision models: a leading text instruction keeps the
@@ -102,10 +126,22 @@ fn to_gateway_content(content: Option<&Value>) -> Option<Value> {
         out.push(json!({"type": "text", "text": text}));
     }
     for block in blocks {
-        if block.get("type").and_then(|v| v.as_str()) == Some("image") {
-            if let Some(item) = image_block(block) {
-                out.push(item);
+        match block.get("type").and_then(|v| v.as_str()) {
+            // Anthropic image block → gateway image_url object.
+            Some("image") => {
+                if let Some(item) = image_block(block) {
+                    out.push(item);
+                }
             }
+            // OpenAI chat-completions image part already in gateway shape.
+            // Passing it through keeps screen shots sent by OpenAI clients on
+            // the same path as Anthropic ones instead of dropping them silently.
+            Some("image_url") => {
+                if let Some(item) = openai_image_block(block) {
+                    out.push(item);
+                }
+            }
+            _ => {}
         }
     }
     if out.is_empty() {
@@ -280,6 +316,28 @@ pub fn to_trae_messages(messages: Option<&Value>) -> Result<Vec<Value>, ApiError
                 Some(Value::String(s)) => s.clone(),
                 other => text_of(other),
             };
+            let mut parts = vec![json!({"type": "text", "text": text})];
+            // Tool results can carry pictures too (a Read of a screenshot, a
+            // browser capture). Keep them beside the text so the relay can
+            // upload them; dropping them made the model answer as if the tool
+            // had returned no picture at all.
+            if let Some(blocks) = obj.get("content").and_then(Value::as_array) {
+                for block in blocks {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("image") => {
+                            if let Some(item) = image_block(block) {
+                                parts.push(item);
+                            }
+                        }
+                        Some("image_url") => {
+                            if let Some(item) = openai_image_block(block) {
+                                parts.push(item);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let mut item = Map::new();
             item.insert("role".into(), json!("tool"));
             item.insert(
@@ -289,7 +347,7 @@ pub fn to_trae_messages(messages: Option<&Value>) -> Result<Vec<Value>, ApiError
                     .and_then(|v| v.as_str())
                     .unwrap_or("")),
             );
-            item.insert("content".into(), json!([{"type": "text", "text": text}]));
+            item.insert("content".into(), Value::Array(parts));
             if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
                 if !name.is_empty() {
                     item.insert("name".into(), json!(name));
@@ -1256,4 +1314,65 @@ fn string_content_messages_survive_conversion() {
     assert_eq!(out[1]["role"], json!("user"));
     assert_eq!(out[1]["content"][0]["type"], json!("text"));
     assert_eq!(out[1]["content"][0]["text"], json!("读取 README.md"));
+}
+
+#[cfg(test)]
+mod openai_image_tests {
+    use super::*;
+    use crate::relay::convert::to_trae_messages;
+    use serde_json::json;
+
+const OPENAI_TEST_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+/// OpenAI clients send pictures as `image_url` parts; these used to be
+/// dropped by `to_gateway_content`, which only knew Anthropic `image` blocks
+/// and silently deleted the screenshot on the OpenAI endpoint.
+#[test]
+fn openai_image_url_parts_reach_the_gateway_in_object_form() {
+    let messages = json!([{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "这张图是什么颜色？"},
+            {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{OPENAI_TEST_PNG}")}},
+            {"type": "image_url", "image_url": format!("data:image/png;base64,{OPENAI_TEST_PNG}")}
+        ]
+    }]);
+    let out = to_trae_messages(Some(&messages)).expect("conversion must succeed");
+    let content = out[0]["content"].as_array().expect("content array");
+    assert_eq!(content.len(), 3, "text plus two image parts");
+    assert_eq!(content[1]["type"], json!("image_url"));
+    assert_eq!(content[1]["image_url"]["url"], json!(format!("data:image/png;base64,{OPENAI_TEST_PNG}")));
+    // The bare-string form is normalized to the object form the gateway takes.
+    assert_eq!(content[2]["image_url"]["url"], json!(format!("data:image/png;base64,{OPENAI_TEST_PNG}")));
+}
+
+#[test]
+fn openai_image_only_turn_survives_and_keeps_detail() {
+    let messages = json!([{
+        "role": "user",
+        "content": [
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png", "detail": "high"}}
+        ]
+    }]);
+    let out = to_trae_messages(Some(&messages)).expect("conversion must succeed");
+    let content = out[0]["content"].as_array().expect("content array");
+    assert_eq!(content.len(), 1);
+    assert_eq!(content[0]["type"], json!("image_url"));
+    assert_eq!(content[0]["image_url"]["url"], json!("https://example.com/a.png"));
+    assert_eq!(content[0]["image_url"]["detail"], json!("high"));
+}
+
+#[test]
+fn empty_openai_image_url_is_dropped_not_forwarded() {
+    let messages = json!([{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "hi"},
+            {"type": "image_url", "image_url": {"url": ""}}
+        ]
+    }]);
+    let out = to_trae_messages(Some(&messages)).expect("conversion must succeed");
+    let content = out[0]["content"].as_array().expect("content array");
+    assert_eq!(content.len(), 1, "only the text survives");
+}
 }

@@ -29,6 +29,7 @@ aes = "0.8"
 aes-gcm = "0.10"
 cbc = { version = "0.1", features = ["alloc"] }
 sha2 = "0.10"
+ring = "0.17"
 semver = "1"
 open = "5"
 tempfile = "3"

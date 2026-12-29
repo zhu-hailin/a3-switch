@@ -14,6 +14,7 @@ use super::agent_native;
 use super::agent_v5;
 use super::auth;
 use super::effort::Effort;
+use super::media;
 use super::ApiError;
 
 pub const DEFAULT_GATEWAY: &str = "https://trae-api-cn.mchost.guru";
@@ -65,6 +66,63 @@ pub struct CommercialDevice {
     pub device_type: String,
     pub os_version: String,
     pub app_version: String,
+}
+
+/// Device identity presented on Trae model requests (native v5 generate and
+/// its tool continuations, image upload, raw chat, catalog) for one account.
+/// It is the pool device bound to that account (virtual device or the host's
+/// own registered device), so every request the account makes carries the
+/// same `x-device-id` / `x-machine-id` / `x-device-*` / `x-os-version` as its
+/// login and check-in — the account stays inside one consistent device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceIdentity {
+    /// `x-device-id` (16 digits for pool devices; the host's real id for 本机设备).
+    pub device_id: String,
+    /// `x-machine-id` (64 hex for an OAuth-bound virtual device; host value otherwise).
+    pub machine_id: String,
+    /// `x-device-brand` (device model string, e.g. `83DG`).
+    pub brand: String,
+    /// `x-device-cpu`.
+    pub cpu: String,
+    /// `x-device-type` / `x-lscbd-platform` (`windows` or `macos`).
+    pub device_type: String,
+    /// `x-os-version`.
+    pub os_version: String,
+}
+
+impl DeviceIdentity {
+    /// The host machine's own identity, taken from the gateway config. Used
+    /// when no device is bound to the account (legacy behaviour).
+    pub fn from_config(config: &GatewayConfig) -> Self {
+        Self {
+            device_id: config.device_id.clone(),
+            machine_id: config.machine_id.clone(),
+            brand: config.device_brand.clone(),
+            cpu: "AMD".into(),
+            device_type: "windows".into(),
+            os_version: "Windows 11 Pro".into(),
+        }
+    }
+
+    /// CPU string that fits the device type.
+    pub fn cpu_for(device_type: &str) -> String {
+        if device_type.eq_ignore_ascii_case("macos") {
+            "Apple M2".into()
+        } else {
+            "Intel".into()
+        }
+    }
+}
+
+/// Resolves the device identity bound to a Trae account (`uid`). Implemented
+/// by the desktop shell over the virtual-device pool and the credential store;
+/// the headless relay (tests) runs without one and falls back to the host
+/// identity from the gateway config.
+pub trait DeviceResolver: Send + Sync {
+    fn identity_for<'a>(
+        &'a self,
+        uid: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<DeviceIdentity>> + Send + 'a>>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,6 +264,9 @@ impl GatewayConfig {
 pub struct Gateway {
     pub config: GatewayConfig,
     http: reqwest::Client,
+    /// Per-account device identity (virtual-device pool binding). `None` for
+    /// a headless relay: requests then use the host identity from `config`.
+    device_resolver: std::sync::RwLock<Option<std::sync::Arc<dyn DeviceResolver>>>,
 }
 
 pub struct ChatTiming {
@@ -486,10 +547,17 @@ impl std::fmt::Debug for NativeReceipt {
 }
 
 impl Gateway {
+    /// Native v5 can carry pictures: inline images are uploaded first and the
+    /// user message names each by id. Only image parts that cannot be
+    /// uploaded (a remote link, an unsupported kind, or a picture outside a
+    /// user turn) keep the turn on Raw Chat as before.
     pub fn native_task_available(&self, messages: &[Value]) -> bool {
         self.config.native_enabled
             && self.config.native_task_url.is_some()
-            && !agent_native::contains_images(messages)
+            && !matches!(
+                media::image_situation(messages),
+                media::ImageSituation::Unuploadable
+            )
     }
 
     fn native_url(&self) -> &str {
@@ -499,29 +567,63 @@ impl Gateway {
             .unwrap_or(agent_native::DEFAULT_NATIVE_GATEWAY)
     }
 
-    fn headers_for_v5(
+    /// Install the per-account device resolver (desktop shell: virtual-device
+    /// pool + credential store). Without one, requests use the host identity.
+    pub fn set_device_resolver(&self, resolver: std::sync::Arc<dyn DeviceResolver>) {
+        if let Ok(mut guard) = self.device_resolver.write() {
+            *guard = Some(resolver);
+        }
+    }
+
+    /// Device identity to present for `uid`: the device bound to that account
+    /// when a resolver is installed and knows one, otherwise the host's own
+    /// identity from the gateway config.
+    pub async fn device_identity(&self, uid: &str) -> DeviceIdentity {
+        match self.resolved_device(uid).await {
+            Some(identity) => identity,
+            None => DeviceIdentity::from_config(&self.config),
+        }
+    }
+
+    /// The device bound to `uid` when a resolver is installed and knows one.
+    /// `None` means "no binding known": request builders then keep the legacy
+    /// host-config behaviour.
+    pub async fn resolved_device(&self, uid: &str) -> Option<DeviceIdentity> {
+        let resolver = self
+            .device_resolver
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())?;
+        resolver.identity_for(uid).await
+    }
+
+    async fn headers_for_v5(
         &self,
         sealed: &agent_native::SealedRequest,
         token: &str,
         uid: &str,
     ) -> Vec<(String, String)> {
-        let (device, machine) =
-            agent_native::chat_device(&self.config.device_id, &self.config.machine_id, uid);
-        agent_v5::v5_headers(token, &device, &machine, sealed)
+        let device = self.device_identity(uid).await;
+        agent_v5::v5_headers(token, &self.config.ide_version, &device, sealed)
     }
 
     /// Build the sealed native request for the selected account without
     /// transmitting it. `conversation_id` is derived from the client session
     /// lineage, so independent turns of one session stay on one native route.
+    ///
+    /// Inline pictures are uploaded as this account first; `image_ids` maps
+    /// each picture's SHA-256 to its upload id. When any picture failed to
+    /// upload, none is sent and the prompt marks its place as unseen.
     pub fn prepare_native_v5(
         &self,
         request: &NativeRequest,
         cred: &auth::Credential,
+        image_ids: Option<&std::collections::BTreeMap<String, String>>,
     ) -> Result<NativeReceipt, ApiError> {
         if !self.native_task_available(&request.messages) {
             return Err(ApiError::bad_request("该请求不适用于 Trae 原生 v5 通道。"));
         }
-        let (template, sealed, model, declared) = agent_v5::build_v5_request_sticky(
+        let (template, sealed, model, declared) = agent_v5::build_v5_request_sticky_with_images(
             &request.requested_model,
             &request.messages,
             &request.tools,
@@ -530,6 +632,7 @@ impl Gateway {
             &cred.user_id,
             &request.session_seed,
             chrono::Utc::now(),
+            image_ids,
         )?;
         let continuation =
             agent_v5::V5Continuation::from_template(&template, String::new(), Vec::new());
@@ -545,6 +648,49 @@ impl Gateway {
             request_bytes: 0,
             sent_at: Instant::now(),
         })
+    }
+
+    /// Upload the request's inline pictures as `cred`'s account and return the
+    /// `sha256 → image_id` map `prepare_native_v5` needs. A request without
+    /// pictures returns `None` without touching the network. Any failure
+    /// returns `Err`; the native turn then goes text-only with each picture
+    /// marked unseen (or the caller may report the failure).
+    ///
+    /// A model the v5 catalog marks `vision: false` gets no upload at all:
+    /// the turn is sent text-only and the prompt marks each picture as unseen,
+    /// exactly as if the upload had failed.
+    pub async fn upload_request_images(
+        &self,
+        messages: &[Value],
+        cred: &auth::Credential,
+        requested_model: &str,
+        effort: Effort,
+    ) -> Result<Option<std::collections::BTreeMap<String, String>>, media::MediaError> {
+        if !agent_v5::resolve_model(requested_model, effort).is_some_and(|m| m.vision) {
+            return Ok(None);
+        }
+        let images = media::collect_inline_images(messages);
+        if images.is_empty() {
+            return Ok(None);
+        }
+        let device = self.device_identity(&cred.user_id).await;
+        let account = media::UploadAccount {
+            token: &cred.token,
+            uid: &cred.user_id,
+            device: &device,
+        };
+        let billing = self.billing_base();
+        media::upload_all(&self.http, &billing, &account, &images).await.map(Some)
+    }
+
+    /// Host that serves the multimodal resource endpoints (the account's
+    /// commercial billing host; the native gateway override, when set, wins so
+    /// tests and private gateways can point at a fake).
+    pub fn billing_base(&self) -> String {
+        match self.config.native_task_url.as_deref() {
+            Some(url) => url.trim_end_matches('/').to_string(),
+            None => agent_native::DEFAULT_NATIVE_GATEWAY.to_string(),
+        }
     }
 
     /// Query the settled billing for one native turn. Installed Trae CN's
@@ -605,10 +751,41 @@ impl Gateway {
         request: &NativeRequest,
         cred: &auth::Credential,
     ) -> Result<(reqwest::Response, ChatTiming, NativeReceipt), GatewayError> {
+        // Inline pictures go up first, as this account. A picture that fails
+        // to upload does not block the text: the turn is sent without any
+        // picture and the prompt marks each place as unseen (never a silent
+        // drop). An auth/rate rejection on the upload is returned so the
+        // account-switch logic can react; other upload failures are logged
+        // and the turn proceeds text-only.
+        let image_ids = match self
+            .upload_request_images(&request.messages, cred, &request.requested_model, request.effort)
+            .await
+        {
+            Ok(ids) => ids,
+            Err(media::MediaError::Rejected { status, message }) if status == 401 || status == 403 || status == 429 => {
+                // A refused sign-in or a rate-limited upload belongs to this
+                // account: surface it the same way an HTTP rejection from the
+                // generate call is surfaced, so auto-switch can try another.
+                return Err(GatewayError::Http {
+                    status,
+                    body: message.chars().take(300).collect(),
+                });
+            }
+            Err(error) => {
+                super::log::write(&format!(
+                    "trae native v5 images unavailable, sending without them: {error}"
+                ));
+                None
+            }
+        };
+        let image_count = image_ids.as_ref().map(|map| map.len()).unwrap_or(0);
+        if image_count > 0 {
+            super::log::write(&format!("trae native v5 uploading images count={image_count}"));
+        }
         let mut receipt = self
-            .prepare_native_v5(request, cred)
+            .prepare_native_v5(request, cred, image_ids.as_ref())
             .map_err(|e| GatewayError::Other(e.message))?;
-        let headers = self.headers_for_v5(&receipt.sealed, &cred.token, &cred.user_id);
+        let headers = self.headers_for_v5(&receipt.sealed, &cred.token, &cred.user_id).await;
         let url = format!("{}{}", receipt.base_url, agent_v5::V5_PATH);
         let bytes = receipt.sealed.body.len();
         let sent_at = Instant::now();
@@ -654,7 +831,7 @@ impl Gateway {
     ) -> futures_util::future::BoxFuture<'static, Result<reqwest::Response, ApiError>> {
         Box::pin(async move {
             let url = format!("{}{}", base_url, agent_v5::V5_PATH);
-            let headers = self.headers_for_v5(&sealed, &token, &uid);
+            let headers = self.headers_for_v5(&sealed, &token, &uid).await;
             let sent = self
                 .http
                 .post(&url)
@@ -921,6 +1098,7 @@ impl Gateway {
     pub fn new(config: GatewayConfig) -> Self {
         Self {
             config,
+            device_resolver: std::sync::RwLock::new(None),
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(30))
                 // Streaming answers are a train of tiny SSE frames; without
@@ -947,6 +1125,21 @@ impl Gateway {
         user_id: &str,
         body: Option<Value>,
     ) -> Result<Value, GatewayError> {
+        // Commercial calls (usage, membership, legacy check-in) present the
+        // account's bound device too, so quota/plan queries carry the same
+        // identity as the account's model requests and check-in.
+        if let Some(identity) = self.resolved_device(user_id).await {
+            let device = CommercialDevice {
+                device_id: identity.device_id,
+                brand: identity.brand,
+                device_type: identity.device_type,
+                os_version: identity.os_version,
+                app_version: "default".into(),
+            };
+            return self
+                .commercial_post_as(path, token, user_id, body, Some(&device))
+                .await;
+        }
         self.commercial_post_as(path, token, user_id, body, None).await
     }
 
@@ -1151,6 +1344,10 @@ impl Gateway {
         Ok(MembershipInfo::trae_identity(identity, name))
     }
 
+    /// Apply the Trae gateway headers for one account. When `device` is
+    /// `Some`, the device headers (`x-device-id`, `x-machine-id`,
+    /// `x-device-brand`, `x-device-cpu`, `x-device-type`, `x-os-version`)
+    /// come from the account's bound device instead of the host config.
     fn apply_headers(
         &self,
         builder: reqwest::RequestBuilder,
@@ -1158,10 +1355,45 @@ impl Gateway {
         user_id: &str,
         function: &str,
         accept: &str,
+        device: Option<&DeviceIdentity>,
     ) -> reqwest::RequestBuilder {
         let mut builder = builder;
+        // Headers the bound device identity replaces wholesale; the host
+        // values must not be appended alongside them (`RequestBuilder::header`
+        // appends, so a duplicate `x-device-id` would be sent otherwise).
+        const DEVICE_HEADERS: [&str; 7] = [
+            "x-device-id",
+            "x-machine-id",
+            "x-device-brand",
+            "x-device-cpu",
+            "x-device-type",
+            "x-os-version",
+            "x-lscbd-platform",
+        ];
         for (k, v) in self.config.headers(token, user_id, function, accept) {
+            if device.is_some()
+                && DEVICE_HEADERS
+                    .iter()
+                    .any(|name| k.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
             builder = builder.header(k, v);
+        }
+        if let Some(device) = device {
+            let device_type = if device.device_type.trim().is_empty() {
+                "windows"
+            } else {
+                device.device_type.as_str()
+            };
+            builder = builder
+                .header("x-device-id", device.device_id.as_str())
+                .header("x-machine-id", device.machine_id.as_str())
+                .header("x-device-brand", device.brand.as_str())
+                .header("x-device-cpu", device.cpu.as_str())
+                .header("x-device-type", device_type)
+                .header("x-os-version", device.os_version.as_str())
+                .header("x-lscbd-platform", device_type);
         }
         builder
     }
@@ -1215,6 +1447,7 @@ impl Gateway {
             "agent_type": null,
         });
         let url = format!("{}{}", self.config.base_url, CATALOG_PATH);
+        let device = self.device_identity(user_id).await;
         let resp = self
             .send_with_retry(|client| {
                 self.apply_headers(
@@ -1223,6 +1456,7 @@ impl Gateway {
                     user_id,
                     function,
                     "application/json",
+                    Some(&device),
                 )
                 .json(&body)
                 .timeout(Duration::from_secs(30))
@@ -1270,6 +1504,7 @@ impl Gateway {
         let payload = ChatPayload::encode(body, &self.config.base_url).await?;
         let url = format!("{}{}", self.config.base_url, CHAT_PATH);
         let sent_at = Instant::now();
+        let device = self.device_identity(user_id).await;
         let resp = self
             .send_with_retry(|client| {
                 let request = self.apply_headers(
@@ -1278,6 +1513,7 @@ impl Gateway {
                     user_id,
                     "chat_v3",
                     "text/event-stream",
+                    Some(&device),
                 );
                 payload.attach(request)
             })
@@ -2013,5 +2249,579 @@ mod commercial_device_tests {
         assert_eq!(calls[1].2.as_deref(), Some("2234567890123456"));
         assert_eq!(calls[1].4.as_deref(), Some("windows"));
         assert_eq!(calls[1].1, "uid-b");
+    }
+}
+
+#[cfg(test)]
+mod native_image_tests {
+    use super::*;
+    use crate::relay::auth::Credential;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    struct Seen {
+        base: String,
+        upload_bodies: Mutex<Vec<(String, String, Vec<(String, String)>)>>,
+        /// `(path, authorization, content-crc32, content-type, body)` of each PUT.
+        puts: Mutex<Vec<(String, String, String, String, Vec<u8>)>>,
+        /// Decrypted `input.user_message.messages` from the v5 generate call.
+        v5_messages: Mutex<Vec<Value>>,
+    }
+
+    fn header(pairs: &[(String, String)], name: &str) -> String {
+        pairs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    }
+
+    async fn spawn_fake_trae() -> (String, Arc<Seen>) {
+        use axum::extract::State;
+        use axum::http::HeaderMap;
+        use axum::routing::{post, put};
+        use axum::Router;
+
+        async fn upload_ask(
+            State(seen): State<Arc<Seen>>,
+            uri: axum::http::Uri,
+            headers: HeaderMap,
+            axum::Json(body): axum::Json<Value>,
+        ) -> axum::Json<Value> {
+            let pairs: Vec<(String, String)> = headers
+                .iter()
+                .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+                .collect();
+            let path = uri.path().to_string();
+            seen.upload_bodies.lock().unwrap().push((path.clone(), body.to_string(), pairs));
+            if path.ends_with("get_resource_upload_url") {
+                axum::Json(json!({
+                    "session_key": "sk-e2e",
+                    "upload_hosts": [seen.base],
+                    "store_infos": [{"auth": "store-key-e2e", "store_uri": "bucket/pic.png"}]
+                }))
+            } else {
+                axum::Json(json!({"code": 0, "data": {"override_resource_id": "rid-pic-1"}}))
+            }
+        }
+        async fn put_pic(
+            State(seen): State<Arc<Seen>>,
+            uri: axum::http::Uri,
+            headers: HeaderMap,
+            body: axum::body::Bytes,
+        ) -> &'static str {
+            let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            let crc = headers.get("content-crc32").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            let ctype = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            seen.puts.lock().unwrap().push((uri.path().to_string(), auth, crc, ctype, body.to_vec()));
+            "OK"
+        }
+        async fn generate(
+            State(seen): State<Arc<Seen>>,
+            headers: HeaderMap,
+            body: axum::body::Bytes,
+        ) -> axum::response::Response {
+            // Decrypt the sealed v5 body with the client key, exactly as the
+            // real gateway does, to inspect what the relay actually sent.
+            let root = crate::relay::agent_native::reveal_root_key().unwrap();
+            let pin = headers.get("x-request-pin").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            let at = headers.get("x-requested-at").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            let text = body.to_vec();
+            let sealed = crate::relay::agent_native::SealedRequest {
+                body: String::from_utf8(text).unwrap(),
+                pin,
+                at,
+                at_ms: String::new(),
+            };
+            let plain = crate::relay::agent_native::unseal_with(&sealed, &root).unwrap();
+            let parsed: Value = serde_json::from_str(&plain).unwrap();
+            if let Some(parts) = parsed["input"]["user_message"]["messages"].as_array() {
+                seen.v5_messages.lock().unwrap().push(Value::Array(parts.clone()));
+            }
+            let wire = concat!(
+                "event: output_text_delta\ndata: {\"delta\":\"我看到图片了\"}\n\n",
+                "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n"
+            );
+            axum::http::Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(axum::body::Body::from(wire))
+                .unwrap()
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let seen = Arc::new(Seen {
+            base: base.clone(),
+            upload_bodies: Mutex::new(Vec::new()),
+            puts: Mutex::new(Vec::new()),
+            v5_messages: Mutex::new(Vec::new()),
+        });
+        let app = Router::new()
+            .route("/api/ide/v1/get_resource_upload_url", post(upload_ask))
+            .route("/api/ide/v1/commit_resource_upload_result", post(upload_ask))
+            .route("/bucket/pic.png", put(put_pic))
+            .route(crate::relay::agent_v5::V5_PATH, post(generate))
+            .with_state(seen.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (base, seen)
+    }
+
+    fn fake_gateway(base: &str) -> Gateway {
+        Gateway::new(GatewayConfig {
+            base_url: base.to_string(),
+            ide_version: "test".into(),
+            ide_version_code: "test".into(),
+            solo_version: "test".into(),
+            device_brand: "test".into(),
+            device_id: "9999000011112222".into(),
+            machine_id: "machine-test".into(),
+            lscbd_aid: "787976".into(),
+            context_profile: ContextProfile::Max,
+            native_task_url: Some(base.to_string()),
+            native_enabled: true,
+        })
+    }
+
+    fn cred() -> Credential {
+        Credential {
+            token: "tok-account-1".into(),
+            user_id: "uid-account-1".into(),
+            ..Credential::default()
+        }
+    }
+
+    #[test]
+    fn native_channel_accepts_inline_images_and_rejects_links() {
+        let gateway = fake_gateway("http://127.0.0.1:1");
+        let inline = json!([{"role":"user","content":[
+            {"type":"text","text":"看图"},
+            {"type":"image_url","image_url":{"url":format!("data:image/png;base64,{PNG}")}}
+        ]}]);
+        assert!(gateway.native_task_available(inline.as_array().unwrap()));
+        let link = json!([{"role":"user","content":[
+            {"type":"image_url","image_url":{"url":"https://example.com/a.png"}}
+        ]}]);
+        assert!(!gateway.native_task_available(link.as_array().unwrap()), "remote link stays on Raw Chat");
+        let text_only = json!([{"role":"user","content":"hi"}]);
+        assert!(gateway.native_task_available(text_only.as_array().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn stream_native_v5_uploads_inline_picture_and_sends_image_part() {
+        crate::relay::media::clear_upload_cache();
+        let (base, seen) = spawn_fake_trae().await;
+        let gateway = fake_gateway(&base);
+        let messages = json!([
+            {"role":"system","content":"你是助手"},
+            {"role":"user","content":[
+                {"type":"text","text":"这张图是什么颜色？"},
+                {"type":"image_url","image_url":{"url":format!("data:image/png;base64,{PNG}")}}
+            ]}
+        ]);
+        let request = NativeRequest {
+            requested_model: "deepseek-v4.1-flash-1214".into(),
+            messages: messages.as_array().unwrap().clone(),
+            tools: Vec::new(),
+            choice: None,
+            effort: Effort::Auto,
+            session_seed: "seed-img-1".into(),
+        };
+        let (response, _timing, _receipt) = gateway.stream_native_v5(&request, &cred()).await.unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+
+        // Upload ran as the sending account, against the billing host.
+        let asks = seen.upload_bodies.lock().unwrap().clone();
+        let paths: Vec<&str> = asks.iter().map(|(p, _, _)| p.as_str()).collect();
+        assert_eq!(paths, vec![
+            "/api/ide/v1/get_resource_upload_url",
+            "/api/ide/v1/commit_resource_upload_result"
+        ]);
+        assert_eq!(header(&asks[0].2, "authorization"), "Cloud-IDE-JWT tok-account-1");
+        let ticket_body: Value = serde_json::from_str(&asks[0].1).unwrap();
+        assert_eq!(ticket_body["biz_type"], "image");
+        assert!(ticket_body["targets"][0].as_str().unwrap().ends_with(".png"));
+        // The PUT went up with the store key and the decoded picture bytes.
+        let puts = seen.puts.lock().unwrap().clone();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].1, "store-key-e2e");
+        assert_eq!(puts[0].3, "image/png");
+        let expected = crate::relay::media::parse_data_url(&format!("data:image/png;base64,{PNG}")).unwrap();
+        assert_eq!(puts[0].4, expected.data);
+        assert_eq!(puts[0].2, crate::relay::media::crc32_header(&expected.data));
+
+        // What the gateway received: one text part with the [Image #1]
+        // placeholder, then one image part naming the uploaded id.
+        let sent = seen.v5_messages.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        let parts = sent[0].as_array().unwrap();
+        assert_eq!(parts.len(), 2, "text part + image part");
+        assert_eq!(parts[0]["type"], "text");
+        let text = parts[0]["text_content"].as_str().unwrap();
+        assert!(text.contains("这张图是什么颜色？"));
+        assert!(text.contains("[Image #1]"));
+        assert!(!text.contains("iVBORw0KGgo"), "base64 never travels inline on v5");
+        assert_eq!(parts[1]["type"], "image");
+        assert_eq!(parts[1]["image_id"], "rid-pic-1");
+        crate::relay::media::clear_upload_cache();
+    }
+
+    #[tokio::test]
+    async fn stream_native_v5_sends_text_only_when_the_picture_cannot_be_uploaded() {
+        crate::relay::media::clear_upload_cache();
+        // A server whose upload URL endpoint refuses: the turn still goes out
+        // as text, and the prompt marks the picture as unseen.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let seen_messages: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = seen_messages.clone();
+        let app = {
+            use axum::routing::post;
+            use axum::Router;
+            let captured = captured.clone();
+            Router::new()
+                .route("/api/ide/v1/get_resource_upload_url", post(|| async {
+                    (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"message":"storage down"})))
+                }))
+                .route(crate::relay::agent_v5::V5_PATH, post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                    let captured = captured.clone();
+                    async move {
+                        let root = crate::relay::agent_native::reveal_root_key().unwrap();
+                        let sealed = crate::relay::agent_native::SealedRequest {
+                            body: String::from_utf8(body.to_vec()).unwrap(),
+                            pin: headers.get("x-request-pin").and_then(|v| v.to_str().ok()).unwrap_or("").to_string(),
+                            at: headers.get("x-requested-at").and_then(|v| v.to_str().ok()).unwrap_or("").to_string(),
+                            at_ms: String::new(),
+                        };
+                        let plain = crate::relay::agent_native::unseal_with(&sealed, &root).unwrap();
+                        let parsed: Value = serde_json::from_str(&plain).unwrap();
+                        captured.lock().unwrap().push(parsed["input"]["user_message"]["messages"].clone());
+                        axum::http::Response::builder()
+                            .status(200)
+                            .header("content-type", "text/event-stream")
+                            .body(axum::body::Body::from(concat!(
+                                "event: output_text_delta\ndata: {\"delta\":\"ok\"}\n\n",
+                                "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n"
+                            )))
+                            .unwrap()
+                    }
+                }))
+        };
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let gateway = fake_gateway(&base);
+        let messages = vec![json!({"role":"user","content":[
+            {"type":"text","text":"看看"},
+            {"type":"image_url","image_url":{"url":format!("data:image/png;base64,{PNG}")}}
+        ]})];
+        let request = NativeRequest {
+            requested_model: "deepseek-v4.1-flash-1214".into(),
+            messages,
+            tools: Vec::new(),
+            choice: None,
+            effort: Effort::Auto,
+            session_seed: "seed-img-2".into(),
+        };
+        let (response, _, _) = gateway.stream_native_v5(&request, &cred()).await.unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let sent = seen_messages.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        let parts = sent[0].as_array().unwrap();
+        assert_eq!(parts.len(), 1, "no image part when the upload was refused");
+        let text = parts[0]["text_content"].as_str().unwrap();
+        assert!(text.contains("看看"));
+        assert!(text.contains(crate::relay::media::UNSEEN_IMAGE_MARKER));
+        crate::relay::media::clear_upload_cache();
+    }
+}
+
+#[cfg(test)]
+mod device_identity_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    const VDEV_ID: &str = "6601568540728640";
+    const VDEV_MACHINE: &str = "7eec13fce5d4d9d8754ac65b2f0633d716208042673e9108557b3ff55688d8ad";
+
+    fn vdev_identity() -> DeviceIdentity {
+        DeviceIdentity {
+            device_id: VDEV_ID.into(),
+            machine_id: VDEV_MACHINE.into(),
+            brand: "83NN".into(),
+            cpu: "Intel(R) Core(TM) i7-14650HX".into(),
+            device_type: "windows".into(),
+            os_version: "Windows 11".into(),
+        }
+    }
+
+    /// Resolver returning the virtual device for `uid-a` and nothing for others.
+    struct OneDevice {
+        uid: String,
+        identity: DeviceIdentity,
+    }
+    impl DeviceResolver for OneDevice {
+        fn identity_for<'a>(
+            &'a self,
+            uid: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<DeviceIdentity>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                (uid == self.uid).then(|| self.identity.clone())
+            })
+        }
+    }
+
+    fn gateway_with(base: &str, resolver: Arc<dyn DeviceResolver>) -> Gateway {
+        let gateway = Gateway::new(GatewayConfig {
+            base_url: base.to_string(),
+            ide_version: "test".into(),
+            ide_version_code: "test".into(),
+            solo_version: "test".into(),
+            device_brand: "83DG".into(),
+            device_id: "9999000011112222".into(),
+            machine_id: "machine-test".into(),
+            lscbd_aid: "787976".into(),
+            context_profile: ContextProfile::Max,
+            native_task_url: Some(base.to_string()),
+            native_enabled: true,
+        });
+        gateway.set_device_resolver(resolver);
+        gateway
+    }
+
+    fn cred(uid: &str) -> auth::Credential {
+        auth::Credential {
+            token: "tok-account-1".into(),
+            user_id: uid.into(),
+            ..auth::Credential::default()
+        }
+    }
+
+    struct Seen {
+        base: String,
+        v5_headers: Mutex<Vec<Vec<(String, String)>>>,
+        upload_headers: Mutex<Vec<Vec<(String, String)>>>,
+        catalog_headers: Mutex<Vec<Vec<(String, String)>>>,
+        raw_headers: Mutex<Vec<Vec<(String, String)>>>,
+        calls: AtomicUsize,
+    }
+
+    fn pairs(headers: &axum::http::HeaderMap) -> Vec<(String, String)> {
+        headers
+            .iter()
+            .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+            .collect()
+    }
+
+    fn header(pairs: &[(String, String)], name: &str) -> String {
+        pairs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    }
+
+    async fn spawn() -> (String, Arc<Seen>) {
+        use axum::extract::State;
+        use axum::http::HeaderMap;
+        use axum::routing::post;
+        use axum::Router;
+
+        async fn v5(
+            State(seen): State<Arc<Seen>>,
+            headers: HeaderMap,
+            _body: axum::body::Bytes,
+        ) -> axum::response::Response {
+            seen.v5_headers.lock().unwrap().push(pairs(&headers));
+            let wire = concat!(
+                "event: output_text_delta\ndata: {\"delta\":\"ok\"}\n\n",
+                "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n"
+            );
+            axum::http::Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(axum::body::Body::from(wire))
+                .unwrap()
+        }
+        async fn upload(
+            State(seen): State<Arc<Seen>>,
+            headers: HeaderMap,
+            axum::Json(body): axum::Json<Value>,
+        ) -> axum::Json<Value> {
+            seen.upload_headers.lock().unwrap().push(pairs(&headers));
+            if body["targets"].is_array() {
+                axum::Json(json!({
+                    "session_key": "sk",
+                    "upload_hosts": [seen.base],
+                    "store_infos": [{"auth": "store-key", "store_uri": "bucket/x.png"}]
+                }))
+            } else {
+                axum::Json(json!({"code": 0, "data": {"override_resource_id": "rid-1"}}))
+            }
+        }
+        async fn catalog(
+            State(seen): State<Arc<Seen>>,
+            headers: HeaderMap,
+            _body: axum::body::Bytes,
+        ) -> axum::Json<Value> {
+            seen.catalog_headers.lock().unwrap().push(pairs(&headers));
+            axum::Json(json!({"config_info_list": []}))
+        }
+        async fn raw(
+            State(seen): State<Arc<Seen>>,
+            headers: HeaderMap,
+            _body: axum::body::Bytes,
+        ) -> axum::response::Response {
+            seen.raw_headers.lock().unwrap().push(pairs(&headers));
+            axum::http::Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(axum::body::Body::from("data: [DONE]\n\n"))
+                .unwrap()
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let seen = Arc::new(Seen {
+            base: base.clone(),
+            v5_headers: Mutex::new(Vec::new()),
+            upload_headers: Mutex::new(Vec::new()),
+            catalog_headers: Mutex::new(Vec::new()),
+            raw_headers: Mutex::new(Vec::new()),
+            calls: AtomicUsize::new(0),
+        });
+        async fn put_pic() -> &'static str {
+            "OK"
+        }
+        let app = Router::new()
+            .route(crate::relay::agent_v5::V5_PATH, post(v5))
+            .route("/api/ide/v1/get_resource_upload_url", post(upload))
+            .route("/api/ide/v1/commit_resource_upload_result", post(upload))
+            .route("/bucket/x.png", axum::routing::put(put_pic))
+            .route(CATALOG_PATH, post(catalog))
+            .route(CHAT_PATH, post(raw))
+            .with_state(seen.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (base, seen)
+    }
+
+    #[tokio::test]
+    async fn native_v5_and_upload_use_the_accounts_bound_device_identity() {
+        crate::relay::media::clear_upload_cache();
+        let (base, seen) = spawn().await;
+        let gateway = gateway_with(
+            &base,
+            Arc::new(OneDevice {
+                uid: "uid-a".into(),
+                identity: vdev_identity(),
+            }),
+        );
+        let request = NativeRequest {
+            requested_model: "deepseek-v4.1-flash-1214".into(),
+            messages: vec![json!({"role":"user","content":[
+                {"type":"text","text":"看图"},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}}
+            ]})],
+            tools: Vec::new(),
+            choice: None,
+            effort: Effort::Auto,
+            session_seed: "seed-device".into(),
+        };
+        let (resp, _timing, _receipt) = gateway.stream_native_v5(&request, &cred("uid-a")).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+
+        // v5 generate headers carry the virtual device identity, not the host's.
+        let v5 = seen.v5_headers.lock().unwrap().clone();
+        assert_eq!(v5.len(), 1);
+        let device_ids: Vec<&(String, String)> = v5[0]
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("x-device-id"))
+            .collect();
+        assert_eq!(device_ids.len(), 1, "x-device-id must be sent exactly once: {device_ids:?}");
+        assert_eq!(header(&v5[0], "x-ide-version"), "test");
+        assert_eq!(header(&v5[0], "x-app-version"), crate::relay::agent_v5::V5_VERSION);
+        assert_eq!(header(&v5[0], "x-device-id"), VDEV_ID);
+        assert_eq!(header(&v5[0], "x-machine-id"), VDEV_MACHINE);
+        assert_eq!(header(&v5[0], "x-device-brand"), "83NN");
+        assert_eq!(header(&v5[0], "x-device-cpu"), "Intel(R) Core(TM) i7-14650HX");
+        assert_eq!(header(&v5[0], "x-device-type"), "windows");
+        assert_eq!(header(&v5[0], "x-os-version"), "Windows 11");
+        // The image upload runs as the same account and the same device.
+        let uploads = seen.upload_headers.lock().unwrap().clone();
+        assert_eq!(uploads.len(), 2, "ask + commit");
+        for headers in &uploads {
+            assert_eq!(header(headers, "x-device-id"), VDEV_ID);
+            assert_eq!(header(headers, "x-machine-id"), VDEV_MACHINE);
+            assert_eq!(header(headers, "x-device-brand"), "83NN");
+            assert_eq!(header(headers, "x-device-type"), "windows");
+            assert_eq!(header(headers, "x-os-version"), "Windows 11");
+        }
+        crate::relay::media::clear_upload_cache();
+    }
+
+    #[tokio::test]
+    async fn other_accounts_and_unbound_accounts_keep_the_host_identity() {
+        let (base, seen) = spawn().await;
+        let gateway = gateway_with(
+            &base,
+            Arc::new(OneDevice {
+                uid: "uid-a".into(),
+                identity: vdev_identity(),
+            }),
+        );
+        // uid-b has no device bound: host identity from the gateway config.
+        gateway.fetch_catalog("tok", "uid-b", "chat_v3").await.unwrap();
+        let headers = seen.catalog_headers.lock().unwrap().clone();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(header(&headers[0], "x-device-id"), "9999000011112222");
+        assert_eq!(header(&headers[0], "x-machine-id"), "machine-test");
+        // uid-a: the bound device identity.
+        gateway.fetch_catalog("tok", "uid-a", "chat_v3").await.unwrap();
+        let headers = seen.catalog_headers.lock().unwrap().clone();
+        assert_eq!(headers.len(), 2);
+        assert_eq!(header(&headers[1], "x-device-id"), VDEV_ID);
+        assert_eq!(header(&headers[1], "x-machine-id"), VDEV_MACHINE);
+    }
+
+    #[tokio::test]
+    async fn raw_chat_presents_the_bound_device_identity() {
+        let (base, seen) = spawn().await;
+        let gateway = gateway_with(
+            &base,
+            Arc::new(OneDevice {
+                uid: "uid-a".into(),
+                identity: vdev_identity(),
+            }),
+        );
+        let _ = gateway
+            .stream_chat(json!({"messages": []}), "tok", "uid-a")
+            .await
+            .unwrap();
+        let headers = seen.raw_headers.lock().unwrap().clone();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(header(&headers[0], "x-device-id"), VDEV_ID);
+        assert_eq!(header(&headers[0], "x-machine-id"), VDEV_MACHINE);
+        assert_eq!(header(&headers[0], "x-device-brand"), "83NN");
+        assert_eq!(header(&headers[0], "x-os-version"), "Windows 11");
+    }
+
+    #[tokio::test]
+    async fn without_a_resolver_the_host_identity_is_kept() {
+        let (base, seen) = spawn().await;
+        let gateway = gateway_with(&base, Arc::new(OneDevice { uid: String::new(), identity: vdev_identity() }));
+        let identity = gateway.device_identity("uid-z").await;
+        assert_eq!(identity.device_id, "9999000011112222");
+        assert_eq!(identity.machine_id, "machine-test");
+        gateway.fetch_catalog("tok", "uid-z", "chat_v3").await.unwrap();
+        let headers = seen.catalog_headers.lock().unwrap().clone();
+        assert_eq!(header(&headers[0], "x-device-id"), "9999000011112222");
     }
 }

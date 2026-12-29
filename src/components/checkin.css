@@ -362,22 +362,10 @@
   }
 }
 
-/* ---- Locked provider (Doubao check-in currently unsupported) ---- */
-
-.checkin-card.is-locked {
-  opacity: 0.92;
-}
-
-.checkin-card.is-locked .checkin-provider-mark {
-  filter: grayscale(0.35);
-}
+/* ---- Neutral status (e.g. no daily campaign or no device assigned) ---- */
 
 .checkin-status-line[data-state="unavailable"] .checkin-status-pill {
   border-color: var(--line);
   background: var(--subtle);
   color: var(--secondary);
-}
-
-.checkin-card.is-locked .checkin-message {
-  max-width: 62ch;
 }

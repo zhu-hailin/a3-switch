@@ -2900,6 +2900,7 @@ impl WorkBuddy {
         expected: Option<&Credential>,
     ) -> Result<CloudAccountsView, WorkBuddyError> {
         let uid = uid.trim();
+        let mut promoted: Option<Credential> = None;
         {
             let mut state = self.state.lock().await;
             if expected.is_some_and(|c| !state.same_session(uid, c)) {
@@ -2908,9 +2909,10 @@ impl WorkBuddy {
             let live = &state.active.auth;
             let live_uid = live.is_usable().then(|| account_key(live));
             let mut cloud = state.cloud.clone();
-            if live_uid.as_deref() == Some(uid)
-                || (expected.is_some() && cloud.active_uid.as_deref() == Some(uid))
-            {
+            let holds_live = live_uid.as_deref() == Some(uid);
+            let holds_active_slot = cloud.active_uid.as_deref() == Some(uid);
+            if expected.is_some() && (holds_live || holds_active_slot) {
+                // Background cleanup never removes the account in use.
                 return Err(WorkBuddyError::Other(
                     "当前使用的账号不能删除，请先切换到其他账号。".into(),
                 ));
@@ -2920,11 +2922,51 @@ impl WorkBuddy {
             if cloud.accounts.len() == before {
                 return Err(WorkBuddyError::Other("找不到该账号。".into()));
             }
-            if cloud.active_uid.as_deref() == Some(uid) {
-                cloud.active_uid = live_uid.clone();
+            // Explicit removal may target the account in use (the user may
+            // have signed out of it). Promote the next saved account, or
+            // leave no active account when the pool is now empty.
+            if holds_live || holds_active_slot {
+                let next_uid = cloud.active_uid.clone().filter(|active| active != uid);
+                let next = cloud
+                    .accounts
+                    .iter()
+                    .find(|entry| next_uid.as_deref() == Some(entry.uid.as_str()))
+                    .or_else(|| cloud.accounts.first())
+                    .cloned();
+                match next {
+                    Some(entry) => {
+                        cloud.active_uid = Some(entry.uid.clone());
+                        promoted = Some(Credential {
+                            auth: entry.auth.clone(),
+                            generation: entry.generation,
+                            revision: entry.revision,
+                        });
+                    }
+                    None => {
+                        cloud.active_uid = None;
+                        promoted = Some(Credential {
+                            auth: WorkBuddyAuth::default(),
+                            generation: 0,
+                            revision: 0,
+                        });
+                    }
+                }
+            } else if cloud.active_uid.as_deref() == Some(uid) {
+                cloud.active_uid = cloud.accounts.first().map(|entry| entry.uid.clone());
             }
             self.write_cloud(&cloud).map_err(WorkBuddyError::Other)?;
             state.cloud = cloud;
+            if let Some(next) = &promoted {
+                state.active = next.clone();
+                if !self.path.as_os_str().is_empty() {
+                    let _ = wb_session::save(&self.path, &state.active.auth, self.encrypted);
+                }
+            }
+        }
+        if promoted.is_some() {
+            // The live session changed (or was cleared); cached model catalogs
+            // belong to the previous session.
+            self.models.lock().await.take();
         }
         self.invalidate_cloud_usage(uid).await;
         self.cloud_accounts().await
@@ -4107,13 +4149,26 @@ mod tests {
             .accounts
             .iter()
             .any(|a| a.uid == "acct-b" && a.active && a.nickname == "朋友 B"));
-        assert!(client.remove_cloud_account("acct-b").await.is_err());
 
+        // The account in use can be removed: the remaining saved account takes
+        // over as active and the live session file follows it.
+        let listed = client.remove_cloud_account("acct-b").await.unwrap();
+        assert_eq!(listed.accounts.len(), 1);
+        assert_eq!(listed.active_uid.as_deref(), Some("acct-a"));
+        assert!(listed
+            .accounts
+            .iter()
+            .any(|a| a.uid == "acct-a" && a.active));
+        assert_eq!(wb_session::load(&path).unwrap().0.access_token, "token-a");
+        assert_eq!(client.active_uid().await.as_deref(), Some("acct-a"));
+
+        // Switching and removing a non-active account still works as before.
         let target = client.prepare_cloud_switch("acct-a").await.unwrap();
         client.store_switch(target).await.unwrap();
         assert_eq!(wb_session::load(&path).unwrap().0.access_token, "token-a");
-        let listed = client.remove_cloud_account("acct-b").await.unwrap();
-        assert_eq!(listed.accounts.len(), 1);
+        let listed = client.remove_cloud_account("acct-a").await.unwrap();
+        assert!(listed.accounts.is_empty());
+        assert_eq!(listed.active_uid, None);
         task.abort();
     }
 

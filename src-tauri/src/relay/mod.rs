@@ -10,6 +10,8 @@ pub mod error;
 pub mod gateway;
 pub mod history;
 pub mod log;
+pub mod media;
+pub mod oauth_login;
 pub mod pool;
 pub mod queue;
 pub mod server;

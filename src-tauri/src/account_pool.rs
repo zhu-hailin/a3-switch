@@ -104,6 +104,15 @@ pub async fn pool_check(
             Ok(status) => {
                 if status == Health::Removed && provider == "trae" {
                     state.trae_usage_cache.lock().await.remove(&uid);
+                    // The account was removed by cleanup: release its virtual
+                    // device binding so the device is a free spare again.
+                    let released = state.devices.release_for_account(&uid).await;
+                    if !released.is_empty() {
+                        relay::log::write(&format!(
+                            "trae cloud account removed by cleanup uid={uid}; released device(s): {}",
+                            released.join(", ")
+                        ));
+                    }
                 }
                 report.states.insert(uid, status);
             }

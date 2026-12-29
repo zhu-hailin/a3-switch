@@ -96,6 +96,12 @@ pub struct Credential {
     pub client_id: String,
     #[serde(default = "default_exchange_host")]
     pub exchange_host: String,
+    /// Device identity this account was registered under when A3 ran the
+    /// OAuth login itself. Present only for accounts created by
+    /// `relay::oauth_login`; imported accounts rely on what the Trae CN
+    /// client registered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<LoginDevice>,
 }
 
 fn default_client_id() -> String {
@@ -124,6 +130,45 @@ pub struct TraeLoginSnapshot {
     /// Original encrypted `iCubeAuthInfo://icube.cloudide` envelope.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub envelope: Option<String>,
+}
+
+/// The device identity an account was logged in with, plus the P-256 key
+/// pair whose public half was sent in `ExchangeToken.DeviceInfo`. Refresh
+/// exchanges sign `DeviceProof` with the same key and present the same
+/// `DeviceID` / `MachineID`, so the server keeps accepting the account.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LoginDevice {
+    /// 16-digit numeric device id (`x-device-id`, `DeviceInfo.DeviceID`).
+    pub device_id: String,
+    /// Machine id (`MachineID`).
+    pub machine_id: String,
+    /// Device model string (`DeviceModel`).
+    pub device_model: String,
+    /// `windows` / `macos` (`OSInfo`).
+    pub device_type: String,
+    /// `Windows 11` / `macOS 15.2` (`OSVersion`).
+    pub os_version: String,
+    /// Display name of the device (`DeviceName`).
+    pub device_name: String,
+    /// Brand of the machine (`DeviceBrand`).
+    pub device_brand: String,
+    /// CPU description (`DeviceCPU`).
+    pub device_cpu: String,
+    /// `IDE_PC` for the desktop client.
+    pub platform_code: String,
+    /// Uncompressed P-256 public point (65 bytes), base64.
+    pub public_key: String,
+    /// PKCS#8 DER private key, base64.
+    pub private_key: String,
+    /// RFC 3339 timestamp of the login that registered this device.
+    pub registered_at: String,
+}
+
+/// Fill bytes from the operating system CSPRNG.
+pub fn fill_random(out: &mut [u8]) {
+    use aes_gcm::aead::rand_core::{OsRng, RngCore};
+    OsRng.fill_bytes(out);
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -246,9 +291,15 @@ pub struct TraeAddPrepared {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraeAddPoll {
+    /// `pending` or `added`.
     pub status: String,
     pub accounts: Option<TraeCloudAccountsView>,
     pub active_changed: bool,
+    /// Uid of the account whose login was just captured (empty while pending).
+    pub uid: String,
+    /// Whether that uid was already in the account pool before this login.
+    /// Re-logging an expired account reports `true`; it is not a new account.
+    pub existed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -265,6 +316,8 @@ impl TraeAddPoll {
             status: "pending".into(),
             accounts: None,
             active_changed: false,
+            uid: String::new(),
+            existed: false,
         }
     }
 }
@@ -629,6 +682,7 @@ fn credential_from_record(record: &serde_json::Value) -> Result<Credential, Auth
             .to_string(),
         client_id: std::env::var("TRAE_CLIENT_ID").unwrap_or_else(|_| DEFAULT_CLIENT_ID.into()),
         exchange_host: host,
+        device: None,
     })
 }
 
@@ -1564,6 +1618,78 @@ impl CredentialStore {
         self.add_cloud_credential_locked(credential, login).await
     }
 
+    /// Register (or replace) an account produced by A3's own OAuth login
+    /// (`relay::oauth_login`). Unlike an import, the credential carries the
+    /// device binding the server just recorded, so it always wins over an
+    /// older entry for the same uid. Only the first login becomes active automatically.
+    pub async fn register_oauth_account(
+        &self,
+        credential: Credential,
+        login: Option<TraeLoginSnapshot>,
+    ) -> Result<TraeCloudAccountsView, AuthError> {
+        let uid = credential_uid(&credential);
+        if uid.is_empty() {
+            return Err(AuthError::Other("Trae 登录态缺少账号 ID，无法导入。".into()));
+        }
+        if credential.token.trim().is_empty() {
+            return Err(AuthError::NoToken);
+        }
+        if credential.device.is_none() {
+            return Err(AuthError::Other(
+                "OAuth 登录结果缺少设备绑定，无法登记账号。".into(),
+            ));
+        }
+        let _renew = self.renew_lock.lock().await;
+        let mut inner = self.inner.lock().await;
+        let mut stored = self.cloud.lock().await;
+        let mut cloud = stored.clone();
+        // Keep the stored copy of the currently active account current first.
+        if let Some(current) = inner.as_ref() {
+            let current_uid = credential_uid(current);
+            if current_uid != uid {
+                if let Some(entry) = cloud
+                    .accounts
+                    .iter_mut()
+                    .find(|entry| entry.uid == current_uid)
+                {
+                    if credential_is_newer(current, &entry.credential)
+                        || entry.credential.token == current.token
+                    {
+                        entry.credential = current.clone();
+                    }
+                }
+            }
+        }
+        if let Some(entry) = cloud.accounts.iter_mut().find(|entry| entry.uid == uid) {
+            entry.credential = credential.clone();
+            if let Some(login) = &login {
+                entry.login = Some(login.clone());
+            }
+            entry.last_error = None;
+            entry.retry_after = None;
+        } else {
+            cloud.upsert(&uid, &credential, None, login.as_ref());
+        }
+        let became_active = if cloud.active_uid.is_none() {
+            cloud.active_uid = Some(uid.clone());
+            true
+        } else {
+            false
+        };
+        let view = cloud_view(&cloud);
+        self.write_cloud(&cloud).map_err(AuthError::Other)?;
+        if cloud.active_uid.as_deref() == Some(uid.as_str()) {
+            *inner = Some(credential);
+        }
+        *stored = cloud;
+        drop(stored);
+        drop(inner);
+        if became_active {
+            *self.source.lock().await = "cloud-account".into();
+        }
+        Ok(view)
+    }
+
     /// Same as `add_cloud_credential`, but callers must already hold `renew_lock`.
     async fn add_cloud_credential_locked(
         &self,
@@ -1946,23 +2072,44 @@ impl CredentialStore {
     }
 
     async fn remove_locked(&self, uid: &str) -> Result<TraeCloudAccountsView, AuthError> {
-        let inner = self.inner.lock().await;
-        let current_uid = inner.as_ref().map(credential_uid);
+        let mut inner = self.inner.lock().await;
         let mut cloud = self.cloud.lock().await;
-        if cloud.active_uid.as_deref() == Some(uid) || current_uid.as_deref() == Some(uid) {
-            return Err(AuthError::Other(
-                "当前使用的账号不能删除，请先切换到其他账号。".into(),
-            ));
-        }
+        let before = cloud.accounts.len();
+        let inner_uid = inner.as_ref().map(credential_uid);
         let mut next = cloud.clone();
-        let before = next.accounts.len();
         next.accounts.retain(|entry| entry.uid != uid);
         if next.accounts.len() == before {
             return Err(AuthError::Other("找不到该账号。".into()));
         }
+        // Removing the account in use is allowed: the user may have signed
+        // out of it in Trae CN or simply wants it gone. The pool falls back
+        // to its next account, or to no active account when it is now empty.
+        let active_removed = next.active_uid.as_deref() == Some(uid)
+            || inner_uid.as_deref() == Some(uid);
+        if next.active_uid.as_deref() == Some(uid) {
+            next.active_uid = next.accounts.first().map(|entry| entry.uid.clone());
+        }
         self.write_cloud(&next).map_err(AuthError::Other)?;
         *cloud = next;
-        Ok(cloud_view(&cloud))
+        let view = cloud_view(&cloud);
+        if active_removed {
+            let next_credential = cloud
+                .active_uid
+                .as_ref()
+                .and_then(|active| cloud.accounts.iter().find(|entry| &entry.uid == active))
+                .map(|entry| entry.credential.clone());
+            *inner = next_credential;
+            let source = if inner.is_some() {
+                "cloud-account"
+            } else {
+                "none"
+            };
+            drop(cloud);
+            drop(inner);
+            *self.source.lock().await = source.to_string();
+            return Ok(view);
+        }
+        Ok(view)
     }
 
     /// Refresh saved Trae accounts whose access token is near expiry, persisting
@@ -2252,6 +2399,14 @@ impl CredentialStore {
         let Some(entry) = next.accounts.iter_mut().find(|entry| entry.uid == uid) else {
             return false;
         };
+        // A device-bound account (created by A3's OAuth login) owns an
+        // independent credential chain registered to its virtual device. The
+        // Trae CN client's local login for the same uid belongs to a different
+        // device, so syncing it would orphan the device binding and bring
+        // back the 9074 refusal. Keep the bound chain.
+        if entry.credential.device.is_some() {
+            return false;
+        }
         let existing = entry.credential.clone();
         let newer = credential_is_newer(&local.credential, &existing);
         let same_token = local.credential.token == existing.token;
@@ -2611,6 +2766,14 @@ impl CredentialStore {
             return Ok(TraeAddPoll::pending());
         }
         let snapshot = local.snapshot();
+        let uid = credential_uid(&local.credential);
+        let existed = self
+            .cloud
+            .lock()
+            .await
+            .accounts
+            .iter()
+            .any(|entry| entry.uid == uid);
         let (view, active_changed) = self
             .add_cloud_credential(local.credential, Some(snapshot))
             .await?;
@@ -2624,6 +2787,8 @@ impl CredentialStore {
             status: "added".into(),
             accounts: Some(view),
             active_changed,
+            uid,
+            existed,
         })
     }
 
@@ -2769,6 +2934,7 @@ impl CredentialStore {
                         .unwrap_or_else(|_| DEFAULT_EXCHANGE_HOST.into())
                         .trim_end_matches('/')
                         .to_string(),
+                    device: None,
                 });
             }
         }
@@ -2877,6 +3043,14 @@ impl CredentialStore {
     }
 
     async fn exchange(&self, cred: &Credential) -> Result<serde_json::Value, AuthError> {
+        // A device-bound account (created by A3's own OAuth login) must
+        // refresh exactly as the installed client does: v3 ExchangeToken with
+        // the same DeviceInfo and a DeviceProof signed by the device key the
+        // login registered. Otherwise the server would see a different device
+        // and could drop the account's device binding.
+        if let Some(device) = cred.device.as_ref() {
+            return self.exchange_device_bound(cred, device).await;
+        }
         let url = format!(
             "{}/cloudide/api/v3/trae/oauth/ExchangeToken",
             cred.exchange_host
@@ -2904,6 +3078,82 @@ impl CredentialStore {
         resp.json::<serde_json::Value>()
             .await
             .map_err(|e| AuthError::Refresh(e.to_string()))
+    }
+
+    /// v3 refresh for a device-bound account: `{ClientID, ClientSecret,
+    /// RefreshToken, DeviceInfo, DeviceProof, IDEVersion}` to
+    /// `/trae/api/v3/oauth/ExchangeToken`, signed over
+    /// `POST\n/trae/api/v3/oauth/ExchangeToken\n{client_id}\n{refresh_token}\n{ts}\n{nonce}`.
+    async fn exchange_device_bound(
+        &self,
+        cred: &Credential,
+        device: &LoginDevice,
+    ) -> Result<serde_json::Value, AuthError> {
+        let path = "/trae/api/v3/oauth/ExchangeToken";
+        let url = format!("{}{path}", cred.exchange_host.trim_end_matches('/'));
+        let key = super::oauth_login::stored_device_key(device).ok_or_else(|| {
+            AuthError::Refresh("账号的设备密钥损坏，无法续期。".into())
+        })?;
+        let proof = super::oauth_login::device_proof(
+            &key,
+            "POST",
+            path,
+            &cred.client_id,
+            &cred.refresh_token,
+        )
+        .map_err(AuthError::Refresh)?;
+        let identity = login_identity_from_device(device);
+        let body = serde_json::json!({
+            "ClientID": cred.client_id,
+            "ClientSecret": "",
+            "RefreshToken": cred.refresh_token,
+            "DeviceInfo": super::oauth_login::device_info(&identity, &key.public_pem()),
+            "DeviceProof": proof,
+            "IDEVersion": super::oauth_login::LOGIN_APP_VERSION,
+        });
+        let resp = self
+            .http
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("x-cloudide-token", cred.token.as_str())
+            .header("X-App-Id", super::gateway::APP_ID)
+            .header("x-plugin-channel", "icube-ai")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| AuthError::Refresh(e.to_string()))?;
+        if resp.status().is_server_error() || matches!(resp.status().as_u16(), 408 | 429) {
+            return Err(AuthError::Refresh(format!(
+                "ExchangeToken HTTP {}",
+                resp.status()
+            )));
+        }
+        resp.json::<serde_json::Value>()
+            .await
+            .map_err(|e| AuthError::Refresh(e.to_string()))
+    }
+}
+
+/// Rebuild the login identity recorded on a device binding.
+pub fn login_identity_from_device(device: &LoginDevice) -> super::oauth_login::LoginIdentity {
+    super::oauth_login::LoginIdentity {
+        device_id: device.device_id.clone(),
+        machine_id: device.machine_id.clone(),
+        device_model: device.device_model.clone(),
+        device_type: if device.device_type.is_empty() {
+            "windows".into()
+        } else {
+            device.device_type.clone()
+        },
+        os_version: device.os_version.clone(),
+        device_name: device.device_name.clone(),
+        device_brand: device.device_brand.clone(),
+        device_cpu: device.device_cpu.clone(),
+        platform_code: if device.platform_code.is_empty() {
+            "IDE_PC".into()
+        } else {
+            device.platform_code.clone()
+        },
     }
 }
 
@@ -3072,6 +3322,7 @@ mod tests {
             refresh_token: format!("refresh-{uid}"),
             client_id: DEFAULT_CLIENT_ID.into(),
             exchange_host: DEFAULT_EXCHANGE_HOST.into(),
+            device: None,
         }
     }
 
@@ -3414,19 +3665,75 @@ mod tests {
             .accounts
             .iter()
             .any(|item| item.uid == "uid-b" && item.nickname == "本地 B"));
-        assert!(store.remove_cloud_account("uid-b").await.is_err());
 
-        let view = store.switch_cloud_account("uid-a").await.unwrap();
-        assert_eq!(view.active_uid.as_deref(), Some("uid-a"));
-        assert_eq!(store.get().await.unwrap().token, "token-a");
+        // The account in use can be removed too: the pool falls back to its
+        // next account and the live credential switches with it.
         let view = store.remove_cloud_account("uid-b").await.unwrap();
         assert_eq!(view.accounts.len(), 1);
+        assert_eq!(view.active_uid.as_deref(), Some("uid-a"));
+        assert_eq!(store.get().await.unwrap().token, "token-a");
+        assert_eq!(store.source().await, "cloud-account");
 
         let reopened = CredentialStore::with_config_dir(dir.path());
         assert_eq!(reopened.get().await.unwrap().token, "token-a");
         let view = reopened.cloud_accounts().await;
         assert_eq!(view.accounts.len(), 1);
         assert!(view.accounts.iter().all(|item| item.uid != "uid-b"));
+
+        // Removing the last remaining (active) account leaves the pool empty.
+        let view = reopened.remove_cloud_account("uid-a").await.unwrap();
+        assert!(view.accounts.is_empty());
+        assert_eq!(view.active_uid, None);
+        assert_eq!(reopened.source().await, "none");
+    }
+
+    #[tokio::test]
+    async fn removing_the_active_account_keeps_the_next_one_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLOUD_ACCOUNTS_FILE);
+        let a = sample_credential("uid-a", "token-a");
+        let b = sample_credential("uid-b", "token-b");
+        let mut cloud = TraeCloudAccountsFile::default();
+        cloud.upsert("uid-a", &a, None, None);
+        cloud.upsert("uid-b", &b, None, None);
+        cloud.active_uid = Some("uid-b".into());
+        wb_session::save_json(&path, &cloud, false).unwrap();
+        let store = test_store(dir.path(), None, false);
+        assert_eq!(store.get().await.unwrap().token, "token-b");
+
+        // uid-a is first in the list, so it becomes the active account.
+        let view = store.remove_cloud_account("uid-b").await.unwrap();
+        assert_eq!(view.active_uid.as_deref(), Some("uid-a"));
+        assert_eq!(store.get().await.unwrap().token, "token-a");
+        assert_eq!(store.active_uid().await.as_deref(), Some("uid-a"));
+
+        // A subsequent switch to a non-existent account fails cleanly.
+        assert!(store.switch_cloud_account("uid-b").await.is_err());
+
+        // Add a third account without making it active, then remove the
+        // active one again: the remaining pool still yields an active account.
+        let c = sample_credential("uid-c", "token-c");
+        let (view, touched) = store.add_cloud_credential(c, None).await.unwrap();
+        assert!(!touched);
+        assert_eq!(view.active_uid.as_deref(), Some("uid-a"));
+        let view = store.remove_cloud_account("uid-a").await.unwrap();
+        assert_eq!(view.active_uid.as_deref(), Some("uid-c"));
+        assert_eq!(store.get().await.unwrap().token, "token-c");
+    }
+
+    #[tokio::test]
+    async fn oauth_login_refreshes_active_credential_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CredentialStore::with_config_dir(dir.path());
+        for (uid, token) in [("a", "old"), ("b", "other"), ("a", "new")] {
+            let mut credential = sample_credential(uid, token);
+            credential.device = Some(LoginDevice { device_id: uid.into(), ..Default::default() });
+            store.register_oauth_account(credential, None).await.unwrap();
+            let active = store.inner.lock().await;
+            assert_eq!(active.as_ref().unwrap().token, if uid == "b" { "old" } else { token });
+        }
+        let reopened = CredentialStore::with_config_dir(dir.path());
+        assert_eq!(reopened.cloud_credential_for("a").await.unwrap().token, "new");
     }
 
     #[tokio::test]
@@ -3487,6 +3794,7 @@ mod tests {
             refresh_token: "rt-due".into(),
             client_id: DEFAULT_CLIENT_ID.into(),
             exchange_host: host,
+            device: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(CLOUD_ACCOUNTS_FILE);
@@ -3555,6 +3863,7 @@ mod tests {
                 refresh_token: rt.into(),
                 client_id: DEFAULT_CLIENT_ID.into(),
                 exchange_host: host.clone(),
+                device: None,
             };
             cloud.upsert(uid, &c, None, None);
         }
@@ -3632,6 +3941,7 @@ mod tests {
             refresh_token: rt.into(),
             client_id: DEFAULT_CLIENT_ID.into(),
             exchange_host: host.clone(),
+            device: None,
         };
         // Local storage token matches the vault token exactly (not newer), owned by running Trae.
         let mut ide_cred = mk("uid-ide", "rt-ide");
@@ -3816,6 +4126,7 @@ mod tests {
             refresh_token: "rt-old".into(),
             client_id: DEFAULT_CLIENT_ID.into(),
             exchange_host: DEFAULT_EXCHANGE_HOST.into(),
+            device: None,
         };
         let mut cloud = TraeCloudAccountsFile::default();
         cloud.upsert("uid-sync", &old, None, None);
@@ -3895,6 +4206,8 @@ mod tests {
         let poll = store.poll_add_account().await.unwrap();
         assert_eq!(poll.status, "added");
         assert!(!poll.active_changed);
+        assert_eq!(poll.uid, "uid-new");
+        assert!(!poll.existed, "a brand-new login is reported as not existing before");
         let view = poll.accounts.unwrap();
         assert_eq!(view.active_uid.as_deref(), Some("uid-a"));
         assert!(view
@@ -3903,6 +4216,38 @@ mod tests {
             .any(|item| item.uid == "uid-new" && !item.active));
         assert!(store.add_flow.lock().await.is_none());
         assert_eq!(store.get().await.unwrap().token, "token-a");
+    }
+
+    #[tokio::test]
+    async fn poll_add_account_marks_relogin_of_existing_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLOUD_ACCOUNTS_FILE);
+        let old = sample_credential("uid-a", "token-old");
+        let mut cloud = TraeCloudAccountsFile::default();
+        cloud.upsert("uid-a", &old, None, None);
+        cloud.active_uid = Some("uid-a".into());
+        wb_session::save_json(&path, &cloud, false).unwrap();
+        let store = test_store(dir.path(), None, false);
+
+        let storage = dir.path().join("storage.json");
+        let before = write_storage_fixture(&storage, "uid-other", "token-other", "rt-other");
+        *store.add_flow.lock().await = Some(TraeAddFlow {
+            id: 7,
+            storage_path: storage.clone(),
+            before_envelope: Some(before),
+            started_at: chrono::Utc::now().timestamp(),
+        });
+        let now = now_secs() as i64;
+        let fresh = jwt_fixture("uid-a", 2_000, now + 14 * 86400);
+        write_storage_fixture(&storage, "uid-a", &fresh, "rt-fresh");
+        let poll = store.poll_add_account().await.unwrap();
+        assert_eq!(poll.status, "added");
+        assert_eq!(poll.uid, "uid-a");
+        assert!(poll.existed, "re-login of an account already in the pool is not new");
+        let view = poll.accounts.unwrap();
+        assert_eq!(view.accounts.len(), 1, "re-login updates the entry instead of adding one");
+        assert_eq!(view.active_uid.as_deref(), Some("uid-a"));
+        assert!(store.add_flow.lock().await.is_none());
     }
 
     #[tokio::test]
@@ -3935,6 +4280,7 @@ mod tests {
             refresh_token: "rt-bad".into(),
             client_id: DEFAULT_CLIENT_ID.into(),
             exchange_host: host,
+            device: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(CLOUD_ACCOUNTS_FILE);
@@ -3990,6 +4336,7 @@ mod tests {
             refresh_token: "rt-old".into(),
             client_id: DEFAULT_CLIENT_ID.into(),
             exchange_host: host,
+            device: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(CLOUD_ACCOUNTS_FILE);
@@ -4092,6 +4439,7 @@ mod tests {
             refresh_token: "rt-due".into(),
             client_id: DEFAULT_CLIENT_ID.into(),
             exchange_host: host,
+            device: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(CLOUD_ACCOUNTS_FILE);
@@ -4164,6 +4512,7 @@ mod tests {
             refresh_token: "rt-own".into(),
             client_id: DEFAULT_CLIENT_ID.into(),
             exchange_host: host,
+            device: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(CLOUD_ACCOUNTS_FILE);
@@ -4195,6 +4544,131 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&storage).unwrap()).unwrap();
         assert_eq!(raw["iCubeAuthInfo://icube-dc:device"], "keep-device-key");
         assert_eq!(raw["telemetry.machineId"], "keep-machine");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn device_bound_account_refreshes_with_device_info_and_signed_proof() {
+        use axum::extract::State;
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Seen {
+            bodies: Arc<Mutex<Vec<Value>>>,
+            headers: Arc<Mutex<Vec<(String, String)>>>,
+        }
+        async fn exchange(
+            State(seen): State<Seen>,
+            headers: axum::http::HeaderMap,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            seen.bodies.lock().unwrap().push(body);
+            seen.headers.lock().unwrap().push((
+                "x-cloudide-token".into(),
+                headers
+                    .get("x-cloudide-token")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string(),
+            ));
+            Json(json!({"Result":{
+                "Token":"tok-new","RefreshToken":"rt-new","RefreshExpireAt":1814027377555_i64,
+                "TokenExpireAt":1799684977555_i64
+            }}))
+        }
+        let seen = Seen::default();
+        let app = Router::new()
+            .route("/trae/api/v3/oauth/ExchangeToken", post(exchange))
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let key = super::super::oauth_login::DeviceKey::generate().unwrap();
+        let identity = super::super::oauth_login::LoginIdentity {
+            device_id: "6601568540728640".into(),
+            machine_id: "7eec13fce5d4d9d8754ac65b2f0633d716208042673e9108557b3ff55688d8ad".into(),
+            device_model: "83NN".into(),
+            device_type: "windows".into(),
+            os_version: "Windows 11".into(),
+            device_name: "vdev-01".into(),
+            device_brand: "LENOVO".into(),
+            device_cpu: "Intel(R) Core(TM) i7-14650HX".into(),
+            platform_code: "IDE_PC".into(),
+        };
+        let now = now_secs() as i64;
+        let mut due = Credential {
+            token: jwt_fixture("uid-bound", now - 100, now + 10),
+            user_id: "uid-bound".into(),
+            refresh_token: "rt-old".into(),
+            client_id: DEFAULT_CLIENT_ID.into(),
+            exchange_host: host.clone(),
+            device: None,
+        };
+        due.device = Some(LoginDevice {
+            device_id: identity.device_id.clone(),
+            machine_id: identity.machine_id.clone(),
+            device_model: identity.device_model.clone(),
+            device_type: identity.device_type.clone(),
+            os_version: identity.os_version.clone(),
+            device_name: identity.device_name.clone(),
+            device_brand: identity.device_brand.clone(),
+            device_cpu: identity.device_cpu.clone(),
+            platform_code: identity.platform_code.clone(),
+            public_key: base64::engine::general_purpose::STANDARD.encode(key.public_key()),
+            private_key: key.pkcs8_base64(),
+            registered_at: "2026-12-29T00:00:00.000Z".into(),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLOUD_ACCOUNTS_FILE);
+        let mut cloud = TraeCloudAccountsFile::default();
+        cloud.upsert("uid-bound", &due, None, None);
+        cloud.active_uid = Some("uid-bound".into());
+        wb_session::save_json(&path, &cloud, false).unwrap();
+        let store = test_store(dir.path(), None, false);
+        store.renew_cloud_if_due().await;
+
+        let bodies = seen.bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1, "device-bound account refreshes via v3 ExchangeToken");
+        let body = &bodies[0];
+        assert_eq!(body["ClientID"], DEFAULT_CLIENT_ID);
+        assert_eq!(body["RefreshToken"], "rt-old");
+        assert_eq!(body["ClientSecret"], "");
+        assert_eq!(body["IDEVersion"], super::super::oauth_login::LOGIN_APP_VERSION);
+        let info = &body["DeviceInfo"];
+        assert_eq!(info["DeviceID"], "6601568540728640");
+        assert_eq!(info["MachineID"], identity.machine_id);
+        assert_eq!(info["DeviceName"], "vdev-01");
+        assert_eq!(info["DevicePublicKey"], key.public_pem());
+        let proof = &body["DeviceProof"];
+        // Signature covers METHOD\nPATH\nClientID\nRefreshToken\ntimestamp\nnonce.
+        let message = format!(
+            "POST\n/trae/api/v3/oauth/ExchangeToken\n{}\nrt-old\n{}\n{}",
+            DEFAULT_CLIENT_ID,
+            proof["Timestamp"].as_u64().unwrap(),
+            proof["Nonce"].as_str().unwrap()
+        );
+        let signature = base64::engine::general_purpose::STANDARD
+            .decode(proof["Signature"].as_str().unwrap())
+            .unwrap();
+        ring::signature::UnparsedPublicKey::new(
+            &ring::signature::ECDSA_P256_SHA256_ASN1,
+            key.public_key(),
+        )
+        .verify(message.as_bytes(), &signature)
+        .unwrap();
+        let headers = seen.headers.lock().unwrap().clone();
+        assert_eq!(headers[0].1, due.token, "the current access token goes in x-cloudide-token");
+
+        // The rotated credential keeps the device binding and the new tokens.
+        let stored = store.cloud.lock().await.accounts[0].credential.clone();
+        assert_eq!(stored.token, "tok-new");
+        assert_eq!(stored.refresh_token, "rt-new");
+        let device = stored.device.expect("device binding survives refresh");
+        assert_eq!(device.device_id, "6601568540728640");
+        assert_eq!(device.private_key, key.pkcs8_base64());
         task.abort();
     }
 }

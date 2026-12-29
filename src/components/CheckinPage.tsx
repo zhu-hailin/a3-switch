@@ -32,7 +32,7 @@ const statusLabels: Record<string, string> = {
   device: "本设备今日已签到",
   partial: "部分成功",
   error: "签到失败",
-  unavailable: "当前暂不支持签到",
+  unavailable: "暂不可用",
 };
 
 function statusLabel(status: string) {
@@ -373,12 +373,10 @@ function ProviderCard({
   const isToday = last?.date === today;
   const state = last?.status ?? "";
   const done = isToday && (state === "claimed" || state === "already");
-  const locked = provider.id === "doubao";
   return (
     <section
-      className={`section checkin-card${locked ? " is-locked" : ""}`}
+      className="section checkin-card"
       data-provider={provider.id}
-      data-locked={locked || undefined}
       aria-labelledby={`checkin-${provider.id}`}
     >
       <div className="section-heading checkin-card-head">
@@ -393,36 +391,20 @@ function ProviderCard({
             </p>
           </div>
         </div>
-        {!locked && (
-          <label className="switch-field checkin-auto">
-            <span>自动签到</span>
-            <input
-              type="checkbox"
-              role="switch"
-              className="switch"
-              checked={provider.auto}
-              disabled={busy || saving || !inTauri()}
-              onChange={(event) => onToggleAuto(provider.id, event.target.checked)}
-            />
-          </label>
-        )}
+        <label className="switch-field checkin-auto">
+          <span>自动签到</span>
+          <input
+            type="checkbox"
+            role="switch"
+            className="switch"
+            checked={provider.auto}
+            disabled={busy || saving || !inTauri()}
+            onChange={(event) => onToggleAuto(provider.id, event.target.checked)}
+          />
+        </label>
       </div>
 
-      {locked && (
-        <div className="checkin-status-line" data-state="unavailable">
-          <span className="checkin-status-pill">
-            <Clock3 size={13} aria-hidden="true" />
-            当前暂不支持签到
-          </span>
-          <span className="checkin-time">已暂停该渠道</span>
-        </div>
-      )}
-      {locked && (
-        <p className="checkin-message">
-          豆包官方活动签到当前暂不可用（官方客户端同样提示失败），一键签到和自动签到都会跳过豆包。
-        </p>
-      )}
-      {!locked && provider.id !== "trae" && (
+      {provider.id !== "trae" && (
         <>
           <div className="checkin-status-line" data-state={state || "none"}>
             <span className="checkin-status-pill">
@@ -446,8 +428,11 @@ function ProviderCard({
         </>
       )}
       {extra}
-      {!locked && !provider.connected && provider.id !== "trae" && (
+      {!provider.connected && provider.id !== "trae" && (
         <p className="checkin-muted">接入账号后即可一键签到或自动签到。</p>
+      )}
+      {provider.connected && provider.id === "doubao" && (
+        <p className="checkin-muted">豆包使用本机已登录的豆包电脑版会话提交签到，每次只提交一次，不自动重复重试。</p>
       )}
       {provider.connected && provider.id === "trae" && (
         <p className="checkin-muted">每个账号使用自己的虚拟设备签到；没有设备的账号会显示为不可用。</p>

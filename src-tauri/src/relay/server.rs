@@ -5355,3 +5355,180 @@ mod tests {
         assert!(out.get("magpie_cache_unknown").is_none());
     }
 }
+
+#[cfg(test)]
+mod native_image_e2e_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    #[derive(Default)]
+    struct Traffic {
+        upload_asks: Mutex<Vec<String>>,
+        v5_parts: Mutex<Vec<Value>>,
+        raw_chat_hits: Mutex<usize>,
+    }
+
+    /// One fake Trae CN host: catalog, multimodal upload, sealed v5 generate
+    /// and the legacy raw chat (which must not be reached for inline images).
+    async fn spawn_upstream() -> (String, Arc<Traffic>) {
+        use axum::extract::State;
+        use axum::http::HeaderMap;
+        use axum::routing::post;
+        use axum::Router;
+
+        async fn generate(
+            State(traffic): State<Arc<Traffic>>,
+            headers: HeaderMap,
+            body: axum::body::Bytes,
+        ) -> axum::response::Response {
+            let root = crate::relay::agent_native::reveal_root_key().unwrap();
+            let sealed = crate::relay::agent_native::SealedRequest {
+                body: String::from_utf8(body.to_vec()).unwrap(),
+                pin: headers.get("x-request-pin").and_then(|v| v.to_str().ok()).unwrap_or("").to_string(),
+                at: headers.get("x-requested-at").and_then(|v| v.to_str().ok()).unwrap_or("").to_string(),
+                at_ms: String::new(),
+            };
+            let plain = crate::relay::agent_native::unseal_with(&sealed, &root).unwrap();
+            let parsed: Value = serde_json::from_str(&plain).unwrap();
+            traffic
+                .v5_parts
+                .lock()
+                .unwrap()
+                .push(parsed["input"]["user_message"]["messages"].clone());
+            axum::http::Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(axum::body::Body::from(concat!(
+                    "event: output_text_delta\ndata: {\"delta\":\"图片里是一张白色截图\"}\n\n",
+                    "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n"
+                )))
+                .unwrap()
+        }
+        async fn raw(State(traffic): State<Arc<Traffic>>) -> &'static str {
+            *traffic.raw_chat_hits.lock().unwrap() += 1;
+            "event: output\ndata: {\"response\":\"raw\"}\n\nevent: done\ndata: {\"finish_reason\":\"stop\"}\n\n"
+        }
+        async fn catalog() -> axum::Json<Value> {
+            axum::Json(json!({"config_info_list": [{
+                "config_name": "deepseek-v4.1-flash-1214",
+                "config_source": 1,
+                "display_config": {"display_name": "DeepSeek-V4.1-Flash-1214"},
+                "model_detail_list": [{"model_name": "deepseek-v4.1-flash-1214__max"}]
+            }]}))
+        }
+        async fn upload_ticket() -> axum::Json<Value> {
+            // Filled in by the closure below, which knows the local address.
+            axum::Json(json!({}))
+        }
+        let _ = upload_ticket;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let traffic = Arc::new(Traffic::default());
+        let ticket_base = base.clone();
+        let traffic_state = traffic.clone();
+        let app = Router::new()
+            .route(gateway::CATALOG_PATH, post(catalog))
+            .route(gateway::CHAT_PATH, post(raw))
+            .route(crate::relay::agent_v5::V5_PATH, post(generate))
+            .route(
+                "/api/ide/v1/get_resource_upload_url",
+                post(move |State(traffic): State<Arc<Traffic>>, axum::Json(body): axum::Json<Value>| {
+                    let base = ticket_base.clone();
+                    async move {
+                        traffic.upload_asks.lock().unwrap().push(body.to_string());
+                        axum::Json(json!({
+                            "session_key": "sk-live-test",
+                            "upload_hosts": [base],
+                            "store_infos": [{"auth": "store-key", "store_uri": "bucket/uuid.png"}]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/ide/v1/commit_resource_upload_result",
+                post(|| async { axum::Json(json!({"code": 0, "data": {"override_resource_id": "img-uploaded-42"}})) }),
+            )
+            .route("/bucket/uuid.png", axum::routing::put(|| async { "OK" }))
+            .with_state(traffic_state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (base, traffic)
+    }
+
+    fn gateway_with_native(base: &str) -> Arc<Gateway> {
+        Arc::new(Gateway::new(GatewayConfig {
+            base_url: base.to_string(),
+            ide_version: "test".into(),
+            ide_version_code: "test".into(),
+            solo_version: "test".into(),
+            device_brand: "test".into(),
+            device_id: "123456789012345".into(),
+            machine_id: "machine".into(),
+            lscbd_aid: "test".into(),
+            context_profile: gateway::ContextProfile::Max,
+            native_task_url: Some(base.to_string()),
+            native_enabled: true,
+        }))
+    }
+
+    #[tokio::test]
+    async fn anthropic_messages_with_inline_image_routes_native_and_uploads() {
+        crate::relay::media::clear_upload_cache();
+        let (base, traffic) = spawn_upstream().await;
+        let gateway = gateway_with_native(&base);
+        let store = Arc::new(CredentialStore::test_store());
+        let state = RelayState::new(
+            "local-test".into(),
+            Catalog::new(gateway.clone(), store.clone()),
+            None,
+            None,
+            Activity::default(),
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", "local-test".parse().unwrap());
+        let body = json!({
+            "model": "deepseek-v4.1-flash-1214",
+            "max_tokens": 64,
+            "stream": false,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "这张截图里是什么？"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}
+                ]
+            }]
+        });
+        let response = anthropic_handler(
+            State(state.clone()),
+            Extension(RequestStarted(Instant::now())),
+            Uri::from_static("/v1/messages"),
+            headers,
+            body.to_string().into(),
+        )
+        .await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(status, StatusCode::OK, "body: {text}");
+        assert!(text.contains("图片里是一张白色截图"), "native answer reached the client: {text}");
+        assert_eq!(*traffic.raw_chat_hits.lock().unwrap(), 0, "raw_chat must not be used for inline images");
+        let asks = traffic.upload_asks.lock().unwrap().clone();
+        assert_eq!(asks.len(), 1, "one upload ticket request");
+        let ticket: Value = serde_json::from_str(&asks[0]).unwrap();
+        assert_eq!(ticket["biz_type"], "image");
+        assert!(ticket["targets"][0].as_str().unwrap().ends_with(".png"));
+        let parts = traffic.v5_parts.lock().unwrap().clone();
+        assert_eq!(parts.len(), 1);
+        let arr = parts[0].as_array().unwrap();
+        assert_eq!(arr.len(), 2, "text + image part");
+        assert_eq!(arr[1]["type"], "image");
+        assert_eq!(arr[1]["image_id"], "img-uploaded-42");
+        assert!(arr[0]["text_content"].as_str().unwrap().contains("[Image #1]"));
+        crate::relay::media::clear_upload_cache();
+    }
+}

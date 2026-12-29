@@ -441,3 +441,65 @@
 @keyframes vdv-spin {
   to { transform: rotate(360deg); }
 }
+
+/* add-account login method chooser */
+.dlg-login-methods {
+  display: grid;
+  gap: 8px;
+}
+
+.dlg-login-method {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 12px;
+  border: 1.5px solid var(--line);
+  border-radius: 12px;
+  background: var(--background);
+  color: var(--ink);
+  text-align: left;
+}
+
+.dlg-login-method:hover {
+  border-color: var(--control-line);
+}
+
+.dlg-login-method[data-selected="true"] {
+  border-color: var(--action);
+  background: var(--selected);
+}
+
+.dlg-login-method > svg:first-child {
+  flex: none;
+  margin-top: 2px;
+  color: var(--action);
+}
+
+.dlg-login-method > svg:last-child {
+  flex: none;
+  margin-top: 3px;
+  margin-left: auto;
+  color: var(--action);
+}
+
+.dlg-login-method-copy {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.dlg-login-method-copy strong {
+  font-size: 13.5px;
+  font-weight: 650;
+}
+
+.dlg-login-method-copy span {
+  color: var(--secondary);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.dlg-login-method-fit {
+  color: var(--ink) !important;
+  opacity: 0.82;
+}

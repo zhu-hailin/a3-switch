@@ -538,6 +538,15 @@ pub async fn build_overview(
     devices: &VirtualDeviceManager,
     accounts: &[AccountBrief],
 ) -> DevicesOverview {
+    // Devices still bound to accounts that were removed are released first:
+    // a removed account must not keep a virtual device reserved.
+    let released = sweep_stale_bindings(devices, accounts).await;
+    if !released.is_empty() {
+        relay::log::write(&format!(
+            "released device(s) bound to removed Trae account(s): {}",
+            released.join(", ")
+        ));
+    }
     let today = devices.today().await;
     let daily = devices.todays_daily().await;
     let mut by_device: std::collections::HashMap<&str, &DailyObservation> =
@@ -690,6 +699,30 @@ fn account_briefs(view: &a3_switch_lib::relay::auth::TraeCloudAccountsView) -> V
         .collect()
 }
 
+/// Release devices still bound to accounts that no longer exist in the Trae
+/// pool (e.g. removed before this release logic existed, or removed while the
+/// app was closed). They become free spares again.
+pub async fn sweep_stale_bindings(
+    devices: &VirtualDeviceManager,
+    accounts: &[AccountBrief],
+) -> Vec<String> {
+    let known: std::collections::HashSet<&str> =
+        accounts.iter().map(|a| a.uid.as_str()).collect();
+    let stale: Vec<String> = devices
+        .list()
+        .await
+        .into_iter()
+        .filter(|d| d.state != STATE_ARCHIVED)
+        .filter_map(|d| d.bound_uid.clone())
+        .filter(|uid| !uid.is_empty() && !known.contains(uid.as_str()))
+        .collect();
+    let mut released = Vec::new();
+    for uid in stale {
+        released.extend(devices.release_for_account(&uid).await);
+    }
+    released
+}
+
 async fn overview_of(state: &AppState) -> DevicesOverview {
     let view = state.store.cloud_accounts().await;
     build_overview(&state.devices, &account_briefs(&view)).await
@@ -796,6 +829,17 @@ pub async fn virtual_devices_restore(
     device: String,
 ) -> Result<DevicesOverview, String> {
     state.inner().devices.restore(&device).await?;
+    Ok(overview_of(state.inner()).await)
+}
+
+/// Permanently remove a device from the pool (any state). The account it was
+/// bound to is released with it.
+#[tauri::command]
+pub async fn virtual_devices_delete(
+    state: State<'_, AppState>,
+    device: String,
+) -> Result<DevicesOverview, String> {
+    state.inner().devices.delete(&device).await?;
     Ok(overview_of(state.inner()).await)
 }
 
@@ -1463,5 +1507,51 @@ mod tests {
         let accounts = vec![AccountBrief { uid: "uid-a".into(), nickname: "甲".into(), active: true, refreshable: true }];
         let events = build_events(&devices, &accounts, 10).await;
         assert!(events.iter().any(|e| e.kind == "bound" && e.nickname == "甲"));
+    }
+
+    #[tokio::test]
+    async fn overview_releases_devices_bound_to_removed_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let devices = manager(dir.path());
+        let gone = devices.ensure_bound("uid-gone").await.unwrap();
+        devices.disable_for_account("uid-gone", "暂时").await.unwrap();
+        let alive = devices.ensure_bound("uid-alive").await.unwrap();
+        let accounts = vec![AccountBrief {
+            uid: "uid-alive".into(),
+            nickname: "在池账号".into(),
+            active: true,
+            refreshable: true,
+        }];
+        let view = build_overview(&devices, &accounts).await;
+        let gone_view = view.devices.iter().find(|d| d.id == gone.id).unwrap();
+        assert!(gone_view.bound_uid.is_none(), "removed account no longer holds a device");
+        assert_eq!(gone_view.state, STATE_ACTIVE, "released device is a free spare");
+        assert!(gone_view.bound_nickname.is_none());
+        assert!(!gone_view.account_available);
+        let alive_view = view.devices.iter().find(|d| d.id == alive.id).unwrap();
+        assert_eq!(alive_view.bound_uid.as_deref(), Some("uid-alive"));
+        assert_eq!(alive_view.state, STATE_ACTIVE);
+        // uid-alive keeps its device; the released spare is available, so only
+        // accounts without any held device are unbound.
+        assert!(view.unbound.is_empty());
+        // The audit trail explains the automatic release.
+        let events = build_events(&devices, &accounts, 20).await;
+        assert!(events.iter().any(|e| e.kind == "released" && e.device_id == gone.id));
+        // Already-released devices are not released again on the next refresh.
+        let again = build_overview(&devices, &accounts).await;
+        assert_eq!(again.devices.iter().filter(|d| d.bound_uid.is_some()).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn overview_keeps_an_archived_device_bound_to_a_removed_account_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let devices = manager(dir.path());
+        let archived = devices.ensure_bound("uid-gone").await.unwrap();
+        devices.archive(&archived.id, "退役").await.unwrap();
+        let accounts: Vec<AccountBrief> = vec![];
+        let _ = build_overview(&devices, &accounts).await;
+        let view = devices.resolve(&archived.id).await.unwrap();
+        assert_eq!(view.state, STATE_ARCHIVED);
+        assert_eq!(view.bound_uid.as_deref(), Some("uid-gone"));
     }
 }

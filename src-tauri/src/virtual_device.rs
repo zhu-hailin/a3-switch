@@ -191,19 +191,14 @@ impl DeviceData {
         let now = Utc::now().to_rfc3339();
         for device in &mut self.devices {
             if device.state.is_empty() {
-                device.state = if device.bound_uid.is_some() {
-                    STATE_ACTIVE.into()
-                } else {
-                    STATE_DISABLED.into()
-                };
+                // A record without a state starts as an active binding when it
+                // names an account, otherwise as a free spare.
+                device.state = STATE_ACTIVE.into();
             }
-            if device.state == STATE_ACTIVE && device.bound_uid.is_none() {
-                // An "active" record without an account is only ever a spare
-                // in the making; treat pre-existing files conservatively by
-                // keeping it as a disabled row rather than auto-allocating.
-                device.state = STATE_DISABLED.into();
-                device.disabled_at.get_or_insert_with(|| now.clone());
-            }
+            // An active row without an account is a free spare (created by
+            // 「新建设备」, seeded as 本机设备, or released when its account was
+            // removed): it stays available for assignment and must survive a
+            // restart as a spare rather than turning into a disabled row.
             device.profile = if device.profile.brand.is_empty() {
                 DeviceProfile::platform_default()
             } else {
@@ -586,17 +581,31 @@ impl VirtualDeviceManager {
     /// no held device and the target is either free or already held by that
     /// same account. Never silently rebinds an existing pair.
     pub async fn bind(&self, device_ref: &str, uid: &str) -> Result<VirtualDevice, String> {
+        self.bind_and_save(device_ref, uid, false, async { Ok(()) }).await
+    }
+
+    pub async fn bind_and_save(
+        &self,
+        device_ref: &str,
+        uid: &str,
+        oauth: bool,
+        save: impl std::future::Future<Output = Result<(), String>>,
+    ) -> Result<VirtualDevice, String> {
         let uid = uid.trim();
         if uid.is_empty() {
             return Err("缺少 Trae 账号标识。".into());
         }
-        let mut data = self.inner.data.lock().await;
+        let mut current = self.inner.data.lock().await;
+        let mut data = current.clone();
         let target = data
             .devices
             .iter()
-            .find(|d| d.id == device_ref || d.device_id == device_ref || d.name == device_ref)
+            .find(|d| d.device_id == device_ref || (!oauth && (d.id == device_ref || d.name == device_ref)))
             .cloned()
             .ok_or_else(|| "找不到指定的虚拟设备。".to_string())?;
+        if oauth && target.state != STATE_ACTIVE {
+            return Err("登录设备已停用或归档，请重新选择。".into());
+        }
         if target.state == STATE_ARCHIVED {
             return Err("该设备已归档，需先恢复才能绑定。".into());
         }
@@ -604,6 +613,7 @@ impl VirtualDeviceManager {
             d.state != STATE_ARCHIVED && d.bound_uid.as_deref() == Some(uid)
         }) {
             if held.id == target.id {
+                save.await?;
                 return Ok(held.clone());
             }
             return Err(format!(
@@ -646,6 +656,13 @@ impl VirtualDeviceManager {
             note: format!("手动分配 {}", cloned.name),
         });
         self.persist(&data)?;
+        if let Err(error) = save.await {
+            self.persist(&current).map_err(|rollback| {
+                format!("{error}；恢复设备绑定失败：{rollback}")
+            })?;
+            return Err(error);
+        }
+        *current = data;
         Ok(cloned)
     }
 
@@ -854,6 +871,75 @@ impl VirtualDeviceManager {
         });
         self.persist(&data)?;
         Ok(cloned)
+    }
+
+    /// Permanently remove a device from the pool. Any state is accepted
+    /// (active, disabled or archived); its `bound_uid` binding disappears with
+    /// it, so the account it held becomes free and may receive a new device.
+    /// `preferred` hints pointing to it and its per-day observations are
+    /// dropped as well; a `deleted` audit row records what was removed.
+    pub async fn delete(&self, device_ref: &str) -> Result<VirtualDevice, String> {
+        let mut data = self.inner.data.lock().await;
+        let Some(index) = data.devices.iter().position(|d| {
+            d.id == device_ref || d.device_id == device_ref || d.name == device_ref
+        }) else {
+            return Err("找不到指定的虚拟设备。".into());
+        };
+        let removed = data.devices.remove(index);
+        data.preferred.retain(|_, id| id != &removed.id);
+        data.daily.retain(|key, row| {
+            row.device_id != removed.id && !key.ends_with(&format!("|{}", removed.id))
+        });
+        data.bindings.push(BindingEvent {
+            at: now_rfc3339(),
+            kind: "deleted".into(),
+            uid: removed.bound_uid.clone().unwrap_or_default(),
+            device_id: removed.id.clone(),
+            note: format!("删除 {}", removed.name),
+        });
+        self.persist(&data)?;
+        Ok(removed)
+    }
+
+    /// Release the device(s) held by a removed account: its `bound_uid` is
+    /// cleared so the device becomes a free spare again (active, not bound),
+    /// its preferred hint is dropped, and a `released` binding event records
+    /// why. Devices in `archived` state already hold nobody and are left as
+    /// they are. Returns the released device names.
+    pub async fn release_for_account(&self, uid: &str) -> Vec<String> {
+        let uid = uid.trim();
+        if uid.is_empty() {
+            return Vec::new();
+        }
+        let mut data = self.inner.data.lock().await;
+        let now = now_rfc3339();
+        let mut released = Vec::new();
+        let mut events = Vec::new();
+        for device in data.devices.iter_mut() {
+            if device.state == STATE_ARCHIVED || device.bound_uid.as_deref() != Some(uid) {
+                continue;
+            }
+            device.bound_uid = None;
+            device.bound_at = None;
+            device.state = STATE_ACTIVE.into();
+            device.disabled_at = None;
+            device.disabled_reason = None;
+            device.disabled_by = None;
+            released.push(device.name.clone());
+            events.push(BindingEvent {
+                at: now.clone(),
+                kind: "released".into(),
+                uid: uid.to_string(),
+                device_id: device.id.clone(),
+                note: format!("账号 {uid} 已移除，自动解绑 {}", device.name),
+            });
+        }
+        data.bindings.extend(events);
+        data.preferred.remove(uid);
+        if !released.is_empty() {
+            let _ = self.persist(&data);
+        }
+        released
     }
 
     /// Record what the status endpoint reported for `(uid, device)` today.
@@ -1318,5 +1404,113 @@ mod tests {
             devices.iter().find(|d| d.id == "d3").unwrap().profile,
             DeviceProfile::platform_default()
         );
+    }
+
+    #[tokio::test]
+    async fn delete_removes_the_device_and_releases_its_account() {
+        let (dir, devices) = manager();
+        let bound = devices.ensure_bound("uid-a").await.unwrap();
+        // A daily observation for the device to be deleted.
+        devices
+            .record_status("uid-a", &bound.device_id, Some(false), Some(false), Some(50), Some(100))
+            .await;
+        let spare = devices.create_unbound_with(None, Some("空闲一号")).await.unwrap();
+        devices.bind(&spare.id, "uid-b").await.unwrap();
+
+        let removed = devices.delete(&bound.id).await.unwrap();
+        assert_eq!(removed.id, bound.id);
+        let left = devices.list().await;
+        assert!(left.iter().all(|d| d.id != bound.id), "deleted device is gone");
+        assert!(left.iter().any(|d| d.id == spare.id), "other devices stay");
+        // The account it held is free again and may take a new device.
+        assert!(devices.held_by("uid-a").await.is_none());
+        let fresh = devices.ensure_bound("uid-a").await.unwrap();
+        assert_ne!(fresh.id, bound.id);
+        // A `deleted` audit row records the removal.
+        let events = devices.recent_events(20).await;
+        assert!(events.iter().any(|e| e.kind == "deleted" && e.device_id == bound.id));
+        // Observations for the deleted device are dropped with it.
+        let persisted = std::fs::read_to_string(dir.path().join(POOL_FILE)).unwrap();
+        let data: serde_json::Value = serde_json::from_str(&persisted).unwrap();
+        let daily = data["daily"].as_object().unwrap();
+        assert!(daily.values().all(|row| row["deviceId"] != serde_json::json!(bound.id)));
+
+        // Deleting an unknown device is an error.
+        assert!(devices.delete("no-such-device").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn releasing_a_removed_account_frees_its_devices_and_survives_restart() {
+        let (dir, devices) = manager();
+        // uid-a holds an active device, uid-b holds a disabled one; uid-c is untouched.
+        let a = devices.ensure_bound("uid-a").await.unwrap();
+        let b = devices.ensure_bound("uid-b").await.unwrap();
+        devices.disable_for_account("uid-b", "稍后启用").await.unwrap();
+        let c = devices.ensure_bound("uid-c").await.unwrap();
+        // An archived device keeps its record and is not touched.
+        let archived = devices.ensure_bound("uid-d").await.unwrap();
+        devices.archive(&archived.id, "退役").await.unwrap();
+
+        let released = devices.release_for_account("uid-a").await;
+        assert_eq!(released, vec![a.name.clone()]);
+        let after_a = devices.resolve(&a.id).await.unwrap();
+        assert!(after_a.bound_uid.is_none());
+        assert_eq!(after_a.state, STATE_ACTIVE);
+        assert!(after_a.bound_at.is_none());
+        assert!(devices.held_by("uid-a").await.is_none());
+
+        // A disabled device of the removed account is released as well and
+        // loses its disabled markers.
+        let released = devices.release_for_account("uid-b").await;
+        assert_eq!(released, vec![b.name.clone()]);
+        let after_b = devices.resolve(&b.id).await.unwrap();
+        assert!(after_b.bound_uid.is_none());
+        assert_eq!(after_b.state, STATE_ACTIVE);
+        assert!(after_b.disabled_at.is_none());
+        assert!(after_b.disabled_reason.is_none());
+        assert!(after_b.disabled_by.is_none());
+
+        // Unrelated accounts and archived records are untouched.
+        assert_eq!(devices.held_by("uid-c").await.unwrap().id, c.id);
+        let still_archived = devices.resolve(&archived.id).await.unwrap();
+        assert_eq!(still_archived.state, STATE_ARCHIVED);
+        assert_eq!(still_archived.bound_uid.as_deref(), Some("uid-d"));
+
+        // A `released` audit row records why each device was freed.
+        let events = devices.recent_events(30).await;
+        assert!(events.iter().any(|e| e.kind == "released" && e.device_id == a.id && e.uid == "uid-a"));
+        assert!(events.iter().any(|e| e.kind == "released" && e.device_id == b.id && e.uid == "uid-b"));
+
+        // The freed devices are free spares again: they survive a restart as
+        // spares (not turned into disabled rows) and are consumed by the next
+        // account that needs a device.
+        let reopened = VirtualDeviceManager::load_with_host(dir.path(), None);
+        let a_after = reopened.resolve(&a.id).await.unwrap();
+        assert_eq!(a_after.state, STATE_ACTIVE);
+        assert!(a_after.bound_uid.is_none());
+        let next = reopened.ensure_bound("uid-e").await.unwrap();
+        assert!(next.id == a.id || next.id == b.id, "a released spare is reused first");
+        // Releasing an account that holds nothing is a no-op.
+        assert!(reopened.release_for_account("uid-nobody").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_active_rows_without_an_account_stay_free_spares_after_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = serde_json::json!({
+            "version": 3,
+            "devices": [
+                {"id":"s1","name":"空闲一号","deviceId":"1000000000000001","state":"active","boundUid":null,"createdAt":"x"},
+                {"id":"s2","name":"无状态","deviceId":"1000000000000002","state":"","boundUid":null,"createdAt":"y"}
+            ]
+        });
+        std::fs::write(dir.path().join(POOL_FILE), file.to_string()).unwrap();
+        let devices = VirtualDeviceManager::load_with_host(dir.path(), None);
+        let snapshot = devices.debug_snapshot().await.devices;
+        for id in ["s1", "s2"] {
+            let d = snapshot.iter().find(|d| d.id == id).unwrap();
+            assert_eq!(d.state, STATE_ACTIVE, "{id} stays a free spare");
+            assert!(d.disabled_at.is_none(), "{id} is not marked disabled");
+        }
     }
 }

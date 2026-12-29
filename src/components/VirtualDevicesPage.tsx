@@ -11,6 +11,7 @@ import {
   PlayCircle,
   Plus,
   RefreshCw,
+  Trash2,
   UserRound,
   X,
 } from "lucide-react";
@@ -20,6 +21,7 @@ import {
   virtualDevicesAssignAll,
   virtualDevicesBind,
   virtualDevicesCreateSpare,
+  virtualDevicesDelete,
   virtualDevicesDisable,
   virtualDevicesEnable,
   virtualDevicesOverview,
@@ -200,6 +202,7 @@ function DeviceCard({
   onEnable,
   onArchive,
   onRestore,
+  onDelete,
   onAssign,
 }: {
   device: VirtualDeviceView;
@@ -211,6 +214,7 @@ function DeviceCard({
   onEnable: () => void;
   onArchive: (reason: string) => Promise<boolean>;
   onRestore: () => void;
+  onDelete: () => void;
   onAssign: () => void;
 }) {
   const platform = normalizePlatform(device.profile.deviceType);
@@ -383,6 +387,15 @@ function DeviceCard({
               <Archive size={13} aria-hidden="true" /> 归档
             </button>
           )}
+          <button
+            type="button"
+            className="button button-quiet vdev-small-button vdev-danger-text"
+            disabled={anyBusy}
+            title="从设备池永久删除这台设备"
+            onClick={onDelete}
+          >
+            <Trash2 size={13} aria-hidden="true" /> 删除
+          </button>
           {busy && <LoaderCircle size={14} className="vdv-spin vdev-card-spin" aria-hidden="true" />}
         </div>
       )}
@@ -513,6 +526,14 @@ export function VirtualDevicesPage() {
     onArchive: (reason: string) =>
       mutate(`archive:${device.id}`, () => virtualDevicesArchive(device.id, reason || undefined), "已归档"),
     onRestore: () => void mutate(`restore:${device.id}`, () => virtualDevicesRestore(device.id), "已恢复"),
+    onDelete: () => {
+      const owner = device.boundNickname ?? (device.boundUid ? "已移除的账号" : null);
+      const hint = owner
+        ? `确定永久删除设备「${device.name}」吗？\n它当前绑定给账号「${owner}」，删除后该账号会解除绑定、需要重新分配设备（并要求重新登录注册该设备才能签到）。此操作不可恢复。`
+        : `确定永久删除设备「${device.name}」吗？删除后不可恢复，其设备号将不再可用。`;
+      if (!window.confirm(hint)) return;
+      void mutate(`delete:${device.id}`, () => virtualDevicesDelete(device.id), "已删除设备");
+    },
     onAssign: () => setDialog({ kind: "assign", device }),
   });
 

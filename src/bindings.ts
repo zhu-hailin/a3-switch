@@ -380,6 +380,8 @@ export const virtualDevicesArchive = (device: string, reason?: string) =>
   call<DevicesOverview>("virtual_devices_archive", { device, reason: reason ?? null });
 export const virtualDevicesRestore = (device: string) =>
   call<DevicesOverview>("virtual_devices_restore", { device });
+export const virtualDevicesDelete = (device: string) =>
+  call<DevicesOverview>("virtual_devices_delete", { device });
 export const virtualDevicesAssignAll = () => call<DevicesOverview>("virtual_devices_assign_all");
 export const virtualDevicesEvents = (limit?: number) =>
   call<DeviceEvent[]>("virtual_devices_events", { limit: limit ?? null });
@@ -442,6 +444,10 @@ export type TraeAddPoll = {
   status: "pending" | "added";
   accounts: TraeCloudAccounts | null;
   activeChanged: boolean;
+  /** Uid whose login was just captured; empty while pending. */
+  uid: string;
+  /** True when that uid was already in the pool before this login (re-login). */
+  existed: boolean;
 };
 
 export const traeCloudAccounts = (refresh = false) =>
@@ -454,6 +460,36 @@ export const traeCloudPollAdd = () =>
   call<TraeAddPoll>("trae_cloud_poll_add");
 export const traeCloudCancelAdd = () =>
   call<void>("trae_cloud_cancel_add");
+
+/** One Trae OAuth login attempt started by A3 (registers a pool device). */
+export type TraeOAuthBegin = {
+  attemptId: string;
+  /** Authorization URL opened in the system browser. */
+  url: string;
+  /** Pool device row id whose identity is registered at login. */
+  deviceId: string;
+  deviceName: string;
+  /** The 16-digit device value sent as `x-device-id` / `DeviceInfo.DeviceID`. */
+  deviceValue: string;
+};
+
+export type TraeOAuthPoll = {
+  status: "waiting" | "added";
+  accounts: TraeCloudAccounts | null;
+  uid: string;
+  nickname: string;
+  deviceName: string;
+  /** Whether the uid was already in the pool before this login. */
+  existed: boolean;
+  activeChanged: boolean;
+};
+
+export const traeCloudOAuthBegin = (device?: string) =>
+  call<TraeOAuthBegin>("trae_cloud_oauth_begin", { device: device ?? null });
+export const traeCloudOAuthPoll = (attemptId: string) =>
+  call<TraeOAuthPoll>("trae_cloud_oauth_poll", { attemptId });
+export const traeCloudOAuthCancel = (attemptId: string) =>
+  call<void>("trae_cloud_oauth_cancel", { attemptId });
 export const traeCloudSwitch = (uid: string) =>
   call<TraeCloudAccounts>("trae_cloud_switch", { uid });
 export type TraeCloudRenewResult = {

@@ -56,9 +56,80 @@ pub struct AppState {
     devices: virtual_device::VirtualDeviceManager,
     /// Serializes multi-account Trae check-in runs.
     trae_checkin_lock: Mutex<()>,
+    /// A3's own Trae CN OAuth login loop (registers a virtual device at login).
+    trae_login: Arc<relay::oauth_login::LoginService>,
 }
 
 const TRAE_CLOUD_USAGE_TTL: Duration = Duration::from_secs(300);
+
+/// Resolves the device identity bound to a Trae account for model requests.
+///
+/// The identity is the virtual-device pool device held by the account: its
+/// 16-digit `device_id` and profile (`brand`, `device_type`, `os_version`)
+/// plus the machine id the account was logged in under. For an account
+/// created by A3's own OAuth login (`relay::oauth_login`) the binding stored
+/// on the credential (`LoginDevice`) wins — it carries the exact machine id,
+/// device model, cpu and os version registered at login. Accounts without a
+/// pool binding fall back to `None`, which keeps the host identity from the
+/// gateway config.
+struct PoolDeviceResolver {
+    devices: virtual_device::VirtualDeviceManager,
+    store: Arc<CredentialStore>,
+    /// Host machine id (the gateway config's value), used for pool devices
+    /// that were not registered through A3's OAuth login.
+    machine_id: String,
+}
+
+impl relay::gateway::DeviceResolver for PoolDeviceResolver {
+    fn identity_for<'a>(
+        &'a self,
+        uid: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<relay::gateway::DeviceIdentity>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let uid = uid.trim();
+            if uid.is_empty() {
+                return None;
+            }
+            // 1. The identity registered at A3's OAuth login, when present.
+            if let Some(credential) = self.store.cloud_credential_for(uid).await {
+                if let Some(device) = credential.device.as_ref() {
+                    return Some(relay::gateway::DeviceIdentity {
+                        device_id: device.device_id.clone(),
+                        machine_id: device.machine_id.clone(),
+                        brand: if device.device_model.is_empty() {
+                            "83DG".to_string()
+                        } else {
+                            device.device_model.clone()
+                        },
+                        cpu: if device.device_cpu.is_empty() {
+                            relay::gateway::DeviceIdentity::cpu_for(&device.device_type)
+                        } else {
+                            device.device_cpu.clone()
+                        },
+                        device_type: device.device_type.clone(),
+                        os_version: device.os_version.clone(),
+                    });
+                }
+            }
+            // 2. Otherwise the pool device the account holds.
+            let device = self.devices.held_by(uid).await?;
+            Some(relay::gateway::DeviceIdentity {
+                device_id: device.device_id.clone(),
+                machine_id: self.machine_id.clone(),
+                brand: if device.profile.brand.is_empty() {
+                    "83DG".to_string()
+                } else {
+                    device.profile.brand.clone()
+                },
+                cpu: relay::gateway::DeviceIdentity::cpu_for(&device.profile.device_type),
+                device_type: device.profile.device_type.clone(),
+                os_version: device.profile.os_version.clone(),
+            })
+        })
+    }
+}
 
 #[derive(Clone, Debug)]
 struct CachedTraeUsage {
@@ -539,6 +610,185 @@ async fn trae_cloud_cancel_add(state: State<'_, AppState>) -> Result<(), String>
     Ok(())
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TraeOAuthBegin {
+    attempt_id: String,
+    /// Authorization URL to open in the system browser.
+    url: String,
+    /// Pool device whose identity is registered at login.
+    device_id: String,
+    device_name: String,
+    device_value: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TraeOAuthPoll {
+    /// `waiting` | `added`.
+    status: String,
+    accounts: Option<relay::auth::TraeCloudAccountsView>,
+    uid: String,
+    nickname: String,
+    device_name: String,
+    existed: bool,
+    active_changed: bool,
+}
+
+/// Resolve the pool device an OAuth login should register: the named device
+/// when given, otherwise the first free active device (preferring the
+/// 「本机设备」 host row), otherwise a freshly created one.
+async fn oauth_login_device(
+    devices: &virtual_device::VirtualDeviceManager,
+    requested: Option<&str>,
+) -> Result<virtual_device::VirtualDevice, String> {
+    use virtual_device::STATE_ACTIVE;
+    if let Some(reference) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        let device = devices
+            .resolve(reference)
+            .await
+            .ok_or_else(|| "找不到指定的虚拟设备。".to_string())?;
+        if device.state == "archived" {
+            return Err(format!(
+                "设备「{}」已归档，请先恢复或选择其他空闲设备。",
+                device.name
+            ));
+        }
+        // The account that will log in is not known yet, so a device already
+        // held by some account cannot be registered to a new login: the
+        // server would bind the new account to it while this pool still keeps
+        // it for the old one, and the post-login bind would fail. Refuse up
+        // front instead of leaving a logged-in account without a device.
+        if let Some(owner) = device.bound_uid.as_deref().filter(|uid| !uid.is_empty()) {
+            let owner_name = devices
+                .list()
+                .await
+                .iter()
+                .find(|d| d.id == device.id)
+                .and_then(|d| d.bound_uid.clone())
+                .map(|uid| format!("账号 {uid}"))
+                .unwrap_or_else(|| format!("账号 {owner}"));
+            return Err(format!(
+                "设备「{}」已绑定给{}，不能再用于新的登录。请选择一台空闲设备，或先在「虚拟设备」页归档/释放该设备后再试。",
+                device.name, owner_name
+            ));
+        }
+        return Ok(device);
+    }
+    let list = devices.list().await;
+    if let Some(free) = list
+        .iter()
+        .find(|d| d.state == STATE_ACTIVE && d.bound_uid.is_none())
+    {
+        return Ok(free.clone());
+    }
+    devices.create_unbound_with(None, None).await
+}
+
+/// Start a Trae CN OAuth login (official client loop) that registers the
+/// chosen virtual device with the service, and open the authorization page
+/// in the system browser.
+#[tauri::command]
+async fn trae_cloud_oauth_begin(
+    state: State<'_, AppState>,
+    device: Option<String>,
+) -> Result<TraeOAuthBegin, String> {
+    let chosen = oauth_login_device(&state.devices, device.as_deref()).await?;
+    let identity = relay::oauth_login::LoginIdentity::for_profile(
+        &chosen.device_id,
+        &chosen.profile.device_type,
+        &chosen.profile.os_version,
+        &chosen.name,
+    );
+    let (url, attempt_id) = state.trae_login.begin(identity).await?;
+    if let Err(error) = open::that_detached(&url) {
+        state.trae_login.cancel(&attempt_id).await;
+        return Err(format!("无法打开浏览器：{error}"));
+    }
+    Ok(TraeOAuthBegin {
+        attempt_id,
+        url,
+        device_id: chosen.id.clone(),
+        device_name: chosen.name.clone(),
+        device_value: chosen.device_id.clone(),
+    })
+}
+
+/// Wait briefly for the OAuth callback. While the user has not finished,
+/// `status` stays `waiting`. Once the authorization code has been exchanged,
+/// the account is saved with its device binding and the pool device is bound
+/// to it.
+#[tauri::command]
+async fn trae_cloud_oauth_poll(
+    state: State<'_, AppState>,
+    attempt_id: String,
+) -> Result<TraeOAuthPoll, String> {
+    let Some(result) = state
+        .trae_login
+        .poll(&attempt_id, std::time::Duration::from_millis(600))
+        .await?
+    else {
+        return Ok(TraeOAuthPoll {
+            status: "waiting".into(),
+            accounts: None,
+            uid: String::new(),
+            nickname: String::new(),
+            device_name: String::new(),
+            existed: false,
+            active_changed: false,
+        });
+    };
+    let uid = result.credential.user_id.clone();
+    let before = state.store.cloud_accounts().await;
+    let existed = before.accounts.iter().any(|account| account.uid == uid);
+    let previous_active = before.active_uid.clone();
+    let credential = result.stored_credential();
+    let login = result.snapshot();
+    let device_name = state.devices.bind_and_save(&result.identity.device_id, &uid, true, async {
+        state.store.register_oauth_account(credential, Some(login))
+            .await.map(|_| ()).map_err(|e| e.to_string())
+    }).await?.name;
+    relay::log::write(&format!(
+        "trae oauth login ok uid={} device={} existed={existed}",
+        uid,
+        device_name
+    ));
+    let view = state.store.cloud_accounts().await;
+    let nickname = view
+        .accounts
+        .iter()
+        .find(|account| account.uid == uid)
+        .map(|account| account.nickname.clone())
+        .unwrap_or_default();
+    let active_changed = view.active_uid != previous_active;
+    if active_changed {
+        state
+            .config
+            .update(|cfg| {
+                if let Some(provider) = cfg.providers.iter_mut().find(|p| p.id == "trae") {
+                    provider.enabled = true;
+                    provider.last_checkin_at = None;
+                }
+            })
+            .await?;
+    }
+    Ok(TraeOAuthPoll {
+        status: "added".into(),
+        accounts: Some(view),
+        uid,
+        nickname,
+        device_name,
+        existed,
+        active_changed,
+    })
+}
+
+#[tauri::command]
+async fn trae_cloud_oauth_cancel(state: State<'_, AppState>, attempt_id: String) -> Result<(), String> {
+    state.trae_login.cancel(&attempt_id).await;
+    Ok(())
+}
+
 #[tauri::command]
 async fn trae_cloud_switch(
     state: State<'_, AppState>,
@@ -573,11 +823,21 @@ async fn trae_cloud_remove(
     state: State<'_, AppState>,
     uid: String,
 ) -> Result<relay::auth::TraeCloudAccountsView, String> {
-    state
+    let view = state
         .store
         .remove_cloud_account(&uid)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // A removed account no longer needs its virtual device: release the
+    // binding so the device becomes a free spare again.
+    let released = state.devices.release_for_account(&uid).await;
+    if !released.is_empty() {
+        relay::log::write(&format!(
+            "trae cloud account removed uid={uid}; released device(s): {}",
+            released.join(", ")
+        ));
+    }
+    Ok(view)
 }
 
 #[tauri::command]
@@ -1546,6 +1806,38 @@ pub fn run() {
                 tauri::async_runtime::block_on(workbuddy.cloud_auto_checkin_enabled());
             let checkin = checkin::CheckinManager::load(&config_dir, legacy_auto);
             let devices = virtual_device::VirtualDeviceManager::load(&config_dir);
+            // Devices bound to Trae accounts that no longer exist (removed in
+            // an earlier version or while the app was closed) are released at
+            // startup so they become free spares again.
+            {
+                let view = tauri::async_runtime::block_on(store.cloud_accounts());
+                let known: std::collections::HashSet<&str> =
+                    view.accounts.iter().map(|a| a.uid.as_str()).collect();
+                let stale: Vec<String> = tauri::async_runtime::block_on(devices.list())
+                    .into_iter()
+                    .filter(|d| d.state != "archived")
+                    .filter_map(|d| d.bound_uid.clone())
+                    .filter(|uid| !uid.is_empty() && !known.contains(uid.as_str()))
+                    .collect();
+                for uid in stale {
+                    let released = tauri::async_runtime::block_on(devices.release_for_account(&uid));
+                    if !released.is_empty() {
+                        relay::log::write(&format!(
+                            "startup released device(s) bound to removed Trae account {uid}: {}",
+                            released.join(", ")
+                        ));
+                    }
+                }
+            }
+            // Model requests (native v5, tool continuations, image upload,
+            // raw chat, catalog, usage) present the device bound to the
+            // account: virtual device identity instead of the host's.
+            let machine_id = gateway.config.machine_id.clone();
+            gateway.set_device_resolver(Arc::new(PoolDeviceResolver {
+                devices: devices.clone_handle(),
+                store: store.clone(),
+                machine_id,
+            }));
             app.manage(AppState {
                 config,
                 activity: relay::activity::Activity::with_dir(&config_dir),
@@ -1561,6 +1853,7 @@ pub fn run() {
                 workbuddy_resume_error: Mutex::new(None),
                 devices,
                 trae_checkin_lock: Mutex::new(()),
+                trae_login: Arc::new(relay::oauth_login::LoginService::default()),
             });
             // Dedicated scheduler: startup detection plus a tick aligned to
             // every local midnight (and 60-second fallback for sleep/clock jumps).
@@ -1663,6 +1956,7 @@ pub fn run() {
             trae_checkin::virtual_devices_enable,
             trae_checkin::virtual_devices_archive,
             trae_checkin::virtual_devices_restore,
+            trae_checkin::virtual_devices_delete,
             trae_checkin::virtual_devices_assign_all,
             trae_checkin::virtual_devices_events,
             trae_checkin::trae_checkin_run,
@@ -1688,6 +1982,9 @@ pub fn run() {
             trae_cloud_prepare_add,
             trae_cloud_poll_add,
             trae_cloud_cancel_add,
+            trae_cloud_oauth_begin,
+            trae_cloud_oauth_poll,
+            trae_cloud_oauth_cancel,
             trae_cloud_switch,
             trae_cloud_renew,
             trae_cloud_remove,
@@ -1781,5 +2078,59 @@ mod checkin_tests {
             trae_checkin_error(&serde_json::json!({"code": 9074})),
             Some("签到未成功，请稍后再试。".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod oauth_login_device_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn occupied_devices_are_refused_before_login_and_free_ones_accepted() {
+        let dir = std::env::temp_dir().join(format!("a3-oauth-device-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let devices = virtual_device::VirtualDeviceManager::load(&dir);
+        // 本机设备 (host row) is bound to uid-old.
+        let host = devices.ensure_bound("uid-old").await.unwrap();
+        // A free active spare.
+        let spare = devices.create_unbound_with(None, Some("空闲一号")).await.unwrap();
+        // An archived device.
+        let archived = devices.create_unbound_with(None, Some("旧的")).await.unwrap();
+        devices.archive(&archived.id, "测试").await.unwrap();
+
+        let conflict = devices.bind_and_save(&spare.device_id, "uid-old", true, async {
+            panic!("conflicting login must not replace credentials")
+        }).await.unwrap_err();
+        assert!(conflict.contains("已绑定"));
+        let failed = devices.bind_and_save(&spare.device_id, "uid-new", true, async {
+            Err("save failed".into())
+        }).await.unwrap_err();
+        assert_eq!(failed, "save failed");
+        assert!(virtual_device::VirtualDeviceManager::load(&dir)
+            .resolve(&spare.id).await.unwrap().bound_uid.is_none());
+
+        // Selecting an occupied device is refused up front, naming the holder.
+        let error = oauth_login_device(&devices, Some(&host.id)).await.unwrap_err();
+        assert!(error.contains("已绑定"), "{error}");
+        assert!(error.contains("uid-old"), "{error}");
+        assert!(error.contains(&host.name), "{error}");
+        // Disabled devices (held) and archived devices are refused too.
+        devices.disable_for_account("uid-old", "暂时").await.unwrap();
+        assert!(oauth_login_device(&devices, Some(&host.id)).await.is_err());
+        let error = oauth_login_device(&devices, Some(&archived.id)).await.unwrap_err();
+        assert!(error.contains("已归档"), "{error}");
+        // A free device is accepted.
+        let chosen = oauth_login_device(&devices, Some(&spare.id)).await.unwrap();
+        assert_eq!(chosen.id, spare.id);
+        // With no explicit choice the free device is picked, never the bound one.
+        let chosen = oauth_login_device(&devices, None).await.unwrap();
+        assert_eq!(chosen.id, spare.id);
+        assert!(chosen.bound_uid.is_none());
+        // With no free device at all a fresh one is created.
+        devices.bind(&spare.id, "uid-second").await.unwrap();
+        let chosen = oauth_login_device(&devices, None).await.unwrap();
+        assert!(chosen.bound_uid.is_none());
+        assert_ne!(chosen.id, spare.id);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

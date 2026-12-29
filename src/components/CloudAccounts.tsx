@@ -40,7 +40,7 @@ import { quotaSortValue } from "../quota";
 import { ProviderMark } from "./icons";
 import { ProviderTabs, useStoredTab } from "./ProviderTabs";
 import { QuotaMeter } from "./QuotaMeter";
-import { DeviceInfoDialog, NewDeviceDialog } from "./DeviceDialogs";
+import { DeviceInfoDialog, NewDeviceDialog, TraeLoginMethodDialog, TraeVdevLoginDialog } from "./DeviceDialogs";
 import { PlatformGlyph, platformLabel } from "./PlatformGlyph";
 
 import { useAccountSwitches } from "./ProviderActivity";
@@ -301,6 +301,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
   const [traeUsageLoading, setTraeUsageLoading] = useState(true);
   const [traeBusy, setTraeBusy] = useState<string | null>(null);
   const [traeError, setTraeError] = useState<string | null>(null);
+  const [traeNotice, setTraeNotice] = useState<string | null>(null);
   const [traeRenews, setTraeRenews] = useState<Record<string, TraeCloudRenewResult>>({});
   const [traeEditingUid, setTraeEditingUid] = useState<string | null>(null);
   const [traeDraftName, setTraeDraftName] = useState("");
@@ -309,6 +310,10 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
   const [pool, setPool] = useState<DevicesOverview | null>(null);
   /** Account waiting for its first virtual device (e.g. just added). */
   const [assignFor, setAssignFor] = useState<TraeCloudAccount | null>(null);
+  /** Virtual-device OAuth login dialog (registers a pool device at login). */
+  const [oauthLogin, setOauthLogin] = useState(false);
+  /** Login-method chooser shown when adding a Trae account. */
+  const [loginMethod, setLoginMethod] = useState(false);
   /** Device whose info dialog is open. */
   const [infoId, setInfoId] = useState<string | null>(null);
   const traeAddRun = useRef(0);
@@ -509,8 +514,11 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
   };
 
   const removeAccount = async (account: WorkBuddyCloudAccount) => {
-    if (!inTauri() || busy !== null || account.active) return;
-    if (!window.confirm(`确定删除账号「${account.nickname}」吗？将移除本机保存的该账号凭据。`)) {
+    if (!inTauri() || busy !== null) return;
+    const hint = account.active
+      ? `确定删除当前正在使用的账号「${account.nickname}」吗？将移除本机保存的该账号凭据；如果还有其它已保存账号，会自动切换到下一个。`
+      : `确定删除账号「${account.nickname}」吗？将移除本机保存的该账号凭据。`;
+    if (!window.confirm(hint)) {
       return;
     }
     setBusy(`remove:${account.uid}`);
@@ -584,9 +592,10 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
     }
   };
 
-  const addTraeAccount = async () => {
+  const addTraeAccount = async (skipConfirm = false) => {
     if (!inTauri() || traeBusy !== null || busy !== null) return;
     if (
+      !skipConfirm &&
       !window.confirm(
         "添加账号前需要先完全退出 Trae CN 客户端（包括托盘和后台进程）。\n\n" +
           "A3Switch 会备份 Trae 登录文件，清除本机 Trae 的登录状态并打开 Trae CN。" +
@@ -621,19 +630,28 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
           setTraeData(poll.accounts);
           setTraeAddBackup(null);
           void loadTraeUsages(true);
-          const added = poll.accounts.accounts.find(
-            (account) => !(traeData?.accounts.some((old) => old.uid === account.uid)),
-          );
-          if (added) {
+          // Whether this login captured an account that is new to the pool is
+          // decided by the backend (`poll.existed`), not by diffing against a
+          // possibly stale `traeData` closure. Re-logging an expired account
+          // only refreshes its credential and keeps its device binding, so it
+          // must never be offered a fresh device.
+          const captured = poll.accounts.accounts.find((account) => account.uid === poll.uid);
+          if (!poll.existed && captured) {
             // Load the fresh pool first so the assignment dialog offers the
-            // real list of spare devices (or falls straight into "new").
+            // real list of spare devices (or falls straight into "new"), and
+            // only prompt when the account really holds no device.
+            let latest: DevicesOverview | null = null;
             try {
-              const latest = await virtualDevicesOverview();
+              latest = await virtualDevicesOverview();
               if (alive.current) setPool(latest);
             } catch {
               // The dialog still works with an empty list: it offers "new".
             }
-            if (alive.current) setAssignFor(added);
+            if (!alive.current) return;
+            const alreadyHeld = latest
+              ? !latest.unbound.some((brief) => brief.uid === captured.uid)
+              : false;
+            if (!alreadyHeld) setAssignFor(captured);
           }
           if (poll.activeChanged) await onTraeChanged();
           return;
@@ -700,8 +718,11 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
   };
 
   const removeTrae = async (account: TraeCloudAccount) => {
-    if (!inTauri() || traeBusy !== null || account.active) return;
-    if (!window.confirm(`确定删除账号「${account.nickname}」吗？将移除本机保存的该账号凭据。`)) {
+    if (!inTauri() || traeBusy !== null) return;
+    const hint = account.active
+      ? `确定删除当前正在使用的账号「${account.nickname}」吗？将移除本机保存的该账号凭据；如果还有其它已保存账号，会自动切换到下一个。`
+      : `确定删除账号「${account.nickname}」吗？将移除本机保存的该账号凭据。`;
+    if (!window.confirm(hint)) {
       return;
     }
     setTraeBusy(`remove:${account.uid}`);
@@ -710,6 +731,10 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
       const next = await traeCloudRemove(account.uid);
       if (alive.current) setTraeData(next);
       void loadTraeUsages();
+      // Removing an account releases its virtual device binding; refresh the
+      // pool so the device shows up as a free spare right away.
+      void loadPool();
+      void onTraeChanged();
     } catch (cause) {
       if (alive.current) setTraeError(reason(cause));
     } finally {
@@ -968,8 +993,8 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
                   <button
                     type="button"
                     className="button button-quiet"
-                    disabled={busy !== null || account.active}
-                    title={account.active ? "当前使用的账号不能删除，请先切换到其他账号" : undefined}
+                    disabled={busy !== null}
+                    title={account.active ? "当前正在使用的账号也可以移除；若还有其它账号会自动切换" : undefined}
                     onClick={() => void removeAccount(account)}
                   >
                     {busy === `remove:${account.uid}` ? "删除中…" : "删除"}
@@ -1005,9 +1030,12 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
             <button
               type="button"
               className="button button-primary"
-              title="备份并清空 Trae 登录状态后在 Trae 中登录新账号；已保存的账号不会失效，当前使用账号不变"
+              title="选择登录方式后添加 Trae 账号：虚拟设备登录（浏览器 OAuth，登记一台空闲虚拟设备）或 Trae 客户端登录（本机真实设备）"
               disabled={!inTauri() || traeLoading || traeBusy !== null || busy !== null}
-              onClick={() => void addTraeAccount()}
+              onClick={() => {
+                void loadPool();
+                setLoginMethod(true);
+              }}
             >
               {traeBusy === "add-prepare"
                 ? "准备中…"
@@ -1029,6 +1057,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
 
         {traePool.controls}
         {traeError && <p className="cloud-error" role="alert">{traeError}</p>}
+        {traeNotice && <p className="cloud-add-hint" role="status">{traeNotice}</p>}
         {traeBusy === "add-wait" && traeAddBackup && (
           <p className="cloud-add-hint" role="status">
             <span>请在已打开的 Trae CN 中登录要添加的账号，登录成功后会自动加入账号池，当前使用账号不会改变。</span>
@@ -1184,8 +1213,8 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
                     <button
                       type="button"
                       className="button button-quiet"
-                      disabled={traeBusy !== null || busy !== null || account.active}
-                      title={account.active ? "当前使用的账号不能删除，请先切换到其他账号" : undefined}
+                      disabled={traeBusy !== null || busy !== null}
+                      title={account.active ? "当前正在使用的账号也可以移除；若还有其它账号会自动切换" : undefined}
                       onClick={() => void removeTrae(account)}
                     >
                       {traeBusy === `remove:${account.uid}` ? "删除中…" : "删除"}
@@ -1207,6 +1236,41 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
           onDone={(next) => {
             setPool(next);
             setAssignFor(null);
+          }}
+        />
+      )}
+      {loginMethod && (
+        <TraeLoginMethodDialog
+          onClose={() => setLoginMethod(false)}
+          onVirtualDevice={() => {
+            setLoginMethod(false);
+            void loadPool();
+            setOauthLogin(true);
+          }}
+          onTraeClient={() => {
+            setLoginMethod(false);
+            void addTraeAccount(true);
+          }}
+        />
+      )}
+      {oauthLogin && (
+        <TraeVdevLoginDialog
+          devices={pool?.devices ?? []}
+          onClose={() => setOauthLogin(false)}
+          onDone={(next, deviceName, existed, name) => {
+            setOauthLogin(false);
+            if (alive.current) setTraeData(next);
+            void loadTraeUsages(true);
+            void loadPool();
+            void onTraeChanged();
+            setTraeNotice(
+              existed
+                ? `已用设备「${deviceName}」重新登录已有账号，登录态与设备绑定已更新。`
+                : `已用设备「${deviceName}」登录并加入账号池：${name}`,
+            );
+            window.setTimeout(() => {
+              if (alive.current) setTraeNotice(null);
+            }, 8000);
           }}
         />
       )}

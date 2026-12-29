@@ -11,13 +11,10 @@ use tokio::sync::Mutex;
 
 pub const PROVIDERS: [&str; 3] = ["workbuddy", "trae", "doubao"];
 
-/// Doubao's daily check-in is temporarily unsupported: the official desktop
-/// client's activity endpoint rejects claims with a server-side system error
-/// (710010702), and the updated client locks its cookie database while
-/// running. The provider stays listed but is never attempted, and its stored
-/// state always reports this locked status.
-pub const DOUBAO_UNSUPPORTED: &str = "当前暂不支持签到";
-pub const DOUBAO_UNSUPPORTED_NOTE: &str = "官方活动签到暂不可用，已暂停该渠道";
+/// Placeholder result recorded by builds that kept Doubao locked out of
+/// check-in. Stored records carrying it are discarded on load so the channel
+/// starts from a clean state once it is available again.
+const LEGACY_DOUBAO_LOCK_MESSAGE: &str = "当前暂不支持签到";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -127,21 +124,36 @@ impl CheckinManager {
             .ok()
             .and_then(|bytes| serde_json::from_slice::<CheckinData>(&bytes).ok())
             .unwrap_or_default();
+        let mut dirty = false;
         if !existed {
             data.auto.workbuddy = legacy_workbuddy_auto;
+            data.auto.doubao = true;
             data.version = 2;
-            let _ = save_data(&path, &data);
+            dirty = true;
         } else if data.version < 2 {
+            // Doubao's check-in reads the local desktop session and submits at
+            // most one claim per run, so enable its daily auto check-in for
+            // existing installs too.
+            data.auto.doubao = true;
             data.version = 2;
-            let _ = save_data(&path, &data);
-        }
-        // Doubao check-in is locked; make sure no stored preference keeps its
-        // automatic run enabled across restarts.
-        if data.auto.doubao {
-            data.auto.doubao = false;
-            let _ = save_data(&path, &data);
+            dirty = true;
         }
         data.version = data.version.max(2);
+        if data
+            .last
+            .get("doubao")
+            .is_some_and(|run| run.message == LEGACY_DOUBAO_LOCK_MESSAGE)
+        {
+            // Locked builds recorded a placeholder result and forced the stored
+            // preference off. Drop both so the channel returns to its normal
+            // default state.
+            data.last.remove("doubao");
+            data.auto.doubao = true;
+            dirty = true;
+        }
+        if dirty {
+            let _ = save_data(&path, &data);
+        }
         Self {
             path,
             data: Mutex::new(data),
@@ -159,9 +171,6 @@ impl CheckinManager {
     }
 
     async fn set_auto(&self, provider: &str, enabled: bool) -> Result<(), String> {
-        if provider == "doubao" && enabled {
-            return Err("豆包签到当前暂不支持。".into());
-        }
         let mut data = self.data.lock().await;
         if !data.auto.set(provider, enabled) {
             return Err("未知的签到供应商。".into());
@@ -289,37 +298,15 @@ impl CheckinManager {
             ("doubao", "豆包"),
         ] {
             let (connected, account_count, note) = connection_state(state, id).await;
-            let locked = id == "doubao";
             providers.push(CheckinProviderView {
                 id,
                 name,
                 connected,
                 account_count,
                 connection_note: note,
-                // A locked provider is never auto-enabled and never reported
-                // as attempted, whatever older state files contain.
-                auto: if locked { false } else { auto.get(id) },
-                attempted_today: !locked && attempted.get(id).is_some_and(|date| date == &today),
-                last: if locked {
-                    Some(CheckinLastRun {
-                        date: today.clone(),
-                        updated_at: Local::now().to_rfc3339(),
-                        status: "unavailable".into(),
-                        message: DOUBAO_UNSUPPORTED.into(),
-                        reward: None,
-                        streak: None,
-                        accounts: vec![CheckinAccountRow {
-                            uid: "doubao-local".into(),
-                            nickname: "豆包桌面端".into(),
-                            status: "unavailable".into(),
-                            reward: None,
-                            streak: None,
-                            message: DOUBAO_UNSUPPORTED.into(),
-                        }],
-                    })
-                } else {
-                    last.get(id).cloned()
-                },
+                auto: auto.get(id),
+                attempted_today: attempted.get(id).is_some_and(|date| date == &today),
+                last: last.get(id).cloned(),
             });
         }
         CheckinOverview {
@@ -332,12 +319,11 @@ impl CheckinManager {
     pub async fn run_all(&self, state: &AppState) -> Result<CheckinOverview, String> {
         let _guard = self.run_lock.lock().await;
         let today = Local::now().format("%Y-%m-%d").to_string();
-        // Doubao is locked out of the run: its provider entry is recorded as
-        // unsupported without touching the network or the local cookie store.
-        let (wb, trae) = tokio::join!(run_workbuddy(state), run_trae(state));
+        let (wb, trae, doubao) =
+            tokio::join!(run_workbuddy(state), run_trae(state), run_doubao());
         self.record("workbuddy", wb, &today).await?;
         self.record("trae", trae, &today).await?;
-        self.record("doubao", run_doubao(), &today).await?;
+        self.record("doubao", doubao, &today).await?;
         Ok(self.overview(state).await)
     }
 
@@ -369,7 +355,7 @@ impl CheckinManager {
             let run = match provider {
                 "workbuddy" => run_workbuddy(state).await,
                 "trae" => run_trae(state).await,
-                "doubao" => continue,
+                "doubao" => run_doubao().await,
                 _ => continue,
             };
             let summary = format!("{} {}", run.status, run.message);
@@ -496,8 +482,10 @@ async fn connection_state(state: &AppState, provider: &str) -> (bool, usize, Str
             (connected, count, note)
         }
         "doubao" => {
-            // Doubao check-in is locked: no local session probe, no request.
-            (false, 0, DOUBAO_UNSUPPORTED_NOTE.to_string())
+            let status = tokio::task::spawn_blocking(doubao_checkin::local_status)
+                .await
+                .unwrap_or_default();
+            (status.connected, usize::from(status.connected), status.note)
         }
         _ => (false, 0, "未知供应商".into()),
     }
@@ -761,25 +749,55 @@ async fn run_trae(state: &AppState) -> ProviderRun {
     }
 }
 
-fn run_doubao() -> ProviderRun {
-    // Doubao check-in is locked: this never performs a network request or
-    // reads the cookie store. It only reports the unsupported state, and
-    // nothing is marked as attempted so no scheduler or startup path retries.
+const DOUBAO_TIMEOUT: Duration = Duration::from_secs(120);
+const DOUBAO_TIMEOUT_MESSAGE: &str = "豆包签到超时，请先到官方页面核对，勿重复提交。";
+
+fn doubao_run(status: &str, message: &str, reward: Option<i64>, streak: Option<i64>) -> ProviderRun {
     ProviderRun {
-        status: "unavailable".into(),
-        message: DOUBAO_UNSUPPORTED.into(),
-        reward: None,
-        streak: None,
+        status: status.to_string(),
+        message: message.to_string(),
+        reward,
+        streak,
         accounts: vec![CheckinAccountRow {
             uid: "doubao-local".into(),
             nickname: "豆包桌面端".into(),
-            status: "unavailable".into(),
-            reward: None,
-            streak: None,
-            message: DOUBAO_UNSUPPORTED.into(),
+            status: status.to_string(),
+            reward,
+            streak,
+            message: message.to_string(),
         }],
-        attempted: false,
+        // The run inspected the local desktop session / contacted Doubao, so
+        // periodic ticks must not repeat it every minute today; a fresh app
+        // launch still retries an unfinished or failed state through the
+        // startup check.
+        attempted: true,
     }
+}
+
+fn doubao_provider_run(result: Result<doubao_checkin::Outcome, String>) -> ProviderRun {
+    match result {
+        Ok(outcome) => doubao_run(
+            &outcome.status,
+            &outcome.message,
+            outcome.reward,
+            outcome.streak,
+        ),
+        Err(error) => doubao_run("error", &error, None, None),
+    }
+}
+
+async fn run_doubao_with<F>(future: F, timeout: Duration) -> ProviderRun
+where
+    F: std::future::Future<Output = Result<doubao_checkin::Outcome, String>>,
+{
+    match tokio::time::timeout(timeout, future).await {
+        Ok(result) => doubao_provider_run(result),
+        Err(_) => doubao_run("error", DOUBAO_TIMEOUT_MESSAGE, None, None),
+    }
+}
+
+async fn run_doubao() -> ProviderRun {
+    run_doubao_with(doubao_checkin::run(), DOUBAO_TIMEOUT).await
 }
 
 #[tauri::command]
@@ -908,37 +926,160 @@ mod tests {
         let reopened = CheckinManager::load(dir.path(), false);
         assert!(reopened.auto_prefs().await.workbuddy);
         assert!(reopened.auto_prefs().await.trae);
-        assert!(!reopened.auto_prefs().await.doubao);
+        assert!(reopened.auto_prefs().await.doubao);
     }
 
     #[tokio::test]
-    async fn doubao_auto_checkin_stays_locked_across_restarts() {
+    async fn existing_v1_state_enables_doubao_auto_once() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("checkin.json");
         let old = serde_json::json!({
             "version": 1,
-            "auto": {"workbuddy": true, "trae": false, "doubao": true}
+            "auto": {"workbuddy": true, "trae": false, "doubao": false}
         });
         std::fs::write(&path, old.to_string()).unwrap();
         let manager = CheckinManager::load(dir.path(), false);
-        assert!(!manager.auto_prefs().await.doubao);
-        assert!(manager.set_auto("doubao", true).await.is_err());
+        assert!(manager.auto_prefs().await.doubao);
         manager.set_auto("doubao", false).await.unwrap();
         let reopened = CheckinManager::load(dir.path(), false);
         assert!(!reopened.auto_prefs().await.doubao);
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["version"], 2);
+    }
+
+    #[tokio::test]
+    async fn doubao_auto_checkin_persists_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = CheckinManager::load(dir.path(), false);
+        manager.set_auto("doubao", true).await.unwrap();
+        let reopened = CheckinManager::load(dir.path(), false);
+        assert!(reopened.auto_prefs().await.doubao);
+        reopened.set_auto("doubao", false).await.unwrap();
+        assert!(!CheckinManager::load(dir.path(), false).auto_prefs().await.doubao);
+    }
+
+    #[tokio::test]
+    async fn legacy_locked_doubao_state_is_cleared_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkin.json");
+        let locked = serde_json::json!({
+            "version": 2,
+            "auto": {"workbuddy": true, "trae": true, "doubao": false},
+            "last": {
+                "workbuddy": {"date": "2026-12-28", "status": "claimed", "message": "领取 1 个"},
+                "doubao": {
+                    "date": "2026-12-28",
+                    "status": "unavailable",
+                    "message": LEGACY_DOUBAO_LOCK_MESSAGE,
+                    "accounts": [{
+                        "uid": "doubao-local",
+                        "nickname": "豆包桌面端",
+                        "status": "unavailable",
+                        "message": LEGACY_DOUBAO_LOCK_MESSAGE
+                    }]
+                }
+            }
+        });
+        std::fs::write(&path, locked.to_string()).unwrap();
+        let manager = CheckinManager::load(dir.path(), false);
+        assert!(manager.auto_prefs().await.doubao);
+        let view = manager.overview_for_test("2026-12-28").await;
+        assert!(!view.last.contains_key("doubao"));
+        assert!(view.last.contains_key("workbuddy"));
+        let reopened = CheckinManager::load(dir.path(), false);
+        assert!(reopened.auto_prefs().await.doubao);
+    }
+
+    #[tokio::test]
+    async fn doubao_run_records_claim_and_marks_attempted() {
+        let run = run_doubao_with(
+            async {
+                Ok(doubao_checkin::Outcome {
+                    status: "claimed".into(),
+                    message: "签到成功".into(),
+                    reward: Some(200),
+                    streak: Some(2),
+                })
+            },
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(run.status, "claimed");
+        assert_eq!(run.message, "签到成功");
+        assert_eq!(run.reward, Some(200));
+        assert_eq!(run.streak, Some(2));
+        assert!(run.attempted);
+        assert_eq!(run.accounts.len(), 1);
+        assert_eq!(run.accounts[0].uid, "doubao-local");
+        assert_eq!(run.accounts[0].nickname, "豆包桌面端");
+        assert_eq!(run.accounts[0].status, "claimed");
+        assert_eq!(run.accounts[0].reward, Some(200));
+        assert_eq!(run.accounts[0].message, "签到成功");
     }
 
     #[test]
-    fn doubao_run_is_locked_without_attempting_anything() {
-        let run = run_doubao();
-        assert_eq!(run.status, "unavailable");
-        assert_eq!(run.message, DOUBAO_UNSUPPORTED);
-        assert!(!run.attempted);
+    fn doubao_run_passes_through_already_and_unavailable() {
+        let already = doubao_provider_run(Ok(doubao_checkin::Outcome {
+            status: "already".into(),
+            message: "今日已签到".into(),
+            reward: None,
+            streak: Some(3),
+        }));
+        assert_eq!(already.status, "already");
+        assert_eq!(already.accounts[0].status, "already");
+        assert!(already.attempted);
+
+        let unavailable = doubao_provider_run(Ok(doubao_checkin::Outcome {
+            status: "unavailable".into(),
+            message: "豆包当前未向该账号提供每日签到活动。".into(),
+            reward: None,
+            streak: None,
+        }));
+        assert_eq!(unavailable.status, "unavailable");
+        assert!(unavailable.attempted);
+        assert_eq!(unavailable.message, "豆包当前未向该账号提供每日签到活动。");
+    }
+
+    #[test]
+    fn doubao_run_reports_failure_as_error() {
+        let run = doubao_provider_run(Err("未检测到豆包桌面端登录".into()));
+        assert_eq!(run.status, "error");
+        assert_eq!(run.message, "未检测到豆包桌面端登录");
+        assert_eq!(run.reward, None);
+        assert_eq!(run.streak, None);
+        assert!(run.attempted);
         assert_eq!(run.accounts.len(), 1);
-        assert_eq!(run.accounts[0].status, "unavailable");
-        assert_eq!(run.accounts[0].message, DOUBAO_UNSUPPORTED);
-        assert_eq!(run.accounts[0].nickname, "豆包桌面端");
-        assert!(DOUBAO_UNSUPPORTED.contains("暂不支持"));
+        assert_eq!(run.accounts[0].status, "error");
+        assert_eq!(run.accounts[0].message, "未检测到豆包桌面端登录");
+    }
+
+    #[tokio::test]
+    async fn doubao_run_times_out_without_retrying() {
+        let run = run_doubao_with(
+            std::future::pending::<Result<doubao_checkin::Outcome, String>>(),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(run.status, "error");
+        assert_eq!(run.message, DOUBAO_TIMEOUT_MESSAGE);
+        assert!(run.attempted);
+        assert_eq!(run.accounts[0].status, "error");
+        assert_eq!(run.accounts[0].message, DOUBAO_TIMEOUT_MESSAGE);
+    }
+
+    #[test]
+    fn doubao_run_has_no_unsupported_state() {
+        let run = doubao_provider_run(Ok(doubao_checkin::Outcome {
+            status: "claimed".into(),
+            message: "签到成功".into(),
+            reward: Some(1),
+            streak: None,
+        }));
+        assert_eq!(run.status, "claimed");
+        assert!(!run.message.contains("暂不支持"));
+        assert!(run.attempted);
+        assert!(!run.accounts[0].message.contains("暂不支持"));
     }
 
     #[tokio::test]
