@@ -1,12 +1,13 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "A3Switch Local",
-  "version": "0.1.22",
+  "version": "0.1.23",
   "identifier": "com.a3switch.desktop.local",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
     "beforeBuildCommand": "npm run build",
+    "beforeBundleCommand": "npm run test:release",
     "frontendDist": "../dist"
   },
   "app": {

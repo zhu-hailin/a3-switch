@@ -2,11 +2,12 @@
   "name": "a3-switch",
   "private": true,
   "license": "MIT",
-  "version": "0.1.22",
+  "version": "0.1.23",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "test:release": "cargo test --locked --manifest-path src-tauri/Cargo.toml --bin a3-switch -- --ignored --exact release_regression::live_providers --nocapture",
     "preview": "vite preview",
     "tauri": "tauri"
   },

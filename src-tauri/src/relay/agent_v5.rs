@@ -1011,33 +1011,34 @@ pub fn build_v5_request_sticky_with_images(
     )
 }
 
-fn deep_merge_args(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
-    for (key, value) in src {
-        match value {
-            Value::String(piece) if !piece.is_empty() => {
-                let current = dst.get(key).and_then(Value::as_str).unwrap_or("");
-                dst.insert(
-                    key.clone(),
-                    Value::String(if !current.is_empty() && !piece.starts_with(current) {
-                        format!("{current}{piece}")
-                    } else {
-                        piece.clone()
-                    }),
-                );
-            }
-            Value::Object(child) => {
-                let mut cur = dst
-                    .get(key)
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                deep_merge_args(&mut cur, child);
-                dst.insert(key.clone(), Value::Object(cur));
-            }
-            other => {
-                dst.insert(key.clone(), other.clone());
+fn merge_arg_delta(dst: &mut Value, delta: &Value) {
+    match (dst, delta) {
+        (Value::Object(current), Value::Object(fields)) => {
+            for (key, value) in fields {
+                merge_arg_delta(current.entry(key).or_insert(Value::Null), value);
             }
         }
+        // Trae sends positional patches such as [{}, {}, {"status":"pending"}].
+        // Earlier items and fields omitted from this delta must survive.
+        (Value::Array(current), Value::Array(items)) => {
+            for (index, value) in items.iter().enumerate() {
+                if let Some(slot) = current.get_mut(index) {
+                    if !value.is_null() {
+                        merge_arg_delta(slot, value);
+                    }
+                } else {
+                    current.push(value.clone());
+                }
+            }
+        }
+        (Value::String(current), Value::String(piece)) => {
+            if piece.starts_with(current.as_str()) {
+                current.clone_from(piece);
+            } else {
+                current.push_str(piece);
+            }
+        }
+        (slot, value) => *slot = value.clone(),
     }
 }
 
@@ -1069,7 +1070,9 @@ pub fn merge_arguments(pieces: &[Value]) -> Map<String, Value> {
             other => other,
         };
         if let Value::Object(obj) = value {
-            deep_merge_args(&mut out, obj);
+            for (key, delta) in obj {
+                merge_arg_delta(out.entry(key).or_insert(Value::Null), delta);
+            }
         }
     }
     out
@@ -1547,6 +1550,11 @@ async fn read_one_round(
     // Native tool calls are materialized only once the turn completes. A
     // declared direct call, or a DeferExecuteTool call unwrapped to a declared
     // client function, is returned; ToolSearch stays internal to the loop.
+    if seen.finish == "tool_calls" && (calls.is_empty() || calls.iter().any(|c| c.name.is_empty())) {
+        return Err(ApiError::upstream(
+            "Trae 返回了 tool_calls，但缺少完整的工具调用。请重试本轮。",
+        ));
+    }
     seen.pending = calls.into_iter().filter(|c| !c.name.is_empty()).collect();
     if seen.pending.iter().any(|c| c.name != "ToolSearch") {
         let mut out = Vec::new();
@@ -2207,6 +2215,38 @@ mod tests {
         ];
         let merged = merge_arguments(&pieces);
         assert_eq!(merged["params"]["path"], "first-and-more");
+    }
+
+    #[tokio::test]
+    async fn v5_plan_array_deltas_keep_all_items_and_fields() {
+        let mut wire = String::new();
+        for delta in [
+            json!({"toolName":"update_plan"}),
+            json!({"params":{"items":[{"content":""}]}}),
+            json!({"params":{"items":[{"content":"alpha","status":"pending"},{}]}}),
+            json!({"params":{"items":[{},{"content":"beta","status":"pending"}]}}),
+            json!({"params":{"items":[{},{},{"content":"gam","status":""}]}}),
+            json!({"params":{"items":[{},{},{"content":"ma","status":"pending"}]}}),
+        ] {
+            let data = json!({"tool_name":"DeferExecuteTool","tool_call_id":"p1",
+                "arguments_delta":delta.to_string()});
+            wire.push_str(&format!("event: tool_call_delta\ndata: {data}\n\n"));
+        }
+        let end = "event: request_completion\ndata: {\"finish_reason\":\"tool_calls\"}\n\n";
+        wire.push_str(end);
+        let declared = declared_tools(&[json!({"type":"function","function":{"name":"update_plan"}})], None);
+        let response = axum::http::Response::new(wire).into();
+        let seen = read_one_round(response, &mut None, &mut None, &json!({}), &mut |_| {}, &declared)
+            .await.unwrap();
+        let args: Value = serde_json::from_str(&seen.calls[0].arguments).unwrap();
+        assert_eq!(args["items"], json!([
+            {"content":"alpha","status":"pending"},
+            {"content":"beta","status":"pending"},
+            {"content":"gamma","status":"pending"}
+        ]));
+        let response = axum::http::Response::new(end).into();
+        assert!(read_one_round(response, &mut None, &mut None, &json!({}), &mut |_| {}, &declared)
+            .await.is_err());
     }
 
     #[test]

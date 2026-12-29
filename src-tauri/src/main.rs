@@ -3,6 +3,8 @@
 
 mod account_pool;
 mod cc_switch;
+#[cfg(test)]
+mod release_regression;
 mod checkin;
 #[allow(dead_code)]
 mod doubao_checkin;

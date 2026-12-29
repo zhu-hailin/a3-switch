@@ -390,12 +390,20 @@ npm run build
 cargo check --manifest-path src-tauri/Cargo.toml --offline
 cargo test --manifest-path src-tauri/Cargo.toml --offline
 
-# 完整打包（产出 exe 与 NSIS 安装包）
+# 完整打包（NSIS 打包前自动进行双供应商真实回归，消耗额度）
 npm run tauri -- build --bundles nsis
 
 # 仅编译本机可执行文件（不生成安装包，产物位于 %CARGO_TARGET_DIR%\release\）
 npx tauri build --no-bundle
 ```
+
+### 发布前真实回归
+
+每次发布都要用候选源码跑一次双供应商回归。使用 Node.js 22.2+，先在 Windows 桌面端登录 Trae 和 WorkBuddy，确认两个账号均有可用额度。执行上面的完整打包命令时，Tauri 会在生成安装包前调用 `npm run test:release`。单独排查也可以直接运行该命令。普通 Rust 单元测试和 `--no-bundle` 本机构建不触发真实回归。
+
+测试在随机回环端口启动本次编译的转接服务，使用临时密钥、合成数据和当前账号。每家正常发送 6 个请求，检查鉴权、模型目录、OpenAI 文本和相同前缀的两次用量、流式双图识别、Anthropic 单图识别、流式工具参数与工具结果续轮。测试只模拟工具回执，不执行模型生成的命令。模型清单和断言在 `scripts/live-providers.mjs`。
+
+功能失败、缓存计数缺失或超出输入范围会终止打包。第二轮上游明确报告缓存读取为 0 时单独输出 WARN，发布时须说明该结果。Trae 轨迹显示的 0% 取自上游结算，不能用积分变化反推缓存 Token。
 
 ### 接口冒烟验证
 

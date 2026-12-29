@@ -286,7 +286,7 @@ function ExtractSection({ title, value }: { title: string; value: string }) {
   );
 }
 
-export function CacheStats({ detail }: { detail: Pick<Interaction, "input" | "cache_read" | "cache_write" | "credit" | "cache_unknown"> }) {
+export function CacheStats({ detail }: { detail: Interaction }) {
   const { input, cache_read: read, cache_write: write } = detail;
   const unknown = detail.cache_unknown === true;
   const reported = (value: number | null | undefined) => (unknown ? "上游未上报" : (value?.toLocaleString("zh-CN") ?? "—"));
@@ -313,6 +313,7 @@ export function CacheStats({ detail }: { detail: Pick<Interaction, "input" | "ca
         <dt>缓存命中率</dt>
         <dd>
           {rate ?? (unknown ? "上游未上报" : "—")}
+          {rate && read === 0 && detail.row.provider === "trae" && "（Trae 上报）"}
           {rate && <progress aria-label="缓存命中率" max={input!} value={read!} />}
         </dd>
       </div>

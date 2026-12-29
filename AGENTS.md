@@ -72,6 +72,8 @@ cargo test --offline --manifest-path src-tauri/Cargo.toml
 
 ## Git 与版本号约定
 
+- 每次发布前必须对待发布源码执行一次双供应商真实回归。完整 Tauri 打包已通过 `beforeBundleCommand` 调用 `npm run test:release`。核对两家文本、缓存、图片和工具续轮结果，失败时先修复，缓存为零的警告单独报告。只用本次验证对应的构建产物发布。
+
 - 本目录是 Git 仓库；**未经用户明确要求不要 `git commit`、`git push` 或发布 Release**。
 - 工作区常有用户未提交的改动，不要回滚、清理或覆盖无关文件。
 - 当前版本以 `src-tauri/tauri.conf.json`、`package.json` 中的 `version` 为准；**发布或写入文档前，版本号必须由 YG 确认，不得自行推断或填写。**
