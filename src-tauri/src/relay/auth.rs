@@ -1226,6 +1226,9 @@ impl CredentialStore {
             TraeCloudAccountsFile::default()
         };
         let mut dirty = false;
+        // Never seed a temporary unit-test vault from the signed-in desktop.
+        // Ignored integration probes link the normal library build.
+        #[cfg(not(test))]
         if cloud.accounts.is_empty() {
             if let Ok(local) = read_local_login() {
                 let uid = credential_uid(&local.credential);
@@ -3730,7 +3733,7 @@ mod tests {
             credential.device = Some(LoginDevice { device_id: uid.into(), ..Default::default() });
             store.register_oauth_account(credential, None).await.unwrap();
             let active = store.inner.lock().await;
-            assert_eq!(active.as_ref().unwrap().token, if uid == "b" { "old" } else { token });
+            assert!(active.as_ref().unwrap().token == if uid == "b" { "old" } else { token });
         }
         let reopened = CredentialStore::with_config_dir(dir.path());
         assert_eq!(reopened.cloud_credential_for("a").await.unwrap().token, "new");
