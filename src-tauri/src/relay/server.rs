@@ -1085,6 +1085,7 @@ async fn collect_stream(
 struct StreamResult {
     /// Settled native commercial record, never guessed from placeholders.
     native_billed: Option<gateway::SettledUsage>,
+    native_stream: Option<Value>,
     text_parts: Vec<String>,
     reasoning_parts: Vec<String>,
     tool_parts: Vec<ToolFragment>,
@@ -1179,87 +1180,73 @@ impl StreamResult {
     }
 
     fn merge_v5_usage(&mut self, usage: &Value) {
-        // Native v5 may send 0 as an unreported placeholder. Only adopt
-        // non-zero cache counters; absence or zero remains unknown, never a
-        // fabricated hit. Prompt/completion totals are real token counts.
-        for key in ["prompt_tokens", "completion_tokens", "total_tokens"] {
-            if let Some(n) = usage.get(key).and_then(Value::as_u64) {
-                self.usage.insert(key.into(), json!(n));
-            }
-        }
-        let read = usage
-            .get("cache_read_input_tokens")
-            .and_then(Value::as_u64)
-            .filter(|n| *n > 0);
-        let write = usage
-            .get("cache_creation_input_tokens")
-            .and_then(Value::as_u64)
-            .filter(|n| *n > 0);
-        if let Some(n) = read {
-            self.usage
-                .entry("prompt_tokens_details".to_string())
-                .or_insert_with(|| json!({}))["cached_tokens"] = json!(n);
-            self.usage
-                .insert("cache_read_input_tokens".into(), json!(n));
-        }
-        if let Some(n) = write {
-            self.usage
-                .insert("cache_creation_input_tokens".into(), json!(n));
-        }
-        let reasoning = usage
-            .get("reasoning_tokens")
-            .and_then(Value::as_u64)
-            .filter(|n| *n > 0);
-        if let Some(n) = reasoning {
-            self.usage
-                .entry("completion_tokens_details".to_string())
-                .or_insert_with(|| json!({}))["reasoning_tokens"] = json!(n);
-        }
-        let cache_zero_known = self
-            .native_billed
-            .as_ref()
-            .is_some_and(|bill| bill.cache_read.is_some());
-        let unknown = usage.get("magpie_cache_unknown").and_then(Value::as_bool) == Some(true)
-            && !cache_zero_known;
-        if unknown {
-            self.usage
-                .insert("magpie_cache_unknown".into(), json!(true));
-        } else {
-            self.usage.remove("magpie_cache_unknown");
-        }
+        self.native_stream = Some(usage.clone());
+        self.refresh_native_usage();
     }
 
-    /// Apply the settled commercial record keyed by native user_message_id.
-    /// Prefer precise `credits_by_source` (for example trae=0.05280) over the
-    /// client's rounded `credits_float`. Token counters are integer.
     fn apply_native_settlement(&mut self, bill: &gateway::SettledUsage) {
         self.native_billed = Some(bill.clone());
-        if let Some(credits) = bill.credits {
-            self.credit = Some(credits);
+        self.credit = bill.credits;
+        self.refresh_native_usage();
+    }
+
+    // Build a projection of the two independent observations. Never feed a
+    // reconciled counter back into the stream sample, even on late settlement.
+    fn refresh_native_usage(&mut self) {
+        let stream = self.native_stream.as_ref();
+        let bill = self.native_billed.as_ref();
+        let count = |k: &str| stream.and_then(|v| v.get(k)).and_then(Value::as_u64);
+        let sin = count("prompt_tokens");
+        let sout = count("completion_tokens");
+        let sr = count("cache_read_input_tokens");
+        let sw = count("cache_creation_input_tokens");
+        let input = bill.and_then(|b| b.input_tokens).or(sin);
+        let output = bill.and_then(|b| b.output_tokens).or(sout);
+        // A stream zero is often a placeholder. A settled explicit zero is
+        // measured. A partial bill may use positive SSE counters only when
+        // the prompt denominator hasn't changed.
+        let fallback = |n: Option<u64>| n.filter(|&v| v > 0 && sin == input);
+        let mut read = bill.and_then(|b| b.cache_read).or_else(|| fallback(sr));
+        let mut write = bill.and_then(|b| b.cache_write).or_else(|| fallback(sw));
+        let fits = |r: Option<u64>, w: Option<u64>| input.map_or(true, |n|
+            r.unwrap_or(0).checked_add(w.unwrap_or(0)).is_some_and(|sum| sum <= n)
+        );
+        if !fits(read, write) {
+            // The missing bucket may have been filled on a different basis.
+            read = bill.and_then(|b| b.cache_read);
+            write = bill.and_then(|b| b.cache_write);
+            if !fits(read, write) {
+                read = None;
+                write = None;
+            }
         }
-        if let Some(cached) = bill.cache_read {
-            let prompt = self
-                .usage
-                .get("prompt_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let write = bill.cache_write.unwrap_or(0);
-            let cached = if prompt > 0 {
-                cached.min(prompt.saturating_sub(write.min(prompt)))
-            } else {
-                cached
-            };
-            self.usage
-                .entry("prompt_tokens_details".to_string())
-                .or_insert_with(|| json!({}))["cached_tokens"] = json!(cached);
-            self.usage
-                .insert("cache_read_input_tokens".into(), json!(cached));
-            self.usage.remove("magpie_cache_unknown");
+        let mut out = Map::new();
+        if let Some(n) = input { out.insert("prompt_tokens".into(), json!(n)); }
+        if let Some(n) = output { out.insert("completion_tokens".into(), json!(n)); }
+        if let (Some(i), Some(o)) = (input, output) {
+            out.insert("total_tokens".into(), json!(i.saturating_add(o)));
         }
-        if let Some(write) = bill.cache_write {
-            self.usage
-                .insert("cache_creation_input_tokens".into(), json!(write));
+        if let Some(n) = count("reasoning_tokens").filter(|&n| n > 0) {
+            out.insert("completion_tokens_details".into(), json!({"reasoning_tokens":n}));
         }
+        if let Some(n) = read {
+            out.insert("prompt_tokens_details".into(), json!({"cached_tokens":n}));
+            out.insert("cache_read_input_tokens".into(), json!(n));
+        }
+        if let Some(n) = write {
+            out.insert("cache_creation_input_tokens".into(), json!(n));
+        }
+        if read.is_none() && write.is_none() && (bill.is_some() || sr.is_some() || sw.is_some()
+            || stream.is_some_and(|v| v["magpie_cache_unknown"] == true)) {
+            out.insert("magpie_cache_unknown".into(), json!(true));
+        }
+        // Only allowlisted counts, never billing/session identifiers or previews.
+        out.insert("trae_usage_sources".into(), json!({
+            "stream":stream.map(|_| json!({"input":sin,"output":sout,"read":sr,"write":sw})),
+            "billing":bill.map(|b| json!({"input":b.input_tokens,"output":b.output_tokens,
+                "read":b.cache_read,"write":b.cache_write}))
+        }));
+        self.usage = out;
     }
 
     /// OpenAI-compatible usage with settled native credits when available.
@@ -1296,6 +1283,9 @@ impl StreamResult {
 
     fn outgoing_anthropic_usage(&self) -> Value {
         let mut usage = self.anthropic_delta_usage();
+        if let Some(sources) = self.usage.get("trae_usage_sources") {
+            usage["trae_usage_sources"] = sources.clone();
+        }
         if let Some(bill) = &self.native_billed {
             if let Some(value) = bill.credits {
                 usage["credit"] = json!(value);
@@ -1465,7 +1455,6 @@ async fn collect_v5(
     let first = (response, receipt, declared);
     let mut saw_output = false;
     let mut saw_reasoning = false;
-    let mut error: Option<ApiError> = None;
     let run = agent_v5::run_v5_stream(
         first,
         |sealed, token, uid, base_url| {
@@ -1489,9 +1478,6 @@ async fn collect_v5(
                 .boxed()
         },
         |ev| {
-            if error.is_some() {
-                return Ok(());
-            }
             let mapped = match ev {
                 agent_v5::V5StreamEvent::Text(t) => {
                     if result.first_text_at.is_none() {
@@ -1500,28 +1486,28 @@ async fn collect_v5(
                     result.first_content_at.get_or_insert_with(Instant::now);
                     saw_output = true;
                     result.text_parts.push(t.clone());
-                    Ok(Some(StreamEvent::Text(t)))
+                    Some(StreamEvent::Text(t))
                 }
                 agent_v5::V5StreamEvent::Reasoning(t) => {
                     result.first_content_at.get_or_insert_with(Instant::now);
                     saw_reasoning = true;
                     result.reasoning_parts.push(t.clone());
-                    Ok(Some(StreamEvent::Reasoning(t)))
+                    Some(StreamEvent::Reasoning(t))
                 }
                 agent_v5::V5StreamEvent::ToolCalls(parts) => {
                     result.first_content_at.get_or_insert_with(Instant::now);
                     result.tool_parts.extend(parts.clone());
-                    Ok(Some(StreamEvent::ToolCalls(parts)))
+                    Some(StreamEvent::ToolCalls(parts))
                 }
-                agent_v5::V5StreamEvent::Queue(queue) => Ok(Some(StreamEvent::Queue(queue))),
+                agent_v5::V5StreamEvent::Queue(queue) => Some(StreamEvent::Queue(queue)),
                 agent_v5::V5StreamEvent::Settlement(Some(billed)) => {
                     result.apply_native_settlement(&billed);
-                    Ok(None)
+                    None
                 }
-                agent_v5::V5StreamEvent::Settlement(None) => Ok(None),
+                agent_v5::V5StreamEvent::Settlement(None) => None,
                 agent_v5::V5StreamEvent::Usage(usage) => {
                     result.merge_v5_usage(&usage);
-                    Ok(None)
+                    None
                 }
                 agent_v5::V5StreamEvent::Done {
                     finish_reason,
@@ -1544,25 +1530,16 @@ async fn collect_v5(
                             "stop".into()
                         };
                     }
-                    Ok(None)
+                    None
                 }
             };
-            match mapped {
-                Ok(Some(event)) => {
-                    if let Err(e) = on_event(event) {
-                        error = Some(e);
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => error = Some(e),
+            if let Some(event) = mapped {
+                on_event(event)?;
             }
             Ok(())
         },
     )
     .await;
-    if let Some(e) = error {
-        return Err(e);
-    }
     let continuation = run?;
     if !saw_output && !saw_reasoning && result.tool_parts.is_empty() {
         return Err(ApiError::upstream(
@@ -1583,21 +1560,17 @@ fn log_trae_route(
 ) {
     match native {
         Some(receipt) => super::log::write(&format!(
-            "{protocol}/trae route=native_v5 request_id={request_id} wire={wire:?} conversation_id={} model={} function={} effort={} stream_cache_fields=optional {}",
-            receipt.continuation.turn["conversation_id"].as_str().unwrap_or("?"),
+            "{protocol}/trae route=native_v5 request_id={request_id} wire={wire:?} conversation_tag={} model={} function={} effort={} history={} {}",
+            short_sha256(receipt.continuation.turn["conversation_id"].as_str().unwrap_or("").as_bytes()),
             receipt.model.config_name, receipt.model.function, receipt.model.level,
-            cache_fingerprint(&receipt.template, &receipt.declared),
+            receipt.history_reason, cache_fingerprint(&receipt.template, &receipt.declared),
         )),
         None => super::log::write(&format!("{protocol}/trae route=raw_chat request_id={request_id} wire={wire:?}")),
     }
 }
 
-/// Hex SHA-256 prefix of the text the model actually sees for this turn.
-///
-/// Cache hits depend on the provider receiving a byte-identical prefix; the
-/// fingerprint makes "the prefix changed between turns" distinguishable from
-/// "the prefix stayed the same but the upstream reported no cache read" in the
-/// relay log, without ever writing prompt text.
+/// Short diagnostic digest of the transmitted bytes. History references
+/// cannot tell us which full prefix the upstream reconstructed.
 fn short_sha256(bytes: &[u8]) -> String {
     use sha2::Digest as _;
     let digest = sha2::Sha256::digest(bytes);
@@ -1605,45 +1578,37 @@ fn short_sha256(bytes: &[u8]) -> String {
 }
 
 fn cache_fingerprint(template: &Value, declared: &[agent_v5::ToolDecl]) -> String {
-    let parts = template["input"]["user_message"]["messages"]
-        .as_array()
-        .map(|list| {
-            list.iter()
-                .map(|part| {
-                    if part["type"] == "text" {
-                        format!("t:{}", part["text_content"].as_str().unwrap_or(""))
-                    } else {
-                        format!("i:{}", part["image_id"].as_str().unwrap_or(""))
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
-    let prompt = template["input"]["user_message"]["messages"][0]["text_content"]
-        .as_str()
-        .unwrap_or("");
-    let prefix_end = prompt
-        .char_indices()
-        .nth(4096)
-        .map(|(i, _)| i)
-        .unwrap_or(prompt.len());
-    let tools = declared
-        .iter()
-        .map(|t| format!("{}:{}:{}", t.name, t.description.len(), t.schema))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let input = &template["input"];
+    let (kind, payload) = if let Some(results) = input.get("tool_results") {
+        ("tool_results", &results["results"])
+    } else if let Some(user) = input.get("user_message") {
+        ("user_message", &user["messages"])
+    } else {
+        ("other", input)
+    };
+    let refs = &template["history_id_list"];
+    let prompt = input["user_message"]["messages"][0]["text_content"].as_str();
+    let prefix = prompt.map(|p| {
+        let end = p.char_indices().nth(4096).map_or(p.len(), |(i, _)| i);
+        short_sha256(&p.as_bytes()[..end])
+    }).unwrap_or_else(|| "unavailable".into());
+    let tools: Vec<_> = declared.iter().map(|t| (&t.name, &t.description, &t.schema)).collect();
+    let bytes = payload.to_string();
     format!(
-        "prompt_sha256={} prompt_bytes={} prompt_prefix4k_sha256={} tools_sha256={} tools_count={}",
-        short_sha256(parts.as_bytes()),
-        prompt.len(),
-        short_sha256(prompt[..prefix_end].as_bytes()),
-        short_sha256(tools.as_bytes()),
+        "input={kind} refs={} history_sha256={} prompt_sha256={} prompt_bytes={} prompt_prefix4k_sha256={prefix} tools_sha256={} tools_count={}",
+        refs.as_array().map_or(0, Vec::len),
+        short_sha256(refs.to_string().as_bytes()),
+        short_sha256(bytes.as_bytes()),
+        prompt.map_or(bytes.len(), str::len),
+        short_sha256(&serde_json::to_vec(&tools).expect("string tuples")),
         declared.len(),
     )
 }
 
 fn record_outcome(activity: &mut Pending, result: &StreamResult, outcome: &Result<(), ApiError>) {
+    if let Some(sources) = result.usage.get("trae_usage_sources") {
+        super::log::write(&format!("trae v5 usage sources={sources} projected={:?}", result.cache_counts()));
+    }
     activity.trace.cost(result.cache_counts(), result.credit);
     activity.trace.cache_unknown(
         result
@@ -5365,6 +5330,8 @@ mod tests {
         let empty = r#"{"user_usage_group_by_session":{"credits_float":0,"extra_info":{"cache_read_token":0,"input_token":0,"output_token":0},"session_id":""}}"#;
         assert!(parse_billing_payload(empty).unwrap().is_none());
         assert!(parse_billing_payload(r#"{"code":4011,"message":"denied"}"#).is_err());
+        let err = parse_billing_payload(r#"{"code":{"text":"private preview"}}"#).unwrap_err();
+        assert!(!err.contains("private preview"));
         assert!(parse_billing_payload("not JSON").is_err());
         let wrapped = r#"{"code":0,"data":{"user_usage_group_by_session":{"credits_float":"0.07","session_id":"turn-expected","extra_info":{"cache_read_token":"123","input_token":500,"output_token":8}}}}"#;
         let b = parse_billing_payload(wrapped).unwrap().unwrap();
@@ -5425,6 +5392,100 @@ mod tests {
     }
 
     #[test]
+    fn native_counters_keep_both_sources_and_do_not_mix_bases() {
+        for (raw, billed, expected) in [
+            (Some(60), Some(0), Some(0)), (Some(0), Some(70), Some(70)),
+            (Some(0), Some(0), Some(0)), (None, None, None),
+            (Some(60), None, Some(60)), (None, Some(12), Some(12)),
+            (Some(0), None, None), (Some(32), Some(12), Some(12)),
+        ] {
+            let mut result = StreamResult::new();
+            result.merge_v5_usage(&json!({"prompt_tokens":100, "completion_tokens":4,
+                "cache_read_input_tokens":raw, "cache_creation_input_tokens":7}));
+            result.apply_native_settlement(&gateway::SettledUsage {
+                input_tokens:Some(100), output_tokens:Some(5), cache_read:billed, cache_write:Some(0),
+                source:"never-expose".into(), ..Default::default()
+            });
+            // A later stream update cannot override a measured zero.
+            result.merge_v5_usage(&json!({"prompt_tokens":100, "completion_tokens":4,
+                "cache_read_input_tokens":raw, "cache_creation_input_tokens":7}));
+            let oa = result.outgoing_usage().unwrap();
+            let an = result.outgoing_anthropic_usage();
+            assert_eq!(result.cache_counts(), (expected, Some(0)));
+            assert_eq!(oa["prompt_tokens_details"]["cached_tokens"].as_u64(), expected);
+            assert_eq!(an["cache_read_input_tokens"].as_u64(), expected);
+            assert_eq!(an["input_tokens"], 100 - expected.unwrap_or(0));
+            assert_eq!(an["output_tokens"], 5);
+            assert_eq!(oa["total_tokens"], 105);
+            assert_eq!(oa["trae_usage_sources"], an["trae_usage_sources"]);
+            assert_eq!(oa["trae_usage_sources"]["stream"]["read"], json!(raw));
+            assert_eq!(oa["trae_usage_sources"]["billing"]["read"], json!(billed));
+            assert!(!oa.to_string().contains("never-expose"));
+        }
+        let mut result = StreamResult::new();
+        result.apply_native_settlement(&gateway::SettledUsage {
+            input_tokens:Some(12), output_tokens:Some(3), cache_read:Some(9), cache_write:Some(4),
+            ..Default::default()
+        });
+        assert_eq!(result.cache_counts(), (None, None));
+        assert_eq!(result.outgoing_anthropic_usage()["input_tokens"], 12);
+        assert_eq!(result.outgoing_usage().unwrap()["trae_usage_sources"]["billing"]["read"], 9);
+        result.merge_v5_usage(&json!({"prompt_tokens":100, "cache_read_input_tokens":8}));
+        result.apply_native_settlement(&gateway::SettledUsage {
+            input_tokens:Some(12), output_tokens:Some(3), ..Default::default()
+        });
+        assert_eq!(result.cache_counts(), (None, None));
+    }
+
+    #[test]
+    fn native_counters_bill_without_stream_and_write_only() {
+        let mut result = StreamResult::new();
+        result.apply_native_settlement(&gateway::SettledUsage {
+            input_tokens:Some(12), output_tokens:Some(3), cache_write:Some(4),
+            ..Default::default()
+        });
+        assert_eq!(result.cache_counts(), (None, Some(4)));
+        let oa = result.outgoing_usage().unwrap();
+        assert_eq!(oa["prompt_tokens"], 12);
+        assert_eq!(oa["total_tokens"], 15);
+        assert_eq!(result.outgoing_anthropic_usage()["input_tokens"], 8);
+        assert!(oa.get("magpie_cache_unknown").is_none());
+        assert!(oa.get("prompt_tokens_details").is_none());
+    }
+
+    #[test]
+    fn billing_alternate_casing_and_write_only_are_not_lost() {
+        let bill = gateway::parse_billing_payload(r#"{"data":{"userUsageGroupBySession":{
+            "sessionId":"test","usageGroupDetails":[{"creditsBySource":{"trae":"0.0036"}}],
+            "extraInfo":{"inputToken":"120","cacheReadToken":"0","cacheWriteToken":"5"}}}}"#)
+            .unwrap().unwrap();
+        assert_eq!(bill.credits, Some(0.0036));
+        assert_eq!(bill.cache_write, Some(5));
+        assert_eq!(bill.cache_read, Some(0));
+        assert_eq!(bill.input_tokens, Some(120));
+        let write = gateway::parse_billing_payload(r#"{"session_id":"turn","extra_info":{"cache_write_token":8}}"#)
+            .unwrap().unwrap();
+        assert_eq!(write.cache_write, Some(8));
+        assert!(gateway::parse_billing_payload(r#"{"code":4011,"data":{"code":0,"session_id":"turn","credits_float":1}}"#).is_err());
+    }
+
+    #[test]
+    fn cache_fingerprint_distinguishes_tool_result_history_and_equal_length_descriptions() {
+        let template = |text: &str, id: &str| json!({"history_id_list":[id],
+            "input":{"tool_results":{"results":[{"content":text}]}}});
+        let fingerprint = |value: Value, desc: &str| {
+            let tools = [json!({"type":"function","function":{"name":"Example","description":desc,"parameters":{}}})];
+            cache_fingerprint(&value, &agent_v5::declared_tools(&tools, None))
+        };
+        let a = fingerprint(template("sensitive-a","reference-one"),"aaa");
+        assert_ne!(a, fingerprint(template("sensitive-b","reference-one"),"aaa"));
+        assert_ne!(a, fingerprint(template("sensitive-a","reference-two"),"aaa"));
+        assert_ne!(a, fingerprint(template("sensitive-a","reference-one"),"bbb"));
+        assert!(a.contains("input=tool_results") && a.contains("refs=1"));
+        assert!(!a.contains("sensitive") && !a.contains("reference-one") && !a.contains("Example"));
+    }
+
+    #[test]
     fn cache_fingerprint_is_stable_for_the_same_prompt_and_changes_with_prefix() {
         let tools = [json!({"type":"function","function":{"name":"Read","parameters":{}}})];
         let declared = agent_v5::declared_tools(&tools, None);
@@ -5471,6 +5532,8 @@ mod native_image_e2e_tests {
         upload_asks: Mutex<Vec<String>>,
         v5_parts: Mutex<Vec<Value>>,
         raw_chat_hits: Mutex<usize>,
+        next_v5: Mutex<Option<Body>>,
+        next_bill: Mutex<Option<Value>>,
     }
 
     /// One fake Trae CN host: catalog, multimodal upload, sealed v5 generate
@@ -5500,6 +5563,12 @@ mod native_image_e2e_tests {
                 .lock()
                 .unwrap()
                 .push(parsed["input"]["user_message"]["messages"].clone());
+            if let Some(body) = traffic.next_v5.lock().unwrap().take() {
+                return Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(body)
+                    .unwrap();
+            }
             axum::http::Response::builder()
                 .status(200)
                 .header("content-type", "text/event-stream")
@@ -5512,6 +5581,18 @@ mod native_image_e2e_tests {
         async fn raw(State(traffic): State<Arc<Traffic>>) -> &'static str {
             *traffic.raw_chat_hits.lock().unwrap() += 1;
             "event: output\ndata: {\"response\":\"raw\"}\n\nevent: done\ndata: {\"finish_reason\":\"stop\"}\n\n"
+        }
+        async fn bill(
+            State(traffic): State<Arc<Traffic>>,
+            axum::Json(request): axum::Json<Value>,
+        ) -> Response {
+            let Some(info) = traffic.next_bill.lock().unwrap().take() else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            axum::Json(json!({
+                "session_id": request["session_id"], "extra_info": info,
+                "credits_by_source":{"trae":"0.0036"}, "credits_float":0
+            })).into_response()
         }
         async fn catalog() -> axum::Json<Value> {
             axum::Json(json!({"config_info_list": [{
@@ -5536,6 +5617,7 @@ mod native_image_e2e_tests {
             .route(gateway::CATALOG_PATH, post(catalog))
             .route(gateway::CHAT_PATH, post(raw))
             .route(crate::relay::agent_v5::V5_PATH, post(generate))
+            .route(crate::relay::agent_native::NATIVE_USAGE_PATH, post(bill))
             .route(
                 "/api/ide/v1/get_resource_upload_url",
                 post(move |State(traffic): State<Arc<Traffic>>, axum::Json(body): axum::Json<Value>| {
@@ -5632,5 +5714,262 @@ mod native_image_e2e_tests {
         assert_eq!(arr[1]["image_id"], "img-uploaded-42");
         assert!(arr[0]["text_content"].as_str().unwrap().contains("[Image #1]"));
         crate::relay::media::clear_upload_cache();
+    }
+
+    mod native_tool_http_tests {
+        use super::*;
+
+        const PREFIX: &str = concat!(
+            "event: reasoning_delta\ndata: {\"delta\":\"checking\"}\n\n",
+            "event: output_text_delta\ndata: {\"delta\":\"preview\"}\n\n"
+        );
+        const CALL: &str = concat!(
+            "event: tool_call_delta\ndata: ",
+            r#"{"tool_call_id":"fake-a","index":0,"tool_name":"DeferExecuteTool","execution_target":"client","#,
+            r#""arguments_delta":"{\"toolName\":\"lookup\",\"params\":"}"#,
+            "\n\nevent: tool_call_delta\ndata: ",
+            r#"{"tool_call_id":"fake-a","index":0,"arguments_delta":"{\"code\":\"京42\"}}"}"#,
+            "\n\nevent: tool_call_done\ndata: ",
+            r#"{"tool_call_id":"fake-a","index":0,"status":"completed"}"#,
+            "\n\n"
+        );
+        const BROKEN: &str = concat!(
+            "event: tool_call_delta\ndata: ",
+            r#"{"tool_call_id":"fake-b","index":1,"tool_name":"lookup","execution_target":"client","#,
+            r#""arguments_delta":"{\"code\":"}"#,
+            "\n\n"
+        );
+        const END: &str = concat!(
+            "event: request_completion\ndata: ",
+            r#"{"finish_reason":"tool_calls","status":"completed"}"#,
+            "\n\n"
+        );
+
+        async fn request(
+            client: &reqwest::Client,
+            url: &str,
+            traffic: &Traffic,
+            body: &Value,
+            tail: &str,
+        ) -> (StatusCode, String) {
+            let before = traffic.v5_parts.lock().unwrap().len();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            *traffic.next_v5.lock().unwrap() = Some(sse_response(rx).into_body());
+            tx.send(Ok(PREFIX.as_bytes().to_vec())).unwrap();
+            let stream = body["stream"] == true;
+            if !stream {
+                tx.send(Ok(tail.as_bytes().to_vec())).unwrap();
+            }
+            let tx = stream.then_some(tx);
+            let mut response = client
+                .post(url)
+                .header("x-api-key", "local-test")
+                .json(body)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let mut bytes = Vec::new();
+            if let Some(tx) = tx {
+                assert_eq!(status, StatusCode::OK);
+                // The native tool batch is still outstanding. Prove the client
+                // already received text (and thinking, when enabled).
+                while !String::from_utf8_lossy(&bytes).contains("preview") {
+                    bytes.extend_from_slice(&response.chunk().await.unwrap().expect("early text"));
+                }
+                if url.ends_with("/completions") || forward_thinking() {
+                    assert!(String::from_utf8_lossy(&bytes).contains("checking"));
+                }
+                tx.send(Ok(tail.as_bytes().to_vec())).unwrap();
+            }
+            bytes.extend_from_slice(&response.bytes().await.unwrap());
+            assert_eq!(traffic.v5_parts.lock().unwrap().len(), before + 1, "unexpected retry");
+            assert_eq!(*traffic.raw_chat_hits.lock().unwrap(), 0);
+            (status, String::from_utf8(bytes).unwrap())
+        }
+
+        fn frames(text: &str, stream: bool) -> Vec<Value> {
+            if !stream {
+                return vec![serde_json::from_str(text).unwrap()];
+            }
+            text.lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter(|line| *line != "[DONE]")
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+
+        fn verify_call(text: &str, anthropic: bool, stream: bool) {
+            let events = frames(text, stream);
+            assert!(events.iter().all(|e| e.get("error").is_none()));
+            let last = events.last().unwrap();
+            let args = json!({"code":"京42"});
+            if anthropic {
+                if stream {
+                    assert_eq!(last["type"], "message_stop");
+                    assert_eq!(events[events.len() - 2]["delta"]["stop_reason"], "tool_use");
+                    let calls: Vec<_> = events.iter()
+                        .filter(|e| e["content_block"]["type"] == "tool_use").collect();
+                    assert_eq!(calls.len(), 1);
+                    assert_eq!(calls[0]["content_block"]["id"], "fake-a");
+                    assert_eq!(calls[0]["content_block"]["name"], "lookup");
+                    let parts: String = events.iter()
+                        .filter(|e| e["index"] == calls[0]["index"])
+                        .filter_map(|e| e["delta"]["partial_json"].as_str()).collect();
+                    assert_eq!(serde_json::from_str::<Value>(&parts).unwrap(), args);
+                    assert_eq!(events.iter().filter(|e| e["type"] == "content_block_stop"
+                        && e["index"] == calls[0]["index"]).count(), 1);
+                } else {
+                    assert_eq!(last["stop_reason"], "tool_use");
+                    assert_eq!(last["content"], json!([
+                        {"type":"text","text":"preview"},
+                        {"type":"tool_use","id":"fake-a","name":"lookup","input":args}
+                    ]));
+                }
+            } else {
+                assert_eq!(last["choices"][0]["finish_reason"], "tool_calls");
+                assert_eq!(text.matches("data: [DONE]").count(), usize::from(stream));
+                let field = if stream { "delta" } else { "message" };
+                let calls: Vec<_> = events.iter().filter_map(|e|
+                    e["choices"][0][field]["tool_calls"].as_array()).flatten().collect();
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0]["id"], "fake-a");
+                assert_eq!(calls[0]["function"]["name"], "lookup");
+                let raw = calls[0]["function"]["arguments"].as_str().unwrap();
+                assert_eq!(serde_json::from_str::<Value>(raw).unwrap(), args);
+            }
+        }
+
+        #[tokio::test]
+        async fn native_counters_match_both_protocols_and_trace_over_http() {
+            let (base, traffic) = spawn_upstream().await;
+            let activity = Activity::default();
+            let history = activity.history.clone();
+            let state = RelayState::new(
+                "local-test".into(),
+                Catalog::new(gateway_with_native(&base), Arc::new(CredentialStore::test_store())),
+                None, None, activity,
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+            let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(8)).build().unwrap();
+            for anthropic in [false, true] {
+                let path = if anthropic { "messages" } else { "chat/completions" };
+                let url = format!("http://{addr}/v1/{path}");
+                for stream in [false, true] {
+                    let body = json!({"model":"deepseek-v4.1-flash-1214", "stream":stream, "max_tokens":64,
+                        "messages":[{"role":"user","content":"sample"}]});
+                    for (sse_read, bill_read) in [(60,0), (0,70)] {
+                        *traffic.next_bill.lock().unwrap() = Some(json!({
+                            "input_token":100, "output_token":5,
+                            "cache_read_token":bill_read, "cache_write_token":3
+                        }));
+                        let sample = json!({"prompt_tokens":100, "completion_tokens":4,
+                            "cache_read_input_tokens":sse_read, "cache_creation_input_tokens":7});
+                        let wire = format!("event: token_usage\ndata: {sample}\n\nevent: request_completion\ndata: {{\"status\":\"completed\",\"finish_reason\":\"stop\"}}\n\n");
+                        let (status, text) = request(&client, &url, &traffic, &body, &wire).await;
+                        assert_eq!(status, StatusCode::OK);
+                        let events = frames(&text, stream);
+                        let usage = events.iter().rev().find_map(|e| e.get("usage")).unwrap();
+                        let sources = &usage["trae_usage_sources"];
+                        assert_eq!(sources["stream"]["read"], sse_read);
+                        assert_eq!(sources["billing"]["read"], bill_read);
+                        assert_eq!(usage["credit"], 0.0036);
+                        if anthropic {
+                            assert_eq!(usage["input_tokens"], 100 - bill_read - 3);
+                            assert_eq!(usage["cache_read_input_tokens"], bill_read);
+                            assert_eq!(usage["output_tokens"], 5);
+                        } else {
+                            assert_eq!(usage["prompt_tokens"], 100);
+                            assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], bill_read);
+                            assert_eq!(usage["completion_tokens"], 5);
+                        }
+                        let trace = history.detail("trae", history.list("trae")[0].id).unwrap();
+                        assert_eq!((trace.input, trace.cache_read, trace.cache_write), (Some(100), Some(bill_read), Some(3)));
+                        assert_eq!(trace.credit, Some(0.0036));
+                        assert!(!trace.cache_unknown);
+                    }
+                }
+            }
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn valid_bad_sibling_and_eof_on_both_apis() {
+            let (base, traffic) = spawn_upstream().await;
+            let state = RelayState::new(
+                "local-test".into(),
+                Catalog::new(gateway_with_native(&base), Arc::new(CredentialStore::test_store())),
+                None, None, Activity::default(),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+            let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(8)).build().unwrap();
+            let schema = json!({"type":"object","properties":{"code":{"type":"string"}},"required":["code"]});
+            for anthropic in [false, true] {
+                let path = if anthropic { "messages" } else { "chat/completions" };
+                let url = format!("http://{addr}/v1/{path}");
+                let tool = if anthropic {
+                    json!({"name":"lookup","input_schema":schema})
+                } else {
+                    json!({"type":"function","function":{"name":"lookup","parameters":schema}})
+                };
+                for stream in [false, true] {
+                    let mut body = json!({
+                        "model":"deepseek-v4.1-flash-1214", "stream":stream, "max_tokens":64,
+                        "tools":[tool], "messages":[{"role":"user","content":"lookup"}]
+                    });
+                    for tail in [format!("{CALL}{BROKEN}{END}"), CALL.to_owned()] {
+                        let (status, text) = request(&client, &url, &traffic, &body, &tail).await;
+                        assert_eq!(status, if stream { StatusCode::OK } else { StatusCode::BAD_GATEWAY });
+                        let events = frames(&text, stream);
+                        assert!(events.last().unwrap()["error"]["message"].is_string(), "{text}");
+                        assert_eq!(events.iter().filter(|e| e["error"].is_object()).count(), 1);
+                        if stream && anthropic {
+                            assert!(text.contains("event: error"));
+                        }
+                        for forbidden in [
+                            "fake-a", "fake-b", "input_json_delta", "tool_use",
+                            "\"tool_calls\":", "message_delta", "message_stop", "data: [DONE]",
+                        ] {
+                            assert!(!text.contains(forbidden), "unsafe or false success: {text}");
+                        }
+                        assert!(events.iter().all(|v| v["choices"][0]["finish_reason"].is_null()));
+                    }
+                    let (status, text) = request(&client, &url, &traffic, &body, &format!("{CALL}{END}")).await;
+                    assert_eq!(status, StatusCode::OK);
+                    verify_call(&text, anthropic, stream);
+
+                    // No local tool is executed. Feed its synthetic result back
+                    // through the same endpoint and inspect the mock's input.
+                    let messages = body["messages"].as_array_mut().unwrap();
+                    if anthropic {
+                        messages.extend([
+                            json!({"role":"assistant","content":[{"type":"text","text":"preview"},
+                                {"type":"tool_use","id":"fake-a","name":"lookup","input":{"code":"京42"}}]}),
+                            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"fake-a","content":"mock-receipt"}]}),
+                        ]);
+                    } else {
+                        messages.extend([
+                            json!({"role":"assistant","content":"preview","tool_calls":[{"id":"fake-a","type":"function",
+                                "function":{"name":"lookup","arguments":"{\"code\":\"京42\"}"}}]}),
+                            json!({"role":"tool","tool_call_id":"fake-a","content":"mock-receipt"}),
+                        ]);
+                    }
+                    let response = concat!(
+                        "event: output_text_delta\ndata: {\"delta\":\"mock-receipt\"}\n\n",
+                        "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n"
+                    );
+                    let (status, text) = request(&client, &url, &traffic, &body, response).await;
+                    assert_eq!(status, StatusCode::OK);
+                    assert_eq!(text.matches("mock-receipt").count(), 1);
+                    let sent = traffic.v5_parts.lock().unwrap().last().unwrap().to_string();
+                    assert_eq!(sent.matches("mock-receipt").count(), 1);
+                }
+            }
+            server.abort();
+        }
     }
 }

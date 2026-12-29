@@ -102,6 +102,50 @@ fn openai_image_block(block: &Value) -> Option<Value> {
     Some(out)
 }
 
+fn gateway_image(block: &Value) -> Option<Value> {
+    match block.get("type")?.as_str()? {
+        "image" => image_block(block),
+        "image_url" => openai_image_block(block),
+        _ => None,
+    }
+}
+
+/// Images inside tool results must follow the same call ID as their text.
+/// Otherwise a mixed result can appear safe to resume as a text-only success.
+fn tool_content(content: Option<&Value>, is_error: bool) -> Result<Value, ApiError> {
+    // The native history cannot carry an is_error flag. Use the same explicit
+    // marker for both protocols so the result never resumes as a success.
+    let prefix = if is_error { "[Tool error] " } else { "" };
+    let mut parts = Vec::new();
+    if let Some(Value::Array(blocks)) = content {
+        let mut start = 0;
+        for (i, block) in blocks.iter().enumerate() {
+            if !matches!(block["type"].as_str(), Some("image" | "image_url")) {
+                continue;
+            }
+            let image = gateway_image(block)
+                .filter(|v| v["image_url"]["url"].as_str().is_some_and(|s| !s.trim().is_empty()))
+                .ok_or_else(|| ApiError::bad_request("工具回执包含无效或不支持的图片。"))?;
+            let caption = anthropic_text(Some(&Value::Array(blocks[start..i].to_vec())));
+            if parts.is_empty() || !caption.is_empty() {
+                let text = if parts.is_empty() { format!("{prefix}{caption}") } else { caption };
+                parts.push(json!({"type":"text","text":text}));
+            }
+            parts.push(image);
+            start = i + 1;
+        }
+        if start > 0 {
+            let tail = anthropic_text(Some(&Value::Array(blocks[start..].to_vec())));
+            if !tail.is_empty() {
+                parts.push(json!({"type":"text","text":tail}));
+            }
+            return Ok(Value::Array(parts));
+        }
+    }
+    let text = format!("{prefix}{}", anthropic_text(content));
+    Ok(json!([{"type":"text","text":text}]))
+}
+
 /// Build the gateway content list for one message: text first, then images.
 ///
 /// Ordering matters for the vision models: a leading text instruction keeps the
@@ -125,25 +169,7 @@ fn to_gateway_content(content: Option<&Value>) -> Option<Value> {
     if !text.trim().is_empty() {
         out.push(json!({"type": "text", "text": text}));
     }
-    for block in blocks {
-        match block.get("type").and_then(|v| v.as_str()) {
-            // Anthropic image block → gateway image_url object.
-            Some("image") => {
-                if let Some(item) = image_block(block) {
-                    out.push(item);
-                }
-            }
-            // OpenAI chat-completions image part already in gateway shape.
-            // Passing it through keeps screen shots sent by OpenAI clients on
-            // the same path as Anthropic ones instead of dropping them silently.
-            Some("image_url") => {
-                if let Some(item) = openai_image_block(block) {
-                    out.push(item);
-                }
-            }
-            _ => {}
-        }
-    }
+    out.extend(blocks.iter().filter_map(gateway_image));
     if out.is_empty() {
         None
     } else {
@@ -312,32 +338,6 @@ pub fn to_trae_messages(messages: Option<&Value>) -> Result<Vec<Value>, ApiError
             r => r,
         };
         if role == "tool" {
-            let text = match obj.get("content") {
-                Some(Value::String(s)) => s.clone(),
-                other => text_of(other),
-            };
-            let mut parts = vec![json!({"type": "text", "text": text})];
-            // Tool results can carry pictures too (a Read of a screenshot, a
-            // browser capture). Keep them beside the text so the relay can
-            // upload them; dropping them made the model answer as if the tool
-            // had returned no picture at all.
-            if let Some(blocks) = obj.get("content").and_then(Value::as_array) {
-                for block in blocks {
-                    match block.get("type").and_then(Value::as_str) {
-                        Some("image") => {
-                            if let Some(item) = image_block(block) {
-                                parts.push(item);
-                            }
-                        }
-                        Some("image_url") => {
-                            if let Some(item) = openai_image_block(block) {
-                                parts.push(item);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
             let mut item = Map::new();
             item.insert("role".into(), json!("tool"));
             item.insert(
@@ -347,7 +347,8 @@ pub fn to_trae_messages(messages: Option<&Value>) -> Result<Vec<Value>, ApiError
                     .and_then(|v| v.as_str())
                     .unwrap_or("")),
             );
-            item.insert("content".into(), Value::Array(parts));
+            let content = tool_content(obj.get("content"), message["is_error"] == true)?;
+            item.insert("content".into(), content);
             if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
                 if !name.is_empty() {
                     item.insert("name".into(), json!(name));
@@ -757,18 +758,12 @@ fn convert_anthropic(
                 .iter()
                 .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
             {
-                let inner_text = anthropic_text(block.get("content"));
-                // The upstream tool message has no separate Anthropic is_error flag.
-                let inner_text = if block.get("is_error").and_then(Value::as_bool) == Some(true) {
-                    format!("[Tool error] {inner_text}")
-                } else {
-                    inner_text
-                };
-                messages.push(json!({
+                let mut result = json!({
                     "role": "tool",
                     "tool_call_id": block.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or(""),
-                    "content": [{"type": "text", "text": inner_text}],
-                }));
+                });
+                result["content"] = tool_content(block.get("content"), block["is_error"] == true)?;
+                messages.push(result);
             }
             // Only text and images belong on the user turn. Tool results have
             // already been emitted, so avoid copying them into a second buffer.
@@ -1075,6 +1070,96 @@ mod tests {
             .is_none());
         assert_eq!(req.messages[2]["tool_call_id"], "c1");
         assert_eq!(req.generation_extra["max_tokens"], 160);
+    }
+
+    #[test]
+    fn receipt_openai_extension_keeps_error_for_full_history() {
+        let body = json!([
+            {"role":"user","content":"lookup"},
+            {"role":"tool","tool_call_id":"t","is_error":true,"content":"failed"}
+        ]);
+        let messages = to_trae_messages(Some(&body)).unwrap();
+        assert_eq!(messages[1]["content"][0]["text"], "[Tool error] failed");
+    }
+
+    #[test]
+    fn receipt_keeps_captions_next_to_each_image() {
+        let parts = json!([
+            {"type":"text","text":"first"},
+            {"type":"image_url","image_url":{"url":"https://example.invalid/1"}},
+            {"type":"text","text":"second"},
+            {"type":"image_url","image_url":{"url":"https://example.invalid/2"}}
+        ]);
+        let body = json!({"model":"demo","messages":[
+            {"role":"user","content":"lookup"},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":parts}]}
+        ]});
+        let converted = from_anthropic(&body, &[]).unwrap();
+        assert_eq!(converted.messages[1]["content"], parts);
+        let native = to_trae_messages(Some(&json!([
+            {"role":"user","content":"lookup"},
+            {"role":"tool","tool_call_id":"t","content":parts}
+        ]))).unwrap();
+        assert_eq!(native[1]["content"], parts);
+    }
+
+    #[test]
+    fn receipt_broken_image_cannot_become_text_only_success() {
+        for image in [json!({"type":"image"}), json!({"type":"image_url","image_url":""}),
+            json!({"type":"image","source":{"type":"url","url":" "}})] {
+            let body = json!({"model":"demo","messages":[
+                {"role":"user","content":"lookup"},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"t",
+                    "content":[{"type":"text","text":"ok"},image]}]}
+            ]});
+            assert!(from_anthropic(&body, &[]).is_err());
+        }
+    }
+
+    #[test]
+    fn nested_tool_images_stay_with_the_result_on_both_routes() {
+        use crate::relay::workbuddy;
+        let body = json!({"model":"demo","messages":[
+            {"role":"user","content":"lookup"},
+            {"role":"assistant","content":[
+                {"type":"tool_use","id":"a","name":"lookup","input":{}},
+                {"type":"tool_use","id":"b","name":"lookup","input":{}}
+            ]},
+            {"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"b","is_error":true,"content":[
+                    {"type":"text","text":"preview"},
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":PNG}}
+                ]},
+                {"type":"tool_result","tool_use_id":"a","content":[
+                    {"type":"image","source":{"type":"url","url":"https://example.invalid/image.png"}}
+                ]},
+                {"type":"text","text":"continue"}
+            ]}
+        ]});
+        let trae = from_anthropic(&body, &[]).unwrap();
+        let wb = workbuddy_from_anthropic(body, &[]).unwrap();
+        for wire in [
+            build_chat_body("demo", "demo", trae.messages, 1, Map::new()).0,
+            workbuddy::normalize(workbuddy::chat_body("demo", wb.messages, Map::new())),
+        ] {
+            let messages = wire["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 5);
+            assert_eq!(messages[2]["tool_call_id"], "b");
+            assert_eq!(messages[2]["content"][0]["text"], "[Tool error] preview");
+            assert_eq!(
+                messages[2]["content"][1]["image_url"]["url"],
+                format!("data:image/png;base64,{PNG}")
+            );
+            assert_eq!(messages[3]["tool_call_id"], "a");
+            assert_eq!(
+                messages[3]["content"][1]["image_url"]["url"],
+                "https://example.invalid/image.png"
+            );
+            assert_eq!(
+                messages[4]["content"],
+                json!([{"type":"text","text":"continue"}])
+            );
+        }
     }
 
     #[test]

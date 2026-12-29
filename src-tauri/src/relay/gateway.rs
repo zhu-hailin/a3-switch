@@ -263,6 +263,8 @@ impl GatewayConfig {
 
 pub struct Gateway {
     pub(super) history: Arc<super::v5_history::History>,
+    #[cfg(debug_assertions)]
+    pub history_probe: Option<NativeProbe>,
     pub config: GatewayConfig,
     http: reqwest::Client,
     /// Per-account device identity (virtual-device pool binding). `None` for
@@ -520,8 +522,33 @@ pub enum BillingOutcome {
     Unavailable(String),
 }
 
+// The ignored binary test links this library without cfg(test). Keep the
+// observer opt-in, in process and out of release builds and HTTP responses.
+#[cfg(debug_assertions)]
+pub type NativeProbe = Arc<dyn Fn(NativeSample<'_>) + Send + Sync>;
+
+#[cfg(debug_assertions)]
+pub enum NativeSample<'a> {
+    Attempt {
+        account: &'a str,
+        conversation: &'a str,
+        model: &'a agent_v5::V5Model,
+        refs: Option<usize>,
+        new_messages: usize,
+        input: &'static str,
+        reason: &'static str,
+    },
+    Round { cumulative: Option<&'a Value>, missing_history: bool },
+    Bill { usage: &'a SettledUsage, polls: usize },
+}
+
 #[derive(Clone)]
 pub struct NativeReceipt {
+    #[cfg(debug_assertions)]
+    pub(super) history_probe: Option<NativeProbe>,
+    #[cfg(debug_assertions)]
+    pub(super) new_messages: usize,
+    pub(super) history_reason: &'static str,
     pub(super) history_key: [u8; 32],
     pub(super) recovery: Option<NativeRecovery>,
     pub sealed: agent_native::SealedRequest,
@@ -633,7 +660,10 @@ impl Gateway {
         if !self.native_task_available(&request.messages) {
             return Err(ApiError::bad_request("该请求不适用于 Trae 原生 v5 通道。"));
         }
-        let resume = self.history.resume(request, &cred.user_id);
+        let (resume, history_reason) = match self.history.resume_checked(request, &cred.user_id) {
+            Ok(resume) => (Some(resume), "hit"),
+            Err(reason) => (None, reason),
+        };
         let start = resume.as_ref().map_or(0, |r| r.start);
         let (mut template, mut sealed, model, declared) = agent_v5::build_v5_request_sticky_with_images(
             &request.requested_model,
@@ -664,6 +694,11 @@ impl Gateway {
         let mut continuation = agent_v5::V5Continuation::from_template(&template, String::new(), ids);
         continuation.can_resume = image_ids.is_some() || !agent_native::contains_images(&request.messages);
         Ok(NativeReceipt {
+            #[cfg(debug_assertions)]
+            history_probe: self.history_probe.clone(),
+            #[cfg(debug_assertions)]
+            new_messages: request.messages.len() - start,
+            history_reason,
             history_key: super::v5_history::key(request, &cred.user_id),
             recovery,
             sealed,
@@ -819,7 +854,24 @@ impl Gateway {
         let bytes = receipt.sealed.body.len();
         let sent_at = Instant::now();
         let resp = self
-            .send_with_retry(|client| {
+            .send_with_retry(false, |client| {
+                #[cfg(debug_assertions)]
+                if let Some(probe) = &receipt.history_probe {
+                    let template = &receipt.template;
+                    probe(NativeSample::Attempt {
+                        account: &receipt.uid,
+                        conversation: template["turn"]["conversation_id"].as_str().unwrap_or(""),
+                        model: &receipt.model,
+                        refs: template["history_id_list"].as_array().map(Vec::len),
+                        new_messages: receipt.new_messages,
+                        input: match &template["input"] {
+                            v if v["user_message"].is_object() => "user_message",
+                            v if v["tool_results"].is_object() => "tool_results",
+                            _ => "unknown",
+                        },
+                        reason: receipt.history_reason,
+                    });
+                }
                 let mut r = client.post(&url);
                 for (k, v) in &headers {
                     r = r.header(k.as_str(), v.as_str());
@@ -909,10 +961,15 @@ pub(super) fn parse_billing_payload(text: &str) -> Result<Option<SettledUsage>, 
         .get("data")
         .filter(|v| v.is_object())
         .unwrap_or(&payload);
-    if let Some(code) = root.get("code").or_else(|| payload.get("code")) {
+    for code in [payload.get("code"), root.get("code")].into_iter().flatten() {
         let ok = code.as_i64() == Some(0) || code.as_str().map(str::trim) == Some("0");
         if !ok {
-            return Err(format!("原生账单业务码拒绝: {code}"));
+            // This error can reach diagnostic logs. Never echo arbitrary JSON.
+            let number = code.as_i64().or_else(|| code.as_str()?.trim().parse().ok());
+            return Err(match number {
+                Some(n) => format!("原生账单业务码拒绝: {n}"),
+                None => "原生账单业务码无效。".to_string(),
+            });
         }
     }
     let bill = root
@@ -923,13 +980,13 @@ pub(super) fn parse_billing_payload(text: &str) -> Result<Option<SettledUsage>, 
         return Err("原生账单缺少 user_usage_group_by_session。".into());
     }
     // The API can use an empty/zero placeholder while billing is not written.
-    let empty = bill
+    let source = bill
         .get("session_id")
+        .or_else(|| bill.get("sessionId"))
         .and_then(Value::as_str)
         .unwrap_or("")
-        .trim()
-        .is_empty();
-    if empty {
+        .trim();
+    if source.is_empty() {
         return Ok(None);
     }
     let info = bill
@@ -968,6 +1025,7 @@ pub(super) fn parse_billing_payload(text: &str) -> Result<Option<SettledUsage>, 
     if credits_by_source.is_empty() {
         for detail in bill
             .get("usage_group_details")
+            .or_else(|| bill.get("usageGroupDetails"))
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
@@ -1013,14 +1071,11 @@ pub(super) fn parse_billing_payload(text: &str) -> Result<Option<SettledUsage>, 
         cache_write: pick_count(&["cache_write_token", "cacheWriteToken"]),
         input_tokens: pick_count(&["input_token", "inputToken"]),
         output_tokens: pick_count(&["output_token", "outputToken"]),
-        source: bill
-            .get("session_id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
+        source: source.to_owned(),
     };
     let any_settled = record.credits.unwrap_or(0.0) > 0.0
         || record.cache_read.unwrap_or(0) > 0
+        || record.cache_write.unwrap_or(0) > 0
         || record.input_tokens.unwrap_or(0) > 0
         || record.output_tokens.unwrap_or(0) > 0;
     Ok(any_settled.then_some(record))
@@ -1046,20 +1101,29 @@ pub async fn settle_native_turn(
     }
     let started = Instant::now();
     let deadline = Duration::from_millis(3500);
-    let delays = [150u64, 300, 550, 800, 900];
-    let mut last_reason = String::from("native_billing_pending");
+    // Poll immediately and after every delay, including the final interval.
+    let delays = [0u64, 150, 300, 550, 800, 900];
+    let last_reason = String::from("native_billing_pending");
     for (i, delay) in delays.iter().enumerate() {
+        if *delay > 0 {
+            tokio::time::sleep(Duration::from_millis(*delay).min(deadline.saturating_sub(started.elapsed()))).await;
+        }
         if started.elapsed() >= deadline {
             break;
         }
-        let outcome = gateway
-            .native_turn_usage(&gateway.http, base_url, token, user_message_id)
-            .await;
+        let Ok(outcome) = tokio::time::timeout(
+            deadline.saturating_sub(started.elapsed()),
+            gateway.native_turn_usage(&gateway.http, base_url, token, user_message_id),
+        ).await else { break };
         match outcome {
             BillingOutcome::Settled(record) => {
+                #[cfg(debug_assertions)]
+                if let Some(probe) = &gateway.history_probe {
+                    probe(NativeSample::Bill { usage: &record, polls: i + 1 });
+                }
                 super::log::write(&format!(
-                    "trae native billing settled turn={user_message_id} credits={:?} credits_float={:?} credits_by_source={} input={:?} output={:?} cache_read={:?} cache_write={:?} polls={} elapsed_ms={}",
-                    record.credits, record.credits_float, json!(record.credits_by_source),
+                    "trae native billing settled credits={:?} credits_float={:?} source_count={} input={:?} output={:?} cache_read={:?} cache_write={:?} polls={} elapsed_ms={}",
+                    record.credits, record.credits_float, record.credits_by_source.len(),
                     record.input_tokens, record.output_tokens, record.cache_read, record.cache_write,
                     i + 1, started.elapsed().as_millis(),
                 ));
@@ -1067,22 +1131,15 @@ pub async fn settle_native_turn(
             }
             BillingOutcome::Unavailable(reason) => {
                 super::log::write(&format!(
-                    "trae native billing unavailable turn={user_message_id} reason={reason}"
+                    "trae native billing unavailable reason={reason}"
                 ));
                 return Err(reason);
             }
-            BillingOutcome::Pending => {
-                last_reason = "native_billing_pending".into();
-            }
-        }
-        let left = deadline.saturating_sub(started.elapsed());
-        let wait = (*delay).min(left.as_millis() as u64);
-        if wait > 0 {
-            tokio::time::sleep(Duration::from_millis(wait)).await;
+            BillingOutcome::Pending => {}
         }
     }
     super::log::write(&format!(
-        "trae native billing pending turn={user_message_id} elapsed_ms={} reason={last_reason}",
+        "trae native billing pending elapsed_ms={} reason={last_reason}",
         started.elapsed().as_millis()
     ));
     Err(last_reason)
@@ -1127,6 +1184,8 @@ impl Gateway {
     pub fn new(config: GatewayConfig) -> Self {
         Self {
             config,
+            #[cfg(debug_assertions)]
+            history_probe: None,
             history: Arc::default(),
             device_resolver: std::sync::RwLock::new(None),
             http: reqwest::Client::builder()
@@ -1428,15 +1487,11 @@ impl Gateway {
         builder
     }
 
-    /// POST with one retry on a transport failure.
-    ///
-    /// A proxy switch, VPN flap or DNS re-resolution invalidates pooled
-    /// connections in place; reqwest then fails the *next* request with a
-    /// transport error even though the network is healthy again. One retry
-    /// after a short pause turns that into a working call instead of a 502 the
-    /// user has to fix by restarting the app.
+    /// Only connection establishment is safe to retry for billable requests.
+    /// Once a POST may have reached the provider, a lost response is ambiguous.
     async fn send_with_retry(
         &self,
+        read_only: bool,
         build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, GatewayError> {
         let mut last: Option<String> = None;
@@ -1447,7 +1502,7 @@ impl Gateway {
             match build(&self.http).send().await {
                 Ok(response) => return Ok(response),
                 Err(e) => {
-                    let retryable = e.is_connect() || e.is_timeout() || e.is_request();
+                    let retryable = e.is_connect() || (read_only && (e.is_timeout() || e.is_request()));
                     last = Some(e.to_string());
                     if !retryable {
                         break;
@@ -1479,7 +1534,7 @@ impl Gateway {
         let url = format!("{}{}", self.config.base_url, CATALOG_PATH);
         let device = self.device_identity(user_id).await;
         let resp = self
-            .send_with_retry(|client| {
+            .send_with_retry(true, |client| {
                 self.apply_headers(
                     client.post(&url),
                     token,
@@ -1536,7 +1591,7 @@ impl Gateway {
         let sent_at = Instant::now();
         let device = self.device_identity(user_id).await;
         let resp = self
-            .send_with_retry(|client| {
+            .send_with_retry(false, |client| {
                 let request = self.apply_headers(
                     client.post(&url),
                     token,
@@ -2423,6 +2478,70 @@ mod native_image_tests {
             user_id: "uid-account-1".into(),
             ..Credential::default()
         }
+    }
+
+    #[tokio::test]
+    async fn native_no_replay_after_accepted_body_and_lost_headers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let g = fake_gateway(&format!("http://{}", listener.local_addr().unwrap()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sent = calls.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut frame = Vec::new();
+                loop {
+                    let mut buf = [0; 4096];
+                    let n = socket.read(&mut buf).await.unwrap();
+                    if n == 0 { break; }
+                    frame.extend_from_slice(&buf[..n]);
+                    if let Some(end) = frame.windows(4).position(|v| v == b"\r\n\r\n") {
+                        let len: usize = String::from_utf8_lossy(&frame[..end])
+                            .lines().find_map(|s| s.to_lowercase().strip_prefix("content-length: ")?.parse().ok())
+                            .unwrap();
+                        if frame.len() >= end + 4 + len {
+                            sent.fetch_add(1, Ordering::SeqCst);
+                            break; // Lose the response after the full POST reached the service.
+                        }
+                    }
+                }
+            }
+        });
+        let req = NativeRequest {
+            requested_model:"deepseek-v4.1-flash-1214".into(),
+            messages:vec![json!({"role":"user","content":"synthetic"})],
+            tools:vec![], choice:None, effort:Effort::Auto, session_seed:"s".into()
+        };
+        let result = tokio::time::timeout(Duration::from_secs(5), g.stream_native_v5(&req, &cred())).await.unwrap();
+        server.abort();
+        assert!(matches!(result, Err(GatewayError::Transport(_))));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn native_billing_skips_stale_and_checks_last_delay() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let n = calls.clone();
+        let app = axum::Router::new().route(agent_native::NATIVE_USAGE_PATH, axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let i = n.fetch_add(1, Ordering::SeqCst);
+            async move {
+                assert_eq!(body["session_id"], "current");
+                axum::Json(match i {
+                    0 => json!({"session_id":"stale","extra_info":{"cache_read_token":999}}),
+                    1..=4 => json!({"session_id":"","credits_float":0}),
+                    _ => json!({"session_id":"current","extra_info":{"input_token":400,"cache_read_token":128}})
+                })
+            }
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let bill = settle_native_turn(&fake_gateway(&url), &url, "synthetic", "current").await;
+        server.abort();
+        assert_eq!(bill.unwrap().unwrap().cache_read, Some(128));
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
     }
 
     #[tokio::test]

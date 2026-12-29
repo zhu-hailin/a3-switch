@@ -640,8 +640,7 @@ pub fn declared_tools(tools: &[Value], choice: Option<&Value>) -> Vec<ToolDecl> 
 }
 
 /// Resolve a native tool name to a declared client function. Loose matching
-/// is only for schema discovery; execution prefers the exact/case-insensitive
-/// declared name and never substitutes a different tool.
+/// is only for schema discovery. Execution requires an exact declaration.
 pub fn resolve_declared<'a>(tools: &'a [ToolDecl], raw: &str, loose: bool) -> Option<&'a ToolDecl> {
     let key = raw.trim();
     if key.is_empty() {
@@ -649,6 +648,9 @@ pub fn resolve_declared<'a>(tools: &'a [ToolDecl], raw: &str, loose: bool) -> Op
     }
     if let Some(t) = tools.iter().find(|t| t.name == key) {
         return Some(t);
+    }
+    if !loose {
+        return None;
     }
     let lower = key.to_ascii_lowercase();
     if let Some(t) = tools.iter().find(|t| t.name.to_ascii_lowercase() == lower) {
@@ -667,7 +669,7 @@ pub fn resolve_declared<'a>(tools: &'a [ToolDecl], raw: &str, loose: bool) -> Op
     if let Some(t) = tools.iter().find(|t| norm(&t.name) == n) {
         return Some(t);
     }
-    if loose && n.len() >= 2 {
+    if n.len() >= 2 {
         let near: Vec<&ToolDecl> = tools
             .iter()
             .filter(|t| {
@@ -1049,40 +1051,80 @@ fn merge_arg_delta(dst: &mut Value, delta: &Value) {
     }
 }
 
-/// Merge `DeferExecuteTool` argument pieces. Nested strings are split across
-/// pieces, so a top-level-only merge would replace part of a parameter.
-pub fn merge_arguments(pieces: &[Value]) -> Map<String, Value> {
-    let joined = pieces
-        .iter()
-        .map(|p| match p {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join("");
-    if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&joined) {
-        return obj;
-    }
-    let mut out = Map::new();
-    for piece in pieces {
-        let owned;
-        let value = match piece {
-            Value::String(s) => match serde_json::from_str::<Value>(s) {
-                Ok(v) => {
-                    owned = v;
-                    &owned
+/// Native arguments may be a JSON string split at arbitrary positions, or
+/// a sequence of object patches, each of which may itself span deltas.
+/// Consume every byte. A malformed suffix invalidates the whole call.
+fn merge_arguments(pieces: &[Value]) -> Result<Map<String, Value>, ApiError> {
+    let invalid = || ApiError::upstream("Trae 工具参数不是完整的 JSON 对象。");
+    let mut out = json!({});
+    let mut iter = pieces.iter().peekable();
+    while let Some(piece) = iter.next() {
+        match piece {
+            Value::Object(_) => merge_arg_delta(&mut out, piece),
+            Value::String(s) => {
+                let mut joined = s.clone();
+                while let Some(Value::String(next)) = iter.peek() {
+                    joined.push_str(next);
+                    iter.next();
                 }
-                Err(_) => continue,
-            },
-            other => other,
-        };
-        if let Value::Object(obj) = value {
-            for (key, delta) in obj {
-                merge_arg_delta(out.entry(key).or_insert(Value::Null), delta);
+                if joined.trim().is_empty() {
+                    return Err(invalid());
+                }
+                for value in serde_json::Deserializer::from_str(&joined).into_iter::<Value>() {
+                    let value = value.map_err(|_| invalid())?;
+                    if !value.is_object() {
+                        return Err(invalid());
+                    }
+                    merge_arg_delta(&mut out, &value);
+                }
             }
+            _ => return Err(invalid()),
         }
     }
-    out
+    match out {
+        Value::Object(fields) => Ok(fields),
+        _ => Err(invalid()),
+    }
+}
+
+fn client_arguments(call: &PendingCall, declared: &[ToolDecl]) -> Result<(String, Value), ApiError> {
+    let merged = merge_arguments(&call.pieces)?;
+    let (name, args) = if call.name == "DeferExecuteTool" {
+        let one = |keys: &[&str]| {
+            let mut found = keys.iter().filter_map(|key| merged.get(*key));
+            let value = found.next();
+            if found.next().is_some() {
+                return Err(ApiError::upstream("Trae 工具调用包含冲突的参数字段。"));
+            }
+            Ok(value)
+        };
+        let name = one(&["toolName", "tool_name", "name"])?
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::upstream("Trae 工具调用缺少工具名。"))?;
+        let invalid = || ApiError::upstream("Trae 工具调用的 params 不是完整的 JSON 对象。");
+        let args = match one(&["params", "arguments", "input", "args"])? {
+            // A bare tool name is legal for a no-argument function. Never
+            // silently ignore misplaced arguments at the envelope level.
+            None if merged.len() == 1 => json!({}),
+            None => return Err(invalid()),
+            Some(Value::String(s)) => serde_json::from_str::<Value>(s).map_err(|_| invalid())?,
+            Some(value) => value.clone(),
+        };
+        if !args.is_object() {
+            return Err(invalid());
+        }
+        (name.to_string(), args)
+    } else {
+        (call.name.clone(), Value::Object(merged))
+    };
+    let decl = resolve_declared(declared, &name, false)
+        .ok_or_else(|| ApiError::upstream("Trae 原生 v5 请求执行未声明的客户端工具。"))?;
+    if decl.schema_value["required"].as_array().is_some_and(|keys| {
+        keys.iter().filter_map(Value::as_str).any(|key| args.get(key).is_none())
+    }) {
+        return Err(ApiError::upstream("Trae 工具调用缺少必填参数。"));
+    }
+    Ok((decl.name.clone(), args))
 }
 
 #[derive(Debug, Default)]
@@ -1098,8 +1140,9 @@ pub struct PendingCall {
     /// True only after `tool_call_done {status:"completed"}`; other terminal
     /// statuses or a missing done event leave this false.
     pub completed: bool,
-    /// Non-empty when `tool_call_done.status` was not `completed`.
-    pub bad_status: Option<String>,
+    saw_delta: bool,
+    closed_after_delta: bool,
+    search_names: Vec<String>,
     pieces: Vec<Value>,
 }
 
@@ -1142,6 +1185,9 @@ fn native_call_slot(calls: &mut Vec<PendingCall>, id: &str, index: Option<u64>) 
                     || calls.iter().enumerate().any(|(i, c)| i != pos && c.index == Some(idx))
             }) {
                 return Err(ApiError::upstream("Trae 并行工具调用的 ID 与索引冲突。"));
+            }
+            if calls[pos].index.is_none() {
+                calls[pos].index = index;
             }
             return Ok(pos);
         }
@@ -1283,118 +1329,30 @@ pub fn sum_usage(acc: &mut Option<Value>, sample: &Value) {
                 .or_else(|| v.as_str()?.trim().parse::<u64>().ok())
         })
     };
-    let prompt = number("prompt_tokens").unwrap_or(0);
-    let completion = number("completion_tokens").unwrap_or(0);
-    let reasoning = number("reasoning_tokens").unwrap_or(0);
-    let read = number("cache_read_input_tokens");
-    let write = number("cache_creation_input_tokens");
-    if prompt == 0
-        && completion == 0
-        && reasoning == 0
-        && read.unwrap_or(0) == 0
-        && write.unwrap_or(0) == 0
-    {
+    let fields = [
+        "prompt_tokens", "completion_tokens", "reasoning_tokens",
+        "cache_read_input_tokens", "cache_creation_input_tokens",
+    ].map(|k| (k, number(k)));
+    // Ignore all-zero accounting heartbeats. Do not invent a missing bucket
+    // when another counter in the same sample is present.
+    if !fields.iter().any(|(_, n)| n.is_some_and(|v| v > 0)) {
         return;
     }
     let out = acc.get_or_insert_with(|| json!({}));
-    let Some(out) = out.as_object_mut() else {
+    if !out.is_object() {
         return;
-    };
-    let add = |out: &mut Map<String, Value>, key: &str, delta: u64| {
-        let old = out.get(key).and_then(Value::as_u64).unwrap_or(0);
-        out.insert(key.into(), json!(old.saturating_add(delta)));
-    };
-    add(out, "prompt_tokens", prompt);
-    add(out, "completion_tokens", completion);
-    add(out, "total_tokens", prompt.saturating_add(completion));
-    add(out, "reasoning_tokens", reasoning);
-    if let Some(n) = read {
-        let old = out
-            .get("cache_read_input_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        out.insert(
-            "cache_read_input_tokens".into(),
-            json!(old.saturating_add(n)),
-        );
     }
-    if let Some(n) = write {
-        let old = out
-            .get("cache_creation_input_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        out.insert(
-            "cache_creation_input_tokens".into(),
-            json!(old.saturating_add(n)),
-        );
-    }
-}
-
-/// Apply settled commercial totals to native stream token totals. Trae's
-/// billed `input_token` is the cumulative prompt over all calls in a task;
-/// for multi-call turns preserve the billed cache share in that same basis so
-/// the returned `cached_tokens` never exceeds the returned `prompt_tokens`.
-pub fn reconcile_billed_tokens(
-    acc: &mut Value,
-    input: Option<u64>,
-    output: Option<u64>,
-    cache_read: Option<u64>,
-) {
-    let Some(out) = acc.as_object_mut() else {
-        return;
-    };
-    if let Some(inp) = input.filter(|n| *n > 0) {
-        let completion = out
-            .get("completion_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        out.insert("prompt_tokens".into(), json!(inp));
-        out.insert("total_tokens".into(), json!(inp.saturating_add(completion)));
-        if let Some(cached) = cache_read {
-            out.insert("cache_read_input_tokens".into(), json!(cached.min(inp)));
+    for (k, n) in fields {
+        if let Some(delta) = n {
+            out[k] = json!(out[k].as_u64().unwrap_or(0).saturating_add(delta));
         }
     }
-    if let Some(o) = output.filter(|n| *n > 0) {
-        let p = out
-            .get("prompt_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        out.insert("completion_tokens".into(), json!(o));
-        out.insert("total_tokens".into(), json!(p.saturating_add(o)));
+    if let (Some(input), Some(output)) = (
+        out["prompt_tokens"].as_u64(),
+        out["completion_tokens"].as_u64(),
+    ) {
+        out["total_tokens"] = json!(input.saturating_add(output));
     }
-}
-
-fn effective_usage(raw: &Value) -> Option<Value> {
-    let norm = super::agent_native::normalize_usage(raw)?;
-    // v5 omits zero-valued cache counters in the public bridge; keep only
-    // present upstream fields. The relay's missing fields still mean unknown.
-    let mut out = Map::new();
-    for key in ["prompt_tokens", "completion_tokens", "total_tokens"] {
-        if let Some(v) = norm.get(key) {
-            out.insert(key.into(), v.clone());
-        }
-    }
-    let mut cache_known = false;
-    for key in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
-        if let Some(v) = raw.get(key).and_then(Value::as_u64) {
-            if v > 0 {
-                out.insert(key.into(), json!(v));
-                cache_known = true;
-            }
-        }
-    }
-    if !cache_known {
-        // Mirrors the public client's extension flag: Trae often emits zeros
-        // or omits cache counters while still billing at cache rates. Do not
-        // interpret these zeros as a confirmed cache miss.
-        out.insert("magpie_cache_unknown".into(), json!(true));
-    }
-    if let Some(v) = raw.get("reasoning_tokens").and_then(Value::as_u64) {
-        if v > 0 {
-            out.insert("reasoning_tokens".into(), json!(v));
-        }
-    }
-    Some(Value::Object(out))
 }
 
 pub struct V5Seen {
@@ -1407,23 +1365,125 @@ pub struct V5Seen {
     pub usage: Option<Value>,
 }
 
+// Failure-only ring. Never copy upstream text, identifiers, names, status
+// strings or argument bytes into a diagnostic (including malformed JSON).
+struct RoundTrace {
+    start: std::time::Instant,
+    seq: usize,
+    events: std::collections::VecDeque<String>,
+    output: bool,
+    calls: usize,
+    stage: &'static str,
+}
+
+fn known_status(value: &str) -> &'static str {
+    match value {
+        "cancelled" | "canceled" => "cancelled",
+        "completed" => "completed",
+        "failed" | "error" | "aborted" | "timeout" | "interrupted" => "failed",
+        "stop" => "stop",
+        "length" | "max_tokens" => "length",
+        "content_filter" => "content_filter",
+        "tool_calls" | "ToolCalls" | "function_call" | "tool_use" | "call" => "tool_calls",
+        "" => "absent",
+        _ => "other",
+    }
+}
+
+/// Both fields can appear on one completion. An explicit failure wins over
+/// any success marker. Preserve truncation for text and reject it for tools.
+fn completion_reason(data: &Value) -> &str {
+    let mut finish = "";
+    for key in ["finish_reason", "stop_reason"] {
+        let Some(reason) = data[key].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        match known_status(&reason.to_ascii_lowercase()) {
+            failure @ ("failed" | "cancelled") => return failure,
+            "length" if reason.eq_ignore_ascii_case("max_tokens") => finish = "max_tokens",
+            limit @ ("length" | "content_filter") => finish = limit,
+            _ if finish.is_empty() => finish = reason,
+            _ => {}
+        }
+    }
+    finish
+}
+
+impl RoundTrace {
+    fn new() -> Self {
+        Self {
+            start: std::time::Instant::now(),
+            seq: 0,
+            events: Default::default(),
+            output: false,
+            calls: 0,
+            stage: "read",
+        }
+    }
+
+    fn record(&mut self, name: &str, d: &Value, calls: &[PendingCall]) {
+        self.seq += 1;
+        let detail = match name {
+            "tool_call_delta" | "tool_call_done" => {
+                let id = native_call_id(d);
+                let index = parse_u64_field(d, "index");
+                let slot = calls.iter().position(|c| {
+                    (!id.is_empty() && c.id == id) || (index.is_some() && index == c.index)
+                }).unwrap_or(calls.len());
+                let (len, kind) = match d.get("arguments_delta") {
+                    None | Some(Value::Null) => (0, "absent"),
+                    Some(Value::String(s)) => (s.len(), "string"),
+                    Some(v) if v.is_object() => (v.to_string().len(), "object"),
+                    Some(_) => (0, "invalid"),
+                };
+                let status = known_status(d["status"].as_str().unwrap_or(""));
+                let named = d["tool_name"].as_str().is_some_and(|s| !s.trim().is_empty());
+                format!("{name} slot={slot} id={} idx={index:?} name={named} args={kind}/{len} status={status}", !id.is_empty())
+            }
+            "request_completion" => {
+                format!("completion {} {}", known_status(d["status"].as_str().unwrap_or("")),
+                    known_status(completion_reason(d)))
+            }
+            "output_text_delta" | "reasoning_delta" if !self.output => name.into(),
+            "error" | "missing_history" | "token_usage" | "context_config" => name.into(),
+            _ => return,
+        };
+        if self.events.len() == 16 {
+            self.events.pop_front();
+        }
+        self.events.push_back(format!("#{}+{}ms {detail}", self.seq, self.start.elapsed().as_millis()));
+    }
+}
+
+impl Drop for RoundTrace {
+    fn drop(&mut self) {
+        if self.stage != "ok" {
+            super::log::write(&format!(
+                "trae v5 round failed stage={} output={} calls={} events={:?}",
+                self.stage, self.output, self.calls, self.events
+            ));
+        }
+    }
+}
+
 async fn read_one_round(
     response: reqwest::Response,
     agg: &mut Option<Value>,
     cont: &mut Option<V5Continuation>,
     template: &Value,
-    emit: &mut impl FnMut(V5StreamEvent),
+    emit: &mut impl FnMut(V5StreamEvent) -> Result<(), ApiError>,
     declared: &[ToolDecl],
+    idle_limit: std::time::Duration,
 ) -> Result<V5Seen, ApiError> {
     use futures_util::StreamExt as _;
     let stream = response.bytes_stream();
     tokio::pin!(stream);
     let mut reader = super::gateway::SseReader::new();
+    let mut trace = RoundTrace::new();
     let mut calls: Vec<PendingCall> = Vec::new();
     let mut finished = false;
     let mut queue_open = false;
     let mut progress = std::time::Instant::now();
-    let idle_limit = std::time::Duration::from_secs(240);
     let mut seen = V5Seen {
         missing_history: false,
         calls: Vec::new(),
@@ -1435,13 +1495,14 @@ async fn read_one_round(
     };
     while !finished {
         let chunk =
-            match tokio::time::timeout(std::time::Duration::from_secs(240), stream.next()).await {
+            match tokio::time::timeout(idle_limit.saturating_sub(progress.elapsed()), stream.next()).await {
                 Ok(Some(Ok(bytes))) => bytes,
                 Ok(Some(Err(e))) => {
                     if queue_open {
-                        emit(V5StreamEvent::Queue(super::gateway::QueueEvent::End));
+                        emit(V5StreamEvent::Queue(super::gateway::QueueEvent::End))?;
                     }
-                    return Err(ApiError::upstream(format!("读取 Trae v5 流失败: {e}")));
+                    trace.stage = "transport";
+                    return Err(ApiError::upstream(format!("读取 Trae v5 流失败: {}", e.without_url())));
                 }
                 Ok(None) => {
                     finished = true;
@@ -1449,8 +1510,9 @@ async fn read_one_round(
                 }
                 Err(_) => {
                     if queue_open {
-                        emit(V5StreamEvent::Queue(super::gateway::QueueEvent::End));
+                        emit(V5StreamEvent::Queue(super::gateway::QueueEvent::End))?;
                     }
+                    trace.stage = "timeout";
                     seen.stalled = true;
                     return Ok(seen);
                 }
@@ -1463,6 +1525,13 @@ async fn read_one_round(
         for ev in events {
             let name = ev.event.as_str();
             let d = &ev.data;
+            trace.record(name, d, &calls);
+            if matches!(name, "tool_call_delta" | "tool_call_done" | "request_completion")
+                && (!d.is_object() || d.get("_raw").is_some())
+            {
+                trace.stage = "invalid_event";
+                return Err(ApiError::upstream("Trae v5 事件数据不完整。"));
+            }
             if let Some(queue) = super::gateway::queue_event(name, d) {
                 progress = std::time::Instant::now();
                 match queue {
@@ -1471,7 +1540,7 @@ async fn read_one_round(
                     }
                     super::gateway::QueueEvent::End => queue_open = false,
                 }
-                emit(V5StreamEvent::Queue(queue));
+                emit(V5StreamEvent::Queue(queue))?;
                 continue;
             }
             if queue_open
@@ -1481,17 +1550,14 @@ async fn read_one_round(
                 )
             {
                 queue_open = false;
-                emit(V5StreamEvent::Queue(super::gateway::QueueEvent::End));
+                emit(V5StreamEvent::Queue(super::gateway::QueueEvent::End))?;
             }
             match name {
                 "error" => {
-                    // Preserve native error code/message and fields such as
-                    // extra/plan so callers can distinguish auth, quota, and
-                    // model availability. Never include request/response text.
-                    let err = super::agent_native::error_message(d);
-                    let detail = d.to_string();
-                    let detail: String = detail.chars().take(700).collect();
-                    seen.error = Some(format!("{err} [{detail}]"));
+                    trace.stage = "upstream_error";
+                    let code = parse_u64_field(d, "code").or_else(|| parse_u64_field(&d["error"], "code"));
+                    let plan = parse_u64_field(&d["extra"], "plan").or_else(|| parse_u64_field(d, "plan"));
+                    seen.error = Some(format!("上游错误事件 code={code:?} plan={plan:?}"));
                     return Ok(seen);
                 }
                 "context_config" => {
@@ -1525,8 +1591,9 @@ async fn read_one_round(
                     }
                 }
                 "missing_history" => {
+                    trace.stage = "missing_history";
                     if queue_open {
-                        emit(V5StreamEvent::Queue(super::gateway::QueueEvent::End));
+                        emit(V5StreamEvent::Queue(super::gateway::QueueEvent::End))?;
                     }
                     seen.missing_history = true;
                     return Ok(seen);
@@ -1538,7 +1605,10 @@ async fn read_one_round(
                         .filter(|s| !s.is_empty())
                     {
                         progress = std::time::Instant::now();
-                        emit(V5StreamEvent::Reasoning(delta.to_string()));
+                        trace.output = true;
+                        trace.stage = "downstream";
+                        emit(V5StreamEvent::Reasoning(delta.to_string()))?;
+                        trace.stage = "read";
                     }
                 }
                 "output_text_delta" => {
@@ -1548,63 +1618,76 @@ async fn read_one_round(
                         .filter(|s| !s.is_empty())
                     {
                         progress = std::time::Instant::now();
-                        emit(V5StreamEvent::Text(delta.to_string()));
+                        trace.output = true;
+                        trace.stage = "downstream";
+                        emit(V5StreamEvent::Text(delta.to_string()))?;
+                        trace.stage = "read";
                     }
                 }
-                "tool_call_delta" => {
-                    // Native v5 sends tool_call_id, tool_name, index,
-                    // arguments_delta and execution_target on every delta.
-                    // tool_call_id is the primary key; index is the fallback;
-                    // anonymous continuations require one unambiguous open call.
+                "tool_call_delta" | "tool_call_done" => {
+                    trace.stage = "tool_identity";
                     let id = native_call_id(d);
                     let index = parse_u64_field(d, "index");
-                    let tool_name = d
-                        .get("tool_name")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    let piece = d.get("arguments_delta").filter(|v| !v.is_null());
-                    let target = d.get("execution_target").and_then(Value::as_str);
-                    let useful = piece.is_some_and(|p| p.as_str() != Some(""));
-                    if !id.is_empty() || index.is_some() || tool_name.is_some() || useful {
-                        let slot = native_call_slot(&mut calls, &id, index)?;
-                        if id.is_empty() && index.is_none() && calls[slot].name.is_empty() && tool_name.is_none() {
-                            return Err(ApiError::upstream("Trae 工具参数没有对应的未完成调用。"));
-                        }
-                        if calls[slot].index.is_none() {
-                            calls[slot].index = index;
-                        }
-                        if let Some(t) = target {
-                            calls[slot].target = t.to_string();
-                        }
-                        if let Some(name) = tool_name {
-                            if calls[slot].name.is_empty() {
-                                calls[slot].name = name.to_string();
-                            }
-                        }
-                        if let Some(piece) = piece.filter(|p| p.as_str() != Some("")) {
-                            calls[slot].pieces.push(piece.clone());
-                        }
-                        progress = std::time::Instant::now();
+                    if (d.get("index").is_some_and(|v| !v.is_null()) && index.is_none())
+                        || ["tool_call_id", "tool_name", "execution_target"].iter().any(|&key| {
+                            d.get(key).is_some_and(|v| !v.is_null() && !v.is_string())
+                        })
+                    {
+                        return Err(ApiError::upstream("Trae 工具调用的标识字段无效。"));
                     }
-                }
-                "tool_call_done" => {
-                    // Terminal marker for one call: {tool_call_id, index, status}.
-                    // Attach it to the collected call (or create the slot so a
-                    // later delta can fill it). Only "completed" succeeds.
-                    let id = native_call_id(d);
-                    let index = parse_u64_field(d, "index");
-                    let status = d.get("status").and_then(Value::as_str).unwrap_or("");
-                    if (!id.is_empty() || index.is_some()) && !status.is_empty() {
-                        let slot = native_call_slot(&mut calls, &id, index)?;
-                        calls[slot].done_status = Some(status.to_string());
-                        if status == "completed" {
-                            calls[slot].completed = true;
-                        } else {
-                            calls[slot].bad_status = Some(status.to_string());
-                        }
-                        progress = std::time::Instant::now();
+                    let tool_name = d["tool_name"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                    let target = d["execution_target"].as_str().filter(|s| !s.is_empty());
+                    // A null/empty transport delta is a placeholder. A JSON
+                    // "null" payload or an explicit params:null remains invalid.
+                    let piece = d.get("arguments_delta")
+                        .filter(|p| !p.is_null() && p.as_str() != Some(""));
+                    let done = name == "tool_call_done";
+                    if !done && id.is_empty() && index.is_none() && tool_name.is_none() && piece.is_none() {
+                        continue;
                     }
+                    let slot = native_call_slot(&mut calls, &id, index)?;
+                    trace.calls = calls.len();
+                    let call = &mut calls[slot];
+                    if id.is_empty() && index.is_none() && call.name.is_empty() && tool_name.is_none() {
+                        return Err(ApiError::upstream("Trae 工具参数没有对应的未完成调用。"));
+                    }
+                    if let Some(target) = target {
+                        if !call.target.is_empty() && call.target != target {
+                            return Err(ApiError::upstream("Trae 工具调用的执行目标冲突。"));
+                        }
+                        call.target = target.to_string();
+                    }
+                    if let Some(name) = tool_name {
+                        if !call.name.is_empty() && call.name != name {
+                            return Err(ApiError::upstream("Trae 工具调用的名称冲突。"));
+                        }
+                        call.name = name.to_string();
+                    }
+                    if done {
+                        trace.stage = "tool_status";
+                        let status = d["status"].as_str().unwrap_or("");
+                        if status != "completed" {
+                            return Err(ApiError::upstream(format!(
+                                "Trae 原生 v5 工具调用未完成 status={}", known_status(status)
+                            )));
+                        }
+                        call.done_status = Some(status.to_string());
+                        call.completed = true;
+                        call.closed_after_delta = call.saw_delta;
+                    } else {
+                        // A done marker can arrive before the first delta.
+                        // Once it closes a populated slot, do not splice in
+                        // additional data under that same completed identity.
+                        if call.closed_after_delta {
+                            return Err(ApiError::upstream("Trae 已完成的工具调用又收到参数分片。"));
+                        }
+                        call.saw_delta = true;
+                        if let Some(piece) = piece {
+                            call.pieces.push(piece.clone());
+                        }
+                    }
+                    progress = std::time::Instant::now();
+                    trace.stage = "read";
                 }
                 "token_usage" => {
                     sum_usage(agg, d);
@@ -1612,194 +1695,111 @@ async fn read_one_round(
                     progress = std::time::Instant::now();
                 }
                 "request_completion" => {
+                    if ["status", "finish_reason", "stop_reason"].iter().any(|&key|
+                        d.get(key).is_some_and(|v| !v.is_null() && !v.is_string()))
+                    {
+                        trace.stage = "turn_status";
+                        return Err(ApiError::upstream("Trae v5 回合结束标记无效。"));
+                    }
                     let status = d
                         .get("status")
                         .and_then(Value::as_str)
                         .unwrap_or("completed");
-                    let finish = d
-                        .get("finish_reason")
-                        .or_else(|| d.get("stop_reason"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    seen.finish = if finish.is_empty() && status == "completed" {
-                        "stop".to_string()
-                    } else {
-                        finish
-                    };
-                    if status != "completed" && seen.error.is_none() && status != "stop" {
-                        seen.error = Some(format!("Trae v5 turn ended with status {status}"));
+                    if status != "completed" && status != "stop" {
+                        trace.stage = "turn_status";
+                        return Err(ApiError::upstream(format!(
+                            "Trae v5 回合未完成 status={}", known_status(status)
+                        )));
                     }
+                    let finish = completion_reason(d);
+                    if matches!(finish, "failed" | "cancelled") {
+                        trace.stage = "turn_status";
+                        return Err(ApiError::upstream(format!(
+                            "Trae v5 回合未完成 finish_reason={finish}"
+                        )));
+                    }
+                    seen.finish = if finish.is_empty() { "stop" } else { finish }.to_string();
+                    // The HTTP connection may remain open after this terminal event.
+                    finished = true;
                     break;
                 }
                 _ => {}
             }
         }
         if !finished && progress.elapsed() > idle_limit {
+            trace.stage = "timeout";
             seen.stalled = true;
             return Ok(seen);
         }
     }
     if queue_open {
-        emit(V5StreamEvent::Queue(super::gateway::QueueEvent::End));
+        emit(V5StreamEvent::Queue(super::gateway::QueueEvent::End))?;
     }
-    // Native tool calls are materialized only once the turn completes. A
-    // declared direct call, or a DeferExecuteTool call unwrapped to a declared
-    // client function, is returned; ToolSearch stays internal to the loop.
-    //
-    // Slots with neither id/index, name, pieces, done marker nor a failed done
-    // status are ghosts (for example an event with no usable field) and are not
-    // calls.
-    let calls: Vec<PendingCall> = calls
-        .into_iter()
-        .filter(|c| {
-            c.bad_status.is_some()
-                || !c.id.is_empty()
-                || c.index.is_some()
-                || !c.name.is_empty()
-                || c.done_status.is_some()
-                || !c.pieces.is_empty()
-        })
-        .collect();
-    // tool_call_done is the native completion marker. Only "completed" closes a
-    // call successfully; a terminal non-completed status is reported explicitly
-    // with metadata only (id, index, tool name, status; never arguments).
-    if let Some(bad) = calls.iter().find(|c| c.bad_status.is_some()) {
-        super::log::write(&format!(
-            "trae native v5 tool call not completed id={:?} index={:?} name={:?} status={}",
-            bad.id,
-            bad.index,
-            bad.name,
-            bad.bad_status.as_deref().unwrap_or("")
-        ));
-        return Err(ApiError::upstream(format!(
-            "Trae 原生 v5 工具调用未完成: {} status={}",
-            if bad.name.is_empty() { &bad.id } else { &bad.name },
-            bad.bad_status.as_deref().unwrap_or("")
-        )));
+    // Do not infer a completed turn from a syntactically valid prefix at EOF.
+    if seen.finish.is_empty() {
+        trace.stage = "incomplete_stream";
+        return Err(ApiError::upstream("Trae 原生 v5 在回合完成前中断。"));
     }
-    let named_count = calls.iter().filter(|c| !c.name.is_empty()).count();
-    let nameless: Vec<String> = calls
-        .iter()
-        .filter(|c| c.name.is_empty())
-        .map(|c| {
-            format!(
-                "{}#{:?}:{}{}",
-                if c.id.is_empty() { "<no-id>" } else { &c.id },
-                c.index,
-                c.pieces.len(),
-                c.done_status
-                    .as_deref()
-                    .map(|s| format!(":{s}"))
-                    .unwrap_or_default()
-            )
-        })
-        .collect();
-    // A tool_calls finish with no named call at all (no delta accepted, only
-    // done markers, or only nameless fragments) stays an explicit retryable
-    // error; it must never degrade into a silent stop.
-    if seen.finish == "tool_calls" && named_count == 0 {
-        super::log::write(&format!(
-            "trae native v5 incomplete tool_calls: no named tool call (nameless={} detail=[{}])",
-            nameless.len(),
-            nameless.join(",")
-        ));
+
+    // A client may execute a tool as soon as its block completes. Validate
+    // the entire batch before publishing any of it. Never drop a bad sibling.
+    trace.stage = "tool_set";
+    let finish = known_status(&seen.finish);
+    if (finish == "tool_calls" && calls.is_empty())
+        || calls.iter().any(|c| c.name.is_empty() || !c.saw_delta)
+    {
         return Err(ApiError::upstream(
             "Trae 返回了 tool_calls，但缺少完整的工具调用。请重试本轮。",
         ));
     }
-    // At least one named call exists beside malformed nameless slots: keep the
-    // named calls (partial-success behavior), and record only metadata about
-    // what was dropped.
-    if named_count > 0 && !nameless.is_empty() {
-        super::log::write(&format!(
-            "trae native v5 dropped nameless tool calls count={} named={} finish={} detail=[{}]",
-            nameless.len(),
-            named_count,
-            seen.finish,
-            nameless.join(",")
-        ));
-    }
-    let pending: Vec<PendingCall> = calls.into_iter().filter(|c| !c.name.is_empty()).collect();
-    // A named, non-ToolSearch call implies a tool round even when the finish
-    // token was missing or not exactly "tool_calls" (missing finish_reason,
-    // "ToolCalls", "function_call", "call"). ToolSearch-only stays internal.
-    if seen.finish != "tool_calls" && pending.iter().any(|c| c.name != "ToolSearch") {
-        seen.finish = "tool_calls".to_string();
-    }
-    seen.pending = pending;
-    if seen.pending.iter().any(|c| c.name != "ToolSearch") {
-        let mut out = Vec::new();
-        for call in seen.pending.iter().filter(|c| c.name != "ToolSearch") {
-            if call.name == "ToolSearch" {
-                continue;
-            }
-            let id = if call.id.is_empty() {
-                format!("call_{}", random_hex(8))
-            } else {
-                call.id.clone()
-            };
-            let merged = merge_arguments(&call.pieces);
-            let (name, args) = if call.name == "DeferExecuteTool" {
-                let tn = merged
-                    .get("toolName")
-                    .or_else(|| merged.get("tool_name"))
-                    .or_else(|| merged.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let params = merged
-                    .get("params")
-                    .or_else(|| merged.get("arguments"))
-                    .or_else(|| merged.get("input"))
-                    .or_else(|| merged.get("args"))
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                let params = match params {
-                    Value::String(raw) => serde_json::from_str::<Value>(&raw)
-                        .unwrap_or_else(|_| json!({"input": raw})),
-                    other => other,
-                };
-                let params = if params.is_object() {
-                    params
-                } else {
-                    json!({})
-                };
-                let Some(decl) = resolve_declared(declared, &tn, false) else {
-                    return Err(ApiError::upstream(format!(
-                        "Trae 原生 v5 请求执行了未声明的客户端工具: {tn}"
-                    )));
-                };
-                (decl.name.clone(), params)
-            } else {
-                let Some(decl) = resolve_declared(declared, &call.name, false) else {
-                    continue;
-                };
-                (decl.name.clone(), Value::Object(merged))
-            };
-            out.push(super::convert::ToolFragment {
-                index: out.len() as u32,
-                id,
-                name,
-                arguments: args.to_string(),
-            });
+    if !calls.is_empty() {
+        if !matches!(finish, "tool_calls" | "stop" | "completed") {
+            return Err(ApiError::upstream("Trae 工具轮次被中断。"));
         }
-        seen.calls = out;
+        if calls.iter().any(|c| c.name == "ToolSearch")
+            && calls.iter().any(|c| c.name != "ToolSearch")
+        {
+            return Err(ApiError::upstream("Trae 在同一轮混入了工具发现和执行调用。"));
+        }
+        if calls.iter().all(|c| c.index.is_some()) {
+            calls.sort_by_key(|c| c.index);
+        }
+        // Some upstream completions omit finish_reason, including ToolSearch.
+        seen.finish = "tool_calls".into();
     }
+    for call in &mut calls {
+        trace.stage = "arguments";
+        if call.name == "ToolSearch" {
+            if call.id.is_empty() {
+                return Err(ApiError::upstream("Trae 工具发现缺少调用 ID。"));
+            }
+            call.search_names = internal_search_names(call)?;
+            continue;
+        }
+        if !call.target.is_empty() && call.target != "client" {
+            return Err(ApiError::upstream("Trae 工具调用的目标不是客户端。"));
+        }
+        let (name, args) = client_arguments(call, declared)?;
+        seen.calls.push(super::convert::ToolFragment {
+            index: seen.calls.len() as u32,
+            id: if call.id.is_empty() { format!("call_{}", random_hex(8)) } else { call.id.clone() },
+            name,
+            arguments: args.to_string(),
+        });
+    }
+    seen.pending = calls;
+    trace.stage = "ok";
     Ok(seen)
 }
 
-fn internal_search_names(call: &PendingCall) -> Vec<String> {
-    let args = merge_arguments(&call.pieces);
-    if let Some(arr) = args
+fn internal_search_names(call: &PendingCall) -> Result<Vec<String>, ApiError> {
+    let args = merge_arguments(&call.pieces)?;
+    let names = if let Some(arr) = args
         .get("tool_names")
         .or_else(|| args.get("names"))
         .and_then(Value::as_array)
     {
-        arr.iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect()
+        arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()
     } else if let Some(one) = args
         .get("tool_name")
         .or_else(|| args.get("query"))
@@ -1808,7 +1808,8 @@ fn internal_search_names(call: &PendingCall) -> Vec<String> {
         vec![one.to_string()]
     } else {
         Vec::new()
-    }
+    };
+    Ok(names)
 }
 
 /// Drive native v5 stream and its internal tool discovery rounds; emits only
@@ -1842,21 +1843,15 @@ pub async fn run_v5_stream(
     let uid = receipt.uid.clone();
     let base_url = receipt.base_url.clone();
     let mut agg: Option<Value> = None;
-    let mut settle_usage = Some(settle_usage);
     let mut output_started = false;
     for _round in 0..MAX_DISCOVERY_ROUNDS {
-        let mut emit_error: Option<ApiError> = None;
         let seen = {
             let sink = &mut emit;
             let mut forward = |ev: V5StreamEvent| {
                 if !matches!(&ev, V5StreamEvent::Queue(_)) {
                     output_started = true;
                 }
-                if emit_error.is_none() {
-                    if let Err(e) = sink(ev) {
-                        emit_error = Some(e);
-                    }
-                }
+                sink(ev)
             };
             read_one_round(
                 response,
@@ -1865,11 +1860,16 @@ pub async fn run_v5_stream(
                 &template,
                 &mut forward,
                 &declared,
+                std::time::Duration::from_secs(240),
             )
             .await?
         };
-        if let Some(e) = emit_error {
-            return Err(e);
+        #[cfg(debug_assertions)]
+        if let Some(probe) = &receipt.history_probe {
+            probe(super::gateway::NativeSample::Round {
+                cumulative: agg.as_ref(),
+                missing_history: seen.missing_history,
+            });
         }
         if seen.missing_history {
             let missing = || ApiError::upstream("Trae 历史引用失效，请重试本轮。");
@@ -1885,57 +1885,24 @@ pub async fn run_v5_stream(
             )?;
             full["turn"] = template["turn"].clone();
             template = full;
-            cont = Some(V5Continuation::from_template(&template, String::new(), vec![]));
+            let mut full_cont = V5Continuation::from_template(&template, String::new(), vec![]);
+            full_cont.can_resume = receipt.continuation.can_resume;
+            cont = Some(full_cont);
             super::log::write("trae v5 missing_history: resending full input before output");
             response = send_continuation(super::agent_native::seal_value(&template)?, &token, &uid, &base_url).await?;
             continue;
         }
         if seen.stalled {
             return Err(ApiError::new(
-                axum::http::StatusCode::BAD_REQUEST,
+                axum::http::StatusCode::GATEWAY_TIMEOUT,
                 "Trae 原生 v5 长时间没有输出进度。",
             ));
         }
         if let Some(err) = seen.error {
             return Err(ApiError::upstream(format!("Trae v5 原生错误: {err}")));
         }
-        if seen.finish.is_empty() {
-            return Err(ApiError::upstream("Trae 原生 v5 在回合完成前中断。"));
-        }
-        if !seen.calls.is_empty() {
-            let settled = match settle_usage.take() {
-                Some(settle) => settle().await,
-                None => Ok(None),
-            };
-            match settled {
-                Ok(Some(bill)) => {
-                    if let Some(raw) = agg.as_mut() {
-                        reconcile_billed_tokens(
-                            raw,
-                            bill.input_tokens,
-                            bill.output_tokens,
-                            bill.cache_read,
-                        );
-                        if raw
-                            .get("cache_creation_input_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0)
-                            == 0
-                        {
-                            if let Some(w) = bill.cache_write {
-                                raw["cache_creation_input_tokens"] = json!(w);
-                            }
-                        }
-                    }
-                    emit(V5StreamEvent::Settlement(Some(bill)))?;
-                }
-                Ok(None) => emit(V5StreamEvent::Settlement(None))?,
-                Err(_) => emit(V5StreamEvent::Settlement(None))?,
-            }
-            if let Some(effective) = agg.as_ref().and_then(effective_usage) {
-                emit(V5StreamEvent::Usage(effective))?;
-            }
-            let finish = seen.finish;
+        let tool_calls = !seen.calls.is_empty();
+        if tool_calls {
             // Only confirmed native DeferExecuteTool IDs can be referenced by
             // the next input.tool_results. Synthetic IDs require full replay.
             if !seen.calls.iter().all(|out| seen.pending.iter().any(|p|
@@ -1945,94 +1912,37 @@ pub async fn run_v5_stream(
                     c.can_resume = false;
                 }
             }
+            // Validated calls must not wait behind the billing poll. Delivery
+            // failure propagates before any additional work is dispatched.
             emit(V5StreamEvent::ToolCalls(seen.calls))?;
-            emit(V5StreamEvent::Done {
-                finish_reason: Some(finish),
-                tool_calls: true,
-            })?;
-            return cont.ok_or_else(|| ApiError::upstream("Trae 缺少本轮上下文"));
-        }
-        let searches: Vec<&PendingCall> = seen
-            .pending
-            .iter()
-            .filter(|c| c.name == "ToolSearch")
-            .collect();
-        let deferred: Vec<&PendingCall> = seen
-            .pending
-            .iter()
-            .filter(|c| c.name == "DeferExecuteTool")
-            .collect();
-        if seen.finish == "tool_calls" && !searches.is_empty() && deferred.is_empty() {
-            let ctx = cont
-                .as_mut()
+        } else if !seen.pending.is_empty() {
+            if _round + 1 == MAX_DISCOVERY_ROUNDS {
+                break; // Never dispatch a continuation we will not read.
+            }
+            let ctx = cont.as_ref()
                 .ok_or_else(|| ApiError::upstream("Trae 原生 v5 缺少工具轮次上下文。"))?;
-            if ctx.context_id.trim().is_empty() {
-                return Err(ApiError::upstream(
-                    "Trae 原生 v5 流未返回 context_id，无法继续工具发现。",
-                ));
-            }
-            let mut results = Vec::new();
-            for call in searches {
-                results.push(json!({
-                    "tool_call_id": if call.id.is_empty() { format!("call_{}", random_hex(8)) } else { call.id.clone() },
-                    "tool_name": "ToolSearch", "status": "success",
-                    "content": tool_search_text(&internal_search_names(call), &declared), "is_truncated": false,
-                }));
-            }
+            let results = seen.pending.iter().map(|call| json!({
+                "tool_call_id": call.id,
+                "tool_name": "ToolSearch", "status": "success",
+                "content": tool_search_text(&call.search_names, &declared),
+                "is_truncated": false,
+            })).collect();
             let sealed = build_continuation(ctx, Value::Array(results))?;
             response = send_continuation(sealed, &token, &uid, &base_url).await?;
             continue;
         }
-        if seen.finish == "tool_calls" && !seen.pending.is_empty() {
-            // Any tool call not mapped to a declared client tool is explicit.
-            let names = seen
-                .pending
-                .iter()
-                .map(|c| c.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(ApiError::upstream(format!(
-                "Trae 原生 v5 调用了当前客户端未声明的工具: {names}"
-            )));
-        }
-        if seen.pending.iter().any(|c| c.name == "ToolSearch") {
-            return Err(ApiError::upstream("Trae 原生 v5 的工具发现未完成。"));
-        }
-        let settled = match settle_usage.take() {
-            Some(settle) => settle().await,
-            None => Ok(None),
-        };
-        match settled {
-            Ok(Some(bill)) => {
-                if let Some(raw) = agg.as_mut() {
-                    reconcile_billed_tokens(
-                        raw,
-                        bill.input_tokens,
-                        bill.output_tokens,
-                        bill.cache_read,
-                    );
-                    if let Some(w) = bill.cache_write {
-                        if raw
-                            .get("cache_creation_input_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0)
-                            == 0
-                        {
-                            raw["cache_creation_input_tokens"] = json!(w);
-                        }
-                    }
-                }
-                emit(V5StreamEvent::Settlement(Some(bill)))?;
+        if let Some(mut raw) = agg {
+            if raw["cache_read_input_tokens"].as_u64().unwrap_or(0) == 0
+                && raw["cache_creation_input_tokens"].as_u64().unwrap_or(0) == 0
+            {
+                raw["magpie_cache_unknown"] = json!(true);
             }
-            Ok(None) => emit(V5StreamEvent::Settlement(None))?,
-            Err(_) => emit(V5StreamEvent::Settlement(None))?,
+            emit(V5StreamEvent::Usage(raw))?;
         }
-        if let Some(effective) = agg.as_ref().and_then(effective_usage) {
-            emit(V5StreamEvent::Usage(effective))?;
-        }
+        emit(V5StreamEvent::Settlement(settle_usage().await.ok().flatten()))?;
         emit(V5StreamEvent::Done {
             finish_reason: Some(seen.finish),
-            tool_calls: false,
+            tool_calls,
         })?;
         return cont.ok_or_else(|| ApiError::upstream("Trae 缺少本轮上下文"));
     }
@@ -2461,7 +2371,7 @@ mod tests {
             json!({"toolName":"read_file","params":{"command":"echo "}}),
             json!({"params":{"nested":{"x":"ab"}}}),
             json!({"params":{"nested":{"x":"cd"}}}),
-        ]);
+        ]).unwrap();
         assert_eq!(args["toolName"], "read_file");
         let params = &args["params"];
         assert_eq!(params["command"], "echo ");
@@ -2470,7 +2380,7 @@ mod tests {
             json!({"toolName":"read_file","params":{"path":"first"}}),
             json!({"params":{"path":"first-and-more"}}),
         ];
-        let merged = merge_arguments(&pieces);
+        let merged = merge_arguments(&pieces).unwrap();
         assert_eq!(merged["params"]["path"], "first-and-more");
     }
 
@@ -2493,7 +2403,7 @@ mod tests {
         wire.push_str(end);
         let declared = declared_tools(&[json!({"type":"function","function":{"name":"update_plan"}})], None);
         let response = axum::http::Response::new(wire).into();
-        let seen = read_one_round(response, &mut None, &mut None, &json!({}), &mut |_| {}, &declared)
+        let seen = read_one_round(response, &mut None, &mut None, &json!({}), &mut |_| Ok(()), &declared, TEST_IDLE)
             .await.unwrap();
         let args: Value = serde_json::from_str(&seen.calls[0].arguments).unwrap();
         assert_eq!(args["items"], json!([
@@ -2502,7 +2412,7 @@ mod tests {
             {"content":"gamma","status":"pending"}
         ]));
         let response = axum::http::Response::new(end).into();
-        assert!(read_one_round(response, &mut None, &mut None, &json!({}), &mut |_| {}, &declared)
+        assert!(read_one_round(response, &mut None, &mut None, &json!({}), &mut |_| Ok(()), &declared, TEST_IDLE)
             .await.is_err());
     }
 
@@ -2545,9 +2455,324 @@ mod tests {
         )
     }
 
+    const TEST_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+    fn tc_receipt(count: usize, width: usize) -> super::super::gateway::NativeReceipt {
+        use super::super::gateway::{ContextProfile, Gateway, GatewayConfig, NativeRequest};
+        let gateway = Gateway::new(GatewayConfig {
+            base_url: String::new(), ide_version: String::new(), ide_version_code: String::new(),
+            solo_version: String::new(), device_brand: String::new(), device_id: String::new(),
+            machine_id: String::new(), lscbd_aid: String::new(), context_profile: ContextProfile::Max,
+            native_task_url: Some("http://127.0.0.1:1".into()), native_enabled: true,
+        });
+        let req = NativeRequest {
+            requested_model: "deepseek-v4.1-flash-1214".into(),
+            messages: (0..count).map(|i| json!({
+                "role": if i % 2 == 0 { "user" } else { "assistant" },
+                "content": "a".repeat(width),
+            })).collect(),
+            tools: (0..39).map(|i| json!({"type":"function", "function":{
+                "name": if i == 0 { "Read".to_string() } else { format!("mock_{i}") },
+                "parameters":{"type":"object","properties":{"path":{"type":"string"}}},
+            }})).collect(),
+            choice: None, effort: Effort::High, session_seed: "test".into(),
+        };
+        gateway.prepare_native_v5(&req, &Default::default(), None).unwrap()
+    }
+
     async fn tc_round(wire: &str, declared: &[ToolDecl]) -> Result<V5Seen, ApiError> {
         let response = axum::http::Response::new(wire.to_string()).into();
-        read_one_round(response, &mut None, &mut None, &json!({}), &mut |_| {}, declared).await
+        read_one_round(response, &mut None, &mut None, &json!({}), &mut |_| Ok(()), declared, TEST_IDLE).await
+    }
+
+    #[tokio::test]
+    async fn v5_safety_rejects_incomplete_or_ambiguous_turns_atomically() {
+        let declared = tc_decls();
+        let valid = || tc_delta("a", 0, "Read", r#"{"path":"A"}"#);
+        let end = || tc_completion("tool_calls");
+        let cases = [
+            ("only truncated", vec![tc_delta("a", 0, "Read", r#"{"path":"A"#), end()]),
+            ("bad suffix", vec![valid(), tc_delta("a", 0, "Read", "{"), end()]),
+            ("non-object", vec![tc_delta("a", 0, "Read", "[]"), end()]),
+            ("bad inner JSON", vec![tc_delta("a", 0, "DeferExecuteTool", r#"{"toolName":"Read","params":"{"}"#), end()]),
+            ("bad params type", vec![tc_delta("a", 0, "DeferExecuteTool", r#"{"toolName":"Read","params":2}"#), end()]),
+            ("required parameter absent", vec![tc_delta("a", 0, "Bash", "{}"), end()]),
+            ("multiple names", vec![tc_delta("a", 0, "DeferExecuteTool", r#"{"toolName":"Read","name":"Bash"}"#), end()]),
+            ("nameless sibling", vec![valid(), tc_done("b", 1, "completed"), end()]),
+            ("undeclared sibling", vec![valid(), tc_delta("b", 1, "Unknown", "{}"), end()]),
+            ("internal sibling", vec![valid(), tc_delta("b", 1, "ToolSearch", "{}"), end()]),
+            ("name conflict", vec![valid(), tc_delta("a", 0, "Bash", "{}"), end()]),
+            ("target conflict", vec![valid(), ("tool_call_delta", json!({"index":0,"execution_target":"server"})), end()]),
+            ("punctuation alias", vec![tc_delta("a", 0, "R-ead", "{}"), end()]),
+            ("anonymous cancel", vec![valid(), ("tool_call_done", json!({"status":"cancelled"})), end()]),
+            ("status conflict", vec![valid(), tc_done("a", 0, "completed"), tc_done("a", 0, "failed"), end()]),
+            ("anonymous ambiguity", vec![valid(), tc_delta("b", 1, "Read", "{}"), ("tool_call_delta", json!({"arguments_delta":"{}"})), end()]),
+            ("truncated SSE data", vec![valid(), ("tool_call_delta", json!({"_raw":"{"})), end()]),
+            ("token limit", vec![valid(), tc_completion("length")]),
+            ("EOF", vec![valid(), tc_done("a", 0, "completed")]),
+            ("completion alias", vec![tc_completion("ToolCalls")]),
+        ];
+        let mut accepted = Vec::new();
+        for (label, events) in cases {
+            match tc_round(&tc_wire(&events), &declared).await {
+                Ok(_) => accepted.push(label),
+                Err(err) => assert_eq!(err.status, axum::http::StatusCode::BAD_GATEWAY),
+            }
+        }
+        assert!(accepted.is_empty(), "unsafe turns accepted: {accepted:?}");
+    }
+
+    #[tokio::test]
+    async fn v5_safety_preserves_placeholders_patches_and_serialized_objects() {
+        let declared = tc_decls();
+        let wire = tc_wire(&[
+            ("tool_call_delta", json!({"arguments_delta":null})),
+            ("tool_call_delta", json!({"index":0,"tool_call_id":"a","tool_name":"Read","arguments_delta":null})),
+            ("tool_call_delta", json!({"index":0,"arguments_delta":{"path":"目录/"}})),
+            tc_delta("a", 0, "Read", r#"{"path":"子"#),
+            tc_delta("a", 0, "Read", r#"目录"}{"path":"📄"}"#),
+            tc_delta("b", 1, "DeferExecuteTool", r#"{"toolName":"Read","params":"{\"path\":\"B\"}"}"#),
+            tc_delta("c", 2, "DeferExecuteTool", r#"{"toolName":"Read"}"#),
+            tc_completion("tool_calls"),
+        ]);
+        let seen = tc_round(&wire, &declared).await.unwrap();
+        assert_eq!(seen.calls.len(), 3);
+        assert_eq!(seen.calls[0].arguments, r#"{"path":"目录/子目录📄"}"#);
+        assert_eq!(seen.calls[1].arguments, r#"{"path":"B"}"#);
+        assert_eq!(seen.calls[2].arguments, "{}");
+        for (name, invalid) in [
+            ("Read", "null"),
+            ("DeferExecuteTool", r#"{"toolName":"Read","params":null}"#),
+        ] {
+            let wire = tc_wire(&[tc_delta("a", 0, name, invalid), tc_completion("tool_calls")]);
+            assert!(tc_round(&wire, &declared).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn v5_safety_explicit_damaged_terminal_events_never_dispatch() {
+        let valid = || tc_delta("a", 0, "Read", r#"{"path":"A"}"#);
+        let end = || tc_completion("tool_calls");
+        for events in [
+            vec![valid(), tc_completion("error")],
+            vec![valid(), ("request_completion", json!({"status":false}))],
+            vec![valid(), tc_done("a", 0, "completed"), tc_delta("a", 0, "Read", "{}"), end()],
+            vec![("tool_call_done", json!({"index":0,"tool_name":"Read","status":"completed"})), end()],
+            vec![tc_delta("a", 0, "DeferExecuteTool", r#"{"toolName":"Read","path":"A"}"#), end()],
+        ] {
+            assert!(tc_round(&tc_wire(&events), &tc_decls()).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn v5_completion_cancellation_cannot_hide_behind_an_alias() {
+        let mut accepted = Vec::new();
+        for (case, reason) in [
+            ("null primary", json!({"finish_reason":null, "stop_reason":"cancelled"})),
+            ("blank primary", json!({"finish_reason":"", "stop_reason":"aborted"})),
+            ("contradiction", json!({"finish_reason":"stop", "stop_reason":"error"})),
+            ("failed primary", json!({"finish_reason":"failed", "stop_reason":"stop"})),
+            ("canceled", json!({"finish_reason":"canceled"})),
+            ("interrupted", json!({"stop_reason":"interrupted"})),
+            ("timeout", json!({"finish_reason":"timeout"})),
+            ("case and padding", json!({"finish_reason":"stop", "stop_reason":" CANCELLED "})),
+        ] {
+            for tools in [false, true] {
+                let mut events = vec![("output_text_delta", json!({"delta":"partial"}))];
+                if tools {
+                    events.push(tc_delta("a", 0, "Read", "{}"));
+                    events.push(tc_done("a", 0, "completed"));
+                }
+                events.push(("request_completion", reason.clone()));
+                if tc_round(&tc_wire(&events), &tc_decls()).await.is_ok() {
+                    accepted.push((case, tools));
+                }
+            }
+        }
+        assert!(accepted.is_empty(), "accepted incomplete turns (case, tools): {accepted:?}");
+    }
+
+    #[tokio::test]
+    async fn v5_completion_preserves_text_limits_but_never_dispatches_truncated_tools() {
+        for reason in ["length", "max_tokens", "content_filter"] {
+            for marker in [
+                json!({"finish_reason":reason}),
+                json!({"finish_reason":null, "stop_reason":reason}),
+                json!({"finish_reason":"", "stop_reason":reason}),
+                json!({"finish_reason":"stop", "stop_reason":reason}),
+            ] {
+                let end = ("request_completion", marker);
+                let text = tc_wire(&[("output_text_delta", json!({"delta":"partial"})), end.clone()]);
+                assert_eq!(tc_round(&text, &[]).await.unwrap().finish, reason);
+                let tool = tc_wire(&[tc_delta("a", 0, "Read", "{}"), end]);
+                assert!(tc_round(&tool, &tc_decls()).await.is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn v5_safety_done_binds_index_and_interleaved_calls_keep_native_order() {
+        let wire = tc_wire(&[
+            tc_delta("b", 1, "Read", r#"{"path":"乙"#),
+            ("tool_call_delta", json!({"tool_call_id":"a","tool_name":"Read","arguments_delta":"{}"})),
+            tc_done("a", 0, "completed"),
+            tc_done("a", 0, "completed"),
+            ("tool_call_delta", json!({"arguments_delta":"📄\"}"})),
+            tc_done("b", 1, "completed"),
+            tc_completion("tool_calls"),
+        ]);
+        let chunks = wire.into_bytes().into_iter().map(|b| Ok::<_, std::io::Error>(vec![b]));
+        let body = reqwest::Body::wrap_stream(futures_util::stream::iter(chunks));
+        let response = axum::http::Response::new(body).into();
+        let seen = read_one_round(response, &mut None, &mut None, &json!({}), &mut |_| Ok(()), &tc_decls(), TEST_IDLE)
+            .await.unwrap();
+        assert_eq!(seen.calls.len(), 2);
+        assert_eq!(seen.calls[0].id, "a");
+        assert_eq!(seen.calls[0].arguments, "{}");
+        assert_eq!(seen.calls[1].id, "b");
+        assert_eq!(seen.calls[1].arguments, r#"{"path":"乙📄"}"#);
+    }
+
+    #[tokio::test]
+    async fn v5_safety_completed_round_does_not_wait_for_transport_eof() {
+        use futures_util::StreamExt;
+        let wire = tc_wire(&[tc_delta("a", 0, "Read", ""), tc_completion("tool_calls")]);
+        let stream = futures_util::stream::iter([Ok::<_, std::io::Error>(wire)])
+            .chain(futures_util::stream::pending());
+        let response = axum::http::Response::new(reqwest::Body::wrap_stream(stream)).into();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            read_one_round(response, &mut None, &mut None, &json!({}), &mut |_| Ok(()), &tc_decls(), TEST_IDLE),
+        ).await.expect("request_completion is terminal").unwrap();
+        assert_eq!(result.calls[0].arguments, "{}");
+    }
+
+    #[tokio::test]
+    async fn v5_safety_search_without_finish_then_one_deferred_call() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let wire = tc_wire(&[
+            ("context_config", json!({"context_id":"ctx"})),
+            tc_delta("s", 0, "ToolSearch", r#"{"tool_names":["Read"]}"#),
+            tc_done("s", 0, "completed"),
+            ("request_completion", json!({"status":"completed"})),
+        ]);
+        let receipt = tc_receipt(1, 4_000);
+        let mut calls = Vec::new();
+        let sent = AtomicUsize::new(0);
+        let declared = receipt.declared.clone();
+        run_v5_stream(
+            (axum::http::Response::new(wire).into(), receipt, declared),
+            |body, _, _, _| {
+                assert_eq!(sent.fetch_add(1, Ordering::Relaxed), 0);
+                assert_eq!(decode(&body)["input"]["tool_results"]["results"][0]["tool_call_id"], "s");
+                Box::pin(async {
+                    Ok(axum::http::Response::new(tc_wire(&[
+                        tc_delta("a", 0, "DeferExecuteTool", r#"{"toolName":"Read","params":{"path":"A"}}"#),
+                        tc_done("a", 0, "completed"), tc_completion("tool_calls"),
+                    ])).into())
+                })
+            },
+            || Box::pin(async { Ok(None) }),
+            |ev| {
+                if let V5StreamEvent::ToolCalls(parts) = ev { calls.extend(parts); }
+                Ok(())
+            },
+        ).await.unwrap();
+        assert_eq!(sent.load(Ordering::Relaxed), 1);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "Read");
+        assert_eq!(calls[0].id, "a");
+        assert_eq!(calls[0].arguments, r#"{"path":"A"}"#);
+    }
+
+    #[tokio::test]
+    async fn v5_safety_39_tools_long_history_is_atomic() {
+        for (count, width) in [(35, 13_500), (221, 6_200)] {
+            for truncated in [true, false] {
+                let receipt = tc_receipt(count, width);
+                let tools = receipt.declared.clone();
+                assert_eq!(tools.len(), 39);
+                let wire = tc_wire(&[
+                    tc_delta("a", 0, "DeferExecuteTool", r#"{"toolName":"mock_1","params":{"path":"A"}}"#),
+                    tc_delta("b", 1, "DeferExecuteTool", r#"{"toolName":"mock_38","params":{"path":"B"#),
+                    tc_delta("b", 1, "DeferExecuteTool", if truncated { "" } else { "\"}}" }),
+                    tc_done("b", 1, "completed"), tc_done("a", 0, "completed"),
+                    tc_completion("tool_calls"),
+                ]);
+                let mut calls = Vec::new();
+                let result = run_v5_stream(
+                    (axum::http::Response::new(wire).into(), receipt, tools),
+                    |_, _, _, _| panic!("unexpected retry"),
+                    || Box::pin(async { Ok(None) }),
+                    |ev| {
+                        if let V5StreamEvent::ToolCalls(parts) = ev { calls.extend(parts); }
+                        Ok(())
+                    },
+                ).await;
+                if truncated {
+                    assert_eq!(result.err().unwrap().status, axum::http::StatusCode::BAD_GATEWAY);
+                    assert!(calls.is_empty());
+                } else {
+                    result.unwrap();
+                    assert_eq!(calls.len(), 2);
+                    assert_eq!(calls[0].id, "a");
+                    assert_eq!(calls[0].name, "mock_1");
+                    assert_eq!(calls[0].arguments, r#"{"path":"A"}"#);
+                    assert_eq!(calls[1].id, "b");
+                    assert_eq!(calls[1].name, "mock_38");
+                    assert_eq!(calls[1].arguments, r#"{"path":"B"}"#);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn v5_safety_timeout_and_disconnect_stop_before_tools() {
+        use futures_util::StreamExt;
+        let wire = tc_wire(&[
+            ("reasoning_delta", json!({"delta":"thinking"})),
+            tc_delta("a", 0, "Read", "{}"),
+        ]);
+        for disconnect in [true, false] {
+            let stream = futures_util::stream::iter([Ok::<_, std::io::Error>(wire.clone())])
+                .chain(futures_util::stream::pending());
+            let response = axum::http::Response::new(reqwest::Body::wrap_stream(stream)).into();
+            let mut delivered = 0;
+            let result = read_one_round(
+                response, &mut None, &mut None, &json!({}),
+                &mut |ev| {
+                    assert!(matches!(ev, V5StreamEvent::Reasoning(_)));
+                    delivered += 1;
+                    if disconnect { Err(ApiError::upstream("disconnect")) } else { Ok(()) }
+                },
+                &tc_decls(), std::time::Duration::from_millis(20),
+            ).await;
+            assert_eq!(delivered, 1);
+            if disconnect {
+                assert_eq!(result.err().unwrap().message, "disconnect");
+            } else {
+                let seen = result.unwrap();
+                assert!(seen.stalled && seen.calls.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn v5_safety_diagnostics_are_bounded_and_anonymous() {
+        let mut trace = RoundTrace::new();
+        let data = json!({
+            "tool_call_id":"secret-id", "tool_name":"secret-tool", "index":3,
+            "arguments_delta":{"secret-input":"secret-value"}, "status":"secret-status",
+        });
+        for _ in 0..100 {
+            trace.record("tool_call_delta", &data, &[]);
+        }
+        trace.record("request_completion", &json!({"finish_reason":"secret-reason"}), &[]);
+        let rendered = format!("{:?}", trace.events);
+        assert_eq!(trace.events.len(), 16);
+        assert!(rendered.contains("#101+") && rendered.contains("args=object/"));
+        assert!(!rendered.contains("secret"));
+        trace.stage = "ok";
     }
 
     #[test]
@@ -2590,7 +2815,6 @@ mod tests {
         assert_eq!(seen.pending[0].index, Some(0));
         assert_eq!(seen.pending[0].done_status.as_deref(), Some("completed"));
         assert!(seen.pending[0].completed);
-        assert!(seen.pending[0].bad_status.is_none());
         assert_eq!(seen.calls.len(), 1);
         assert_eq!(seen.calls[0].name, "Bash");
         assert_eq!(seen.calls[0].id, "call_00_A");
@@ -2657,18 +2881,18 @@ mod tests {
         ]);
         let err = tc_round(&wire, &declared).await.err().expect("cancelled call must not run");
         assert_eq!(err.status, axum::http::StatusCode::BAD_GATEWAY);
-        assert_eq!(err.message, "Trae 原生 v5 工具调用未完成: DeferExecuteTool status=cancelled");
+        assert_eq!(err.message, "Trae 原生 v5 工具调用未完成 status=cancelled");
     }
 
     #[tokio::test]
-    async fn v5_done_only_not_completed_reports_id_and_status() {
+    async fn v5_done_only_not_completed_reports_status_without_id() {
         let declared = tc_decls();
         let wire = tc_wire(&[
             tc_done("call_00_F6B", 0, "failed"),
             tc_completion("tool_calls"),
         ]);
         let err = tc_round(&wire, &declared).await.err().expect("failed call must be reported");
-        assert_eq!(err.message, "Trae 原生 v5 工具调用未完成: call_00_F6B status=failed");
+        assert_eq!(err.message, "Trae 原生 v5 工具调用未完成 status=failed");
     }
 
     #[tokio::test]
@@ -2706,17 +2930,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v5_tool_search_only_round_is_not_inferred_as_tool_calls() {
+    async fn v5_tool_search_only_round_is_inferred_but_stays_internal() {
         let declared = tc_decls();
-        // ToolSearch-only without a finish token stays internal (no inference);
-        // with finish=tool_calls it still reaches the discovery loop.
+        // A completed search still needs an internal response when the finish
+        // token is absent. Never surface the search itself to the client.
         let wire = tc_wire(&[
             tc_delta("s1", 0, "ToolSearch", "{\"tool_names\":[\"Bash\"]}"),
             tc_done("s1", 0, "completed"),
             ("request_completion", json!({"status": "completed"})),
         ]);
         let seen = tc_round(&wire, &declared).await.unwrap();
-        assert_eq!(seen.finish, "stop");
+        assert_eq!(seen.finish, "tool_calls");
         assert!(seen.calls.is_empty());
         assert_eq!(seen.pending.len(), 1);
         assert_eq!(seen.pending[0].name, "ToolSearch");
@@ -2751,7 +2975,8 @@ mod tests {
         let declared = tc_decls();
         let wire = tc_wire(&[
             tc_done("call_00_F8", 0, "completed"),
-            tc_delta("call_00_F8", 0, "DeferExecuteTool", "{\"toolName\":\"Bash\",\"params\":{\"command\":\"echo 1\"}}"),
+            tc_delta("call_00_F8", 0, "DeferExecuteTool", "{\"toolName\":\"Bash\","),
+            tc_delta("call_00_F8", 0, "DeferExecuteTool", "\"params\":{\"command\":\"echo 1\"}}"),
             tc_completion("tool_calls"),
         ]);
         let seen = tc_round(&wire, &declared).await.unwrap();
@@ -2774,23 +2999,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v5_named_call_with_malformed_sibling_keeps_named_and_logs_drop() {
+    async fn v5_named_call_with_malformed_sibling_rejects_the_batch() {
         let declared = tc_decls();
-        // index=1 opens a nameless slot; the named Bash call at index=0 must
-        // still run, and only the nameless slot is dropped.
+        // A nameless sibling may represent a required step. Never dispatch
+        // a partial batch that could be repeated by a client retry.
         let wire = tc_wire(&[
             ("tool_call_delta", json!({"index":1,"arguments_delta":"{\"command\":\"echo orphan\"}"})),
             tc_delta("call_00_7C", 0, "DeferExecuteTool", "{\"toolName\":\"Bash\",\"params\":{\"command\":\"echo 1\"}}"),
             tc_done("call_00_7C", 0, "completed"),
             tc_completion("tool_calls"),
         ]);
-        let seen = tc_round(&wire, &declared).await.unwrap();
-        assert_eq!(seen.pending.len(), 1);
-        assert_eq!(seen.pending[0].id, "call_00_7C");
-        assert_eq!(seen.calls.len(), 1);
-        assert_eq!(seen.calls[0].name, "Bash");
-        let args: Value = serde_json::from_str(&seen.calls[0].arguments).unwrap();
-        assert_eq!(args["command"], "echo 1");
+        let err = tc_round(&wire, &declared).await.err().expect("must reject partial calls");
+        assert_eq!(err.status, axum::http::StatusCode::BAD_GATEWAY);
     }
 
     #[tokio::test]
@@ -2829,6 +3049,20 @@ mod tests {
     }
 
     #[test]
+    fn v5_usage_partial_counts_are_never_manufactured() {
+        let mut usage = None;
+        sum_usage(&mut usage, &json!({"cache_read_input_tokens":"48"}));
+        let raw = usage.as_ref().unwrap();
+        assert_eq!(raw["cache_read_input_tokens"], 48);
+        for field in ["prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens"] {
+            assert!(raw.get(field).is_none(), "invented {field}");
+        }
+        sum_usage(&mut usage, &json!({"prompt_tokens":75, "completion_tokens":0}));
+        assert_eq!(usage.as_ref().unwrap()["total_tokens"], 75);
+        assert_eq!(usage.as_ref().unwrap()["completion_tokens"], 0);
+    }
+
+    #[test]
     fn v5_usage_sums_loop_calls_and_marks_placeholders_unknown() {
         let mut agg = None;
         sum_usage(
@@ -2846,11 +3080,10 @@ mod tests {
         assert_eq!(value["completion_tokens"], 250);
         assert_eq!(value["total_tokens"], 2460);
         assert_eq!(value["reasoning_tokens"], 160);
-        let eff = effective_usage(&value).unwrap();
-        assert!(eff.get("cache_read_input_tokens").is_none());
-        assert_eq!(eff["magpie_cache_unknown"], true);
-        assert_eq!(eff["prompt_tokens"], 2210);
-        assert_eq!(eff["completion_tokens"], 250);
+        // Preserve zeros in the observation. Projection into API fields is
+        // tested together with late settlement in server::tests.
+        assert_eq!(value["cache_read_input_tokens"], 0);
+        assert_eq!(value["cache_creation_input_tokens"], 0);
         // Real raw captures contain zero *_total fields beside nonzero plain
         // counters. They are telemetry placeholders, not zero usage.
         let mut observed = None;
@@ -2863,30 +3096,14 @@ mod tests {
         assert_eq!(observed["completion_tokens"], 18);
         assert_eq!(observed["reasoning_tokens"], 16);
         assert_eq!(observed["total_tokens"], 2701);
-        // Bill-total reconciliation turns a native multi-call sum into totals
-        // on an additive basis. Never let cached exceed prompt or mutate raw
-        // input stream counts when billing is absent.
-        let mut raw = observed.clone();
-        reconcile_billed_tokens(&mut raw, Some(4096), Some(32), Some(3000));
-        assert_eq!(raw["prompt_tokens"], 4096);
-        assert_eq!(raw["completion_tokens"], 32);
-        assert_eq!(raw["total_tokens"], 4128);
-        assert_eq!(raw["cache_read_input_tokens"], 3000);
-        let before = raw.clone();
-        reconcile_billed_tokens(&mut raw, None, None, None);
-        assert_eq!(raw, before);
-        let mut zero = observed;
-        reconcile_billed_tokens(&mut zero, Some(2683), Some(18), Some(0));
-        assert_eq!(zero["cache_read_input_tokens"], 0);
         let mut real = None;
         sum_usage(
             &mut real,
             &json!({"prompt_tokens":100,"completion_tokens":5,"cache_read_input_tokens":95,"cache_creation_input_tokens":3}),
         );
-        let eff = effective_usage(&real.unwrap()).unwrap();
-        assert_eq!(eff["cache_read_input_tokens"], 95);
-        assert_eq!(eff["cache_creation_input_tokens"], 3);
-        assert!(eff.get("magpie_cache_unknown").is_none());
+        let real = real.unwrap();
+        assert_eq!(real["cache_read_input_tokens"], 95);
+        assert_eq!(real["cache_creation_input_tokens"], 3);
         // A zero token accounting heartbeat is not a real call.
         let mut none = None;
         sum_usage(&mut none, &json!({"prompt_tokens":0,"completion_tokens":0}));
@@ -2976,8 +3193,9 @@ mod tests {
             &mut agg,
             &mut cont,
             &template,
-            &mut |ev| events.push(ev),
+            &mut |ev| { events.push(ev); Ok(()) },
             &[],
+            TEST_IDLE,
         )
         .await
         .unwrap();
@@ -3022,12 +3240,16 @@ mod tests {
                 &mut agg,
                 &mut cont,
                 &template,
-                &mut |ev| match ev {
-                    V5StreamEvent::Queue(q) => sequence.push(format!("q:{q:?}")),
-                    V5StreamEvent::Text(t) => sequence.push(format!("text:{t}")),
-                    _ => {}
+                &mut |ev| {
+                    match ev {
+                        V5StreamEvent::Queue(q) => sequence.push(format!("q:{q:?}")),
+                        V5StreamEvent::Text(t) => sequence.push(format!("text:{t}")),
+                        _ => {}
+                    }
+                    Ok(())
                 },
                 &[],
+                TEST_IDLE,
             )
             .await
             .unwrap();
