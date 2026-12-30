@@ -298,6 +298,8 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
   const { notify, confirmAction } = useFeedback();
   const reportWorkBuddy = (text: string) => notify("error", "WorkBuddy 账号", text);
   const reportTrae = (text: string) => notify("error", "Trae 账号", text);
+  /** WorkBuddy account just added by browser login, until it becomes active. */
+  const [pendingWorkbuddyUid, setPendingWorkbuddyUid] = useState<string | null>(null);
   const [editingUid, setEditingUid] = useState<string | null>(null);
   const [providerTab, setProviderTab] = useStoredTab<"workbuddy" | "trae">(
     "a3switch.cloud-provider-tab", "workbuddy", ["workbuddy", "trae"]
@@ -440,6 +442,14 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
     () => sortAccounts(data?.accounts ?? [], workbuddySort, usages),
     [data?.accounts, workbuddySort, usages]
   );
+  // The pending notice only holds while that account is still in the pool and
+  // still not the active one (for example after an automatic switch or a
+  // reload).
+  useEffect(() => {
+    if (!pendingWorkbuddyUid) return;
+    const pending = data?.accounts.find((account) => account.uid === pendingWorkbuddyUid);
+    if (!pending || pending.active) setPendingWorkbuddyUid(null);
+  }, [data?.accounts, pendingWorkbuddyUid]);
   const sortedTraeAccounts = useMemo(
     () => sortAccounts(traeData?.accounts ?? [], traeSort, traeUsages),
     [traeData?.accounts, traeSort, traeUsages]
@@ -485,9 +495,22 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
       setData(next);
       setRenews({});
       void loadUsages(true);
-      const updated = next.accounts.find(a => a.uid === (account?.uid ?? next.activeUid));
+      const addedUid = next.addedUid ?? null;
+      const updated = next.accounts.find(a => a.uid === (account?.uid ?? addedUid ?? next.activeUid));
       if (account && !updated?.refreshable) reportWorkBuddy("未获得新的续期授权，请重新登录原账号。");
-      if (updated?.active) await onWorkbuddyChanged();
+      if (updated?.active) {
+        setPendingWorkbuddyUid(null);
+        await onWorkbuddyChanged();
+      } else if (addedUid && updated) {
+        // The login succeeded but only joined the pool: the current account
+        // is unchanged. Make that visible instead of leaving the page as it was.
+        setPendingWorkbuddyUid(addedUid);
+        notify(
+          "warning",
+          "WorkBuddy 新账号已入池，但未切换为当前",
+          `已添加「${updated.nickname || addedUid}」。当前账号未改变，请求仍使用原账号；点击「切换为当前」才会启用它。`,
+        );
+      }
     } catch (cause) {
       if (alive.current) reportWorkBuddy(reason(cause));
     } finally {
@@ -501,6 +524,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
     try {
       const next = await workbuddyCloudSwitch(account.uid);
       if (alive.current) setData(next);
+      if (alive.current) setPendingWorkbuddyUid(null);
       void loadUsages();
       await onWorkbuddyChanged();
     } catch (cause) {
@@ -528,6 +552,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
     try {
       const next = await workbuddyCloudRemove(account.uid);
       if (alive.current) setData(next);
+      if (alive.current && pendingWorkbuddyUid === account.uid) setPendingWorkbuddyUid(null);
       void loadUsages();
     } catch (cause) {
       if (alive.current) reportWorkBuddy(reason(cause));
@@ -852,6 +877,27 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
 
         {wbPool.controls}
 
+        {pendingWorkbuddyUid && (() => {
+          const pending = data?.accounts.find((account) => account.uid === pendingWorkbuddyUid);
+          if (!pending) return null;
+          return (
+            <div className="cloud-pending-notice" role="status" data-provider="workbuddy">
+              <span>
+                新登录的 <strong>{pending.nickname || maskUid(pending.uid)}</strong> 已加入账号池，但<b>尚未切换为当前账号</b>：
+                当前请求仍由「{data?.accounts.find((account) => account.active)?.nickname ?? "原账号"}」处理。
+              </span>
+              <button
+                type="button"
+                className="button button-primary"
+                disabled={busy !== null}
+                onClick={() => void switchAccount(pending)}
+              >
+                {busy === "switch:" + pending.uid ? "切换中…" : "切换为当前"}
+              </button>
+            </div>
+          );
+        })()}
+
         {loading && !data ? (
           <p className="empty">正在读取…</p>
         ) : !inTauri() ? (
@@ -915,6 +961,9 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
                         <strong>{account.nickname || "WorkBuddy"}</strong>
                         {wbPool.badge(account.uid)}
                         {account.active && <span className="cloud-badge">当前使用</span>}
+                        {!account.active && pendingWorkbuddyUid === account.uid && (
+                          <span className="cloud-badge cloud-badge-pending">新登录 · 未切换</span>
+                        )}
                         <button
                           type="button"
                           className="button button-quiet cloud-rename-button"

@@ -546,7 +546,7 @@ export type WorkBuddyCloudUsage = {
 export const workbuddyCloudAccounts = (refresh = false) =>
   call<WorkBuddyCloudAccounts>("workbuddy_cloud_accounts", { refresh });
 export const workbuddyCloudLogin = (expectedUid?: string) =>
-  call<WorkBuddyCloudAccounts>("workbuddy_cloud_login", { expectedUid });
+  call<WorkBuddyCloudAccounts & { addedUid?: string }>("workbuddy_cloud_login", { expectedUid });
 export const workbuddyCloudSwitch = (uid: string) =>
   call<WorkBuddyCloudAccounts>("workbuddy_cloud_switch", { uid });
 export const workbuddyCloudRemove = (uid: string) =>

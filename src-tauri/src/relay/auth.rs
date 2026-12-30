@@ -1356,8 +1356,13 @@ impl CredentialStore {
             .is_some_and(|entry| is_limited(&entry.limits, model, now))
     }
 
-    /// Switch away from a just-limited Trae account to a verified healthy
-    /// backup, guarded by the expected current login.
+    /// Switch away from a just-limited Trae account to the healthiest backup.
+    ///
+    /// Accounts limited for this model (or account-wide) are excluded. The
+    /// remaining candidates are tried in descending order of their remaining
+    /// credits, reading the same `ide_user_ent_usage` balance the account list
+    /// shows; a failed read sorts last and is not excluded. Guarded by the
+    /// expected current login.
     pub async fn failover_after_limit(
         &self,
         gateway: &super::gateway::Gateway,
@@ -1385,9 +1390,42 @@ impl CredentialStore {
                         .any(|limit| limit.is_active_for(Some(model), now))
             })
             .collect();
-        candidates.sort_by_key(|account| !account.refreshable);
+        // Remaining credits per candidate from the official balance endpoint.
+        let balances: std::collections::HashMap<String, f64> = {
+            let mut pairs = Vec::new();
+            for account in &candidates {
+                if let Some(credential) = self.cloud_credential_for(&account.uid).await {
+                    if let Ok(payload) = gateway.usage(&credential.token, &credential.user_id).await {
+                        if let Some(balance) = payload["balance_summary"][0]["total_balance"].as_f64() {
+                            if balance.is_finite() {
+                                pairs.push((account.uid.clone(), balance));
+                            }
+                        }
+                    }
+                }
+            }
+            pairs.into_iter().collect()
+        };
+        candidates.sort_by(|a, b| {
+            let balance = |account: &TraeCloudAccountView| balances.get(&account.uid).copied();
+            match (balance(a), balance(b)) {
+                (Some(x), Some(y)) => y
+                    .partial_cmp(&x)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.refreshable.cmp(&b.refreshable).reverse()),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.refreshable.cmp(&b.refreshable).reverse(),
+            }
+        });
         for account in candidates {
             if self.has_active_limit(&account.uid, Some(model)).await {
+                continue;
+            }
+            if balances
+                .get(&account.uid)
+                .is_some_and(|balance| *balance <= 0.0)
+            {
                 continue;
             }
             if !matches!(

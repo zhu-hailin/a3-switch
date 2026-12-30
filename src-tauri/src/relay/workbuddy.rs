@@ -1903,6 +1903,12 @@ impl WorkBuddy {
         Ok(())
     }
 
+    /// UID of the account a fresh browser login belongs to, as stored in the
+    /// vault. Used by the caller to tell the UI which row was just added.
+    pub fn login_account_key(login: &LoginResult) -> String {
+        account_key(&login.auth)
+    }
+
     pub async fn cloud_accounts(&self) -> Result<CloudAccountsView, WorkBuddyError> {
         let state = self.state.lock().await;
         let live = &state.active.auth;
@@ -2041,8 +2047,13 @@ impl WorkBuddy {
             .is_some_and(|entry| is_limited(&entry.limits, model, now))
     }
 
-    /// Switch away from a just-limited account to the first verified healthy
-    /// backup. Serialized per provider and guarded by the expected active UID.
+    /// Switch away from a just-limited account to the healthiest backup.
+    ///
+    /// Accounts limited for this model (or account-wide) are excluded. The
+    /// remaining candidates are tried in descending order of their remaining
+    /// credits, so a 429 moves to the richest healthy account rather than the
+    /// first stored one. Serialized per provider and guarded by the expected
+    /// active UID.
     pub async fn failover_after_limit(
         &self,
         failed_uid: &str,
@@ -2058,6 +2069,15 @@ impl WorkBuddy {
         }
         let now = chrono::Utc::now().timestamp();
         let view = self.cloud_accounts().await?;
+        // Remaining credits per account, from the same quota source the
+        // account list shows. Missing values sort last and are not excluded
+        // here; the liveness check below still rejects empty balances.
+        let balances: std::collections::HashMap<String, f64> = self
+            .cloud_usages(false)
+            .await
+            .into_iter()
+            .filter_map(|usage| usage.balance.map(|balance| (usage.uid, balance)))
+            .collect();
         let mut candidates: Vec<CloudAccountView> = view
             .accounts
             .into_iter()
@@ -2070,9 +2090,26 @@ impl WorkBuddy {
                         .any(|limit| limit.is_active_for(Some(model), now))
             })
             .collect();
-        candidates.sort_by_key(|account| !account.refreshable);
+        candidates.sort_by(|a, b| {
+            let balance = |account: &CloudAccountView| balances.get(&account.uid).copied();
+            match (balance(a), balance(b)) {
+                (Some(x), Some(y)) => y
+                    .partial_cmp(&x)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.refreshable.cmp(&b.refreshable).reverse()),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.refreshable.cmp(&b.refreshable).reverse(),
+            }
+        });
         for account in candidates {
             if self.has_active_limit(&account.uid, Some(model)).await {
+                continue;
+            }
+            if balances
+                .get(&account.uid)
+                .is_some_and(|balance| *balance <= 0.0)
+            {
                 continue;
             }
             if !matches!(self.check_pool_chat(&account.uid).await, Ok(Health::Ready)) {
@@ -5394,6 +5431,92 @@ async fn workbuddy_chat_probe_catches_refused_sessions_and_survives_busy_model()
         Health::Ready
     );
     assert!(calls.load(Ordering::SeqCst) >= 5);
+    server.abort();
+}
+
+/// A 429 moves to the richest healthy backup: limited accounts are excluded
+/// even when their balance is higher, zero-balance accounts are skipped, and
+/// remaining candidates run highest balance first.
+#[cfg(windows)]
+#[tokio::test]
+async fn failover_prefers_highest_balance_and_skips_limited_accounts() {
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route(
+            "/v3/config",
+            get(|| async { Json(json!({"data":{"agents":[{"models":["model-a"]}]}})) }),
+        )
+        .route(
+            "/billing/meter/get-user-resource-summary",
+            post(|headers: axum::http::HeaderMap| async move {
+                let token = headers["authorization"]
+                    .to_str()
+                    .unwrap_or_default()
+                    .trim_start_matches("Bearer token-");
+                let credits = match token {
+                    "a" => 3,
+                    "b" => 10,
+                    "c" => 50,
+                    "d" => 5,
+                    "e" => 100,
+                    "f" => 0,
+                    _ => 1,
+                };
+                Json(json!({"data":{"TotalCredits":credits}}))
+            }),
+        )
+        .route(
+            "/v2/chat/completions",
+            post(|| async {
+                "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\ndata: [DONE]\n\n"
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(AUTH_FILE_NAME);
+    wb_session::save(&path, &fake_auth(&base, "a", "a"), false).unwrap();
+    let client = WorkBuddy::from_path(dir.path(), path);
+    for uid in ["b", "c", "d", "e", "f"] {
+        client
+            .add_cloud_account(&fake_login(&base, uid, uid))
+            .await
+            .unwrap();
+    }
+    let until = chrono::Utc::now().timestamp() + 3600;
+    // e has the highest balance but is limited for this model: must be skipped.
+    client
+        .record_account_limit("e", Some("model-a"), until, "频率限制")
+        .await;
+    client
+        .record_account_limit("a", Some("model-a"), until, "频率限制")
+        .await;
+
+    let switched = client.failover_after_limit("a", "model-a").await.unwrap();
+    assert_eq!(switched.as_deref(), Some("c"), "应选择剩余额度最高的未限流账号 c");
+    assert_eq!(client.active_uid().await.as_deref(), Some("c"));
+
+    // c is now limited too: the next pick is b (10), not e (100, still limited).
+    client
+        .record_account_limit("c", Some("model-a"), until, "频率限制")
+        .await;
+    let switched = client.failover_after_limit("c", "model-a").await.unwrap();
+    assert_eq!(switched.as_deref(), Some("b"));
+
+    // Then d (5); f has zero balance and e stays limited, so nothing else is left.
+    client
+        .record_account_limit("b", Some("model-a"), until, "频率限制")
+        .await;
+    let switched = client.failover_after_limit("b", "model-a").await.unwrap();
+    assert_eq!(switched.as_deref(), Some("d"));
+    client
+        .record_account_limit("d", Some("model-a"), until, "频率限制")
+        .await;
+    assert_eq!(client.failover_after_limit("d", "model-a").await.unwrap(), None);
     server.abort();
 }
 

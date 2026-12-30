@@ -1155,7 +1155,7 @@ async fn workbuddy_cloud_accounts(
 async fn workbuddy_cloud_login(
     state: State<'_, AppState>,
     expected_uid: Option<String>,
-) -> Result<relay::workbuddy::CloudAccountsView, String> {
+) -> Result<serde_json::Value, String> {
     let session = state
         .workbuddy
         .begin_login()
@@ -1183,11 +1183,15 @@ async fn workbuddy_cloud_login(
         .add_cloud_account(&login)
         .await
         .map_err(|e| e.to_string())?;
-    state
+    let added_uid = relay::workbuddy::WorkBuddy::login_account_key(&login);
+    let view = state
         .workbuddy
         .cloud_accounts()
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let mut value = serde_json::to_value(view).map_err(|e| e.to_string())?;
+    value["addedUid"] = serde_json::Value::String(added_uid);
+    Ok(value)
 }
 
 /// Switch the active WorkBuddy login to a saved cloud account.
