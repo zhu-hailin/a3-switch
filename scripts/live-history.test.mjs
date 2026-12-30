@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { counts, fixture, totals, verify } from "./live-history.mjs";
+import { counts, fixture, printable, totals, verify } from "./live-history.mjs";
 
 test("independent questions and reproducible synthetic prefix", () => {
   const pair = "11223344,aabbccdd";
@@ -31,6 +31,15 @@ test("missing, zero and confirmed read use distinct denominators", () => {
 
 const send = { account: "u", session: "s", model: "deepseek-v4.1-flash-1214", effort: "low",
   refs: 4, messages: 1, input: "tool_results" };
+test("summary redaction keeps diagnostics but drops correlation tags", () => {
+  const row = { status: 403, failure: ["4011", "U002"], attempts: [{ ...send }] };
+  const output = JSON.stringify(printable(row));
+  assert(!output.includes('"account"') && !output.includes('"session"'));
+  assert(output.includes("4011") && output.includes("tool_results"));
+  assert.equal(row.attempts[0].account, "u");
+  assert.equal(row.attempts[0].session, "s");
+});
+
 const path = { attempts: [send], resume: true, group: "tool", messages: 3 };
 const absent = { observed: false, total: null, output: null, read: null, write: null };
 
@@ -94,14 +103,17 @@ async function simulate(t, mode, { disabled = false, mutate } = {}) {
       if (!ids.has(id)) ids.set(id, ids.size + 1);
       const resume = m.length > 1 && snapshots.has(id) && !disabled;
       snapshots.add(id);
-      const call = tools && m.length === 1;
+      const budget = mode === "reminder";
+      const call = tools && m.length === (budget ? 2 : 1);
+      const lastInput = m.at(budget ? -2 : -1);
+      const toolReply = lastInput.content?.[0]?.type === "tool_result";
       const codes = m[0].content.match(/[a-f0-9]{8}/g);
       const content = call ? { type: "tool_use", id: "mock", name: "lookup", input: { item: "book" } } :
-        { type: "text", text: tools ? m.at(-1).content[0].content.slice(-8) :
+        { type: "text", text: toolReply ? lastInput.content[0].content.slice(-8) : budget ? codes[0] :
           m.length === 1 ? "4" : codes[(m.length - 3) / 2] };
       const send = { type: "send", account: "mock", session: ids.get(id), model: model.split("（")[0],
-        effort: reasoning_effort, refs: resume ? 2 : 0, messages: resume ? 1 : m.length,
-        input: tools && resume ? "tool_results" : "user_message" };
+        effort: reasoning_effort, refs: resume ? 2 : 0, messages: resume ? (budget ? 2 : 1) : m.length,
+        input: toolReply && resume ? "tool_results" : "user_message" };
       const stream = { input: 9, output: 1, read: 7, write: null };
       const billing = { ...stream, read: 0 };
       const usage = { input_tokens: 9, output_tokens: 1, cache_read_input_tokens: 0,
@@ -110,6 +122,7 @@ async function simulate(t, mode, { disabled = false, mutate } = {}) {
         { type: "stream", observed: true, total: 9, output: 1, read: 7, write: null },
         { type: "bill", total: 9, output: 1, read: 0, write: null, credit: null }],
         trace: { n: ++n, ...counts(usage) } };
+      if (mode === "raw") data[slot].events = [];
       if (requests.length === 3) mutate?.({ send, content, usage });
       res.end(JSON.stringify({ content: [content], stop_reason: call ? "tool_use" : "end_turn", usage }));
     });
@@ -142,6 +155,20 @@ for (const mode of ["paired", "cross"]) {
     assert.deepEqual(paths, [...text, "tool1-", "tool2+"]);
   });
 }
+
+test("reminder sends a tool result then a user question with updated budgets", async t => {
+  const { exit, rows, stderr } = await simulate(t, "reminder");
+  assert.equal(exit, 0, stderr);
+  assert.deepEqual(rows.map(r => [r.turn, r.attempts[0].input, r.attempts[0].messages]),
+    [[1, "user_message", 2], [2, "tool_results", 2], [3, "user_message", 2]]);
+});
+
+test("raw checks one explicitly selected route", async t => {
+  const { exit, requests, stderr } = await simulate(t, "raw");
+  assert.equal(exit, 0, stderr);
+  assert.equal(requests.length, 1);
+  assert.equal(JSON.parse(requests[0].body).trae_channel, "raw");
+});
 
 test("correct answers with history disabled stop at first missed resume", async t => {
   const { exit, rows, stderr } = await simulate(t, "paired", { disabled: true });

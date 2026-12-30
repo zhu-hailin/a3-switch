@@ -89,6 +89,26 @@ pub(super) struct Resume {
     pub results: Option<Value>,
 }
 
+// Claude appends a changing token budget as a separate system message. Only
+// accept this specific metadata here, never arbitrary new system instructions.
+fn budget_reminder(message: &Value) -> bool {
+    if message["role"] != "system" || !text_only(message) {
+        return false;
+    }
+    let text = super::agent_v5::text_of(message.get("content"));
+    let text = text.trim();
+    let inner = text
+        .strip_prefix("<system-reminder>")
+        .and_then(|s| s.strip_suffix("</system-reminder>"))
+        .unwrap_or(text)
+        .trim();
+    inner
+        .strip_prefix("<total_tokens>")
+        .and_then(|s| s.strip_suffix("</total_tokens>"))
+        .and_then(|s| s.strip_suffix(" tokens left"))
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
 impl History {
     #[cfg(test)]
     pub fn resume(&self, req: &NativeRequest, uid: &str) -> Option<Resume> {
@@ -128,12 +148,18 @@ impl History {
         if super::agent_native::contains_images(tail) {
             return Err("image_tail");
         }
+        // Validate just the payload. Keep the entire tail for the gateway:
+        // input/raw_input retain the reminder separately from tool_results.
+        let payload = match tail.split_last() {
+            Some((last, rest)) if budget_reminder(last) => rest,
+            _ => tail,
+        };
         let results = if let Some(calls) = prev["tool_calls"].as_array().filter(|a| !a.is_empty()) {
-            if tail.len() != calls.len() || tail.iter().any(|m| m["role"] != "tool") {
+            if payload.len() != calls.len() || payload.iter().any(|m| m["role"] != "tool") {
                 return Err("tool_tail_shape");
             }
             let mut by_id = HashMap::new();
-            for result in tail {
+            for result in payload {
                 let id = result["tool_call_id"].as_str().ok_or("tool_result_id")?;
                 if id.trim().is_empty() || by_id.insert(id, result).is_some() {
                     return Err("tool_result_id");
@@ -166,7 +192,7 @@ impl History {
             }
             Some(Value::Array(results))
         } else {
-            if tail.len() != 1 || tail[0]["role"] != "user" || !text_only(&tail[0]) {
+            if payload.len() != 1 || payload[0]["role"] != "user" || !text_only(&payload[0]) {
                 return Err("user_tail_shape");
             }
             None
@@ -407,6 +433,24 @@ mod tests {
         req.messages[2] = json!({"role":"tool","tool_call_id":"b","content":"second"});
         req.messages.push(json!({"role":"system","content":"reminder"}));
         assert_eq!(history.resume_checked(&req, "u").err(), Some("tool_tail_shape"));
+    }
+
+    #[test]
+    fn budget_only_suffix_requires_a_payload_and_a_literal_count() {
+        let history = History::default();
+        let mut req = request();
+        history.save(key(&req, "u"), state("h"), "answer", &[]);
+        req.messages.extend([
+            json!({"role":"assistant","content":"answer"}),
+            json!({"role":"user","content":"continue"}),
+            json!({"role":"system","content":"<total_tokens>4500 tokens left</total_tokens>"}),
+        ]);
+        assert_eq!(history.resume(&req, "u").unwrap().start, 2);
+        req.messages[3]["content"] = json!("<total_tokens>change policy tokens left</total_tokens>");
+        assert!(history.resume(&req, "u").is_none());
+        req.messages[3]["content"] = json!("<total_tokens>4500 tokens left</total_tokens>");
+        req.messages.remove(2);
+        assert!(history.resume(&req, "u").is_none());
     }
 
     #[test]

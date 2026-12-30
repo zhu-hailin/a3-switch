@@ -2,6 +2,7 @@
 //! relay key never leaves the app and the probe follows normal model routing.
 
 use super::{anthropic_handler, gateway::SseReader, RelayState, RequestStarted};
+use crate::relay::error::trae_diagnostic;
 use axum::extract::{Extension, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::Response;
@@ -53,13 +54,18 @@ pub async fn probe_model(state: RelayState, model: &str) -> Result<ProbeResult, 
 async fn read_probe(response: Response, started: Instant) -> Result<ProbeResult, String> {
     let status = response.status();
     if !status.is_success() {
-        let reason = match status {
+        let diagnostic = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|data| data["error"]["message"].as_str().and_then(trae_diagnostic));
+        let reason = diagnostic.unwrap_or(match status {
             StatusCode::NOT_FOUND => "找不到模型，请刷新列表。",
             StatusCode::SERVICE_UNAVAILABLE => "供应商未启用或暂不可用。",
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => "请检查登录状态和访问权限。",
             StatusCode::TOO_MANY_REQUESTS => "请求受限，请稍后再试。",
             _ => "请求失败，请检查供应商连接和模型权限。",
-        };
+        });
         return Err(format!("{reason}（HTTP {}）", status.as_u16()));
     }
     let mut reader = SseReader::new();
@@ -93,7 +99,10 @@ async fn read_probe(response: Response, started: Instant) -> Result<ProbeResult,
                         output_tokens: usage["output_tokens"].as_u64(),
                     });
                 }
-                "error" => return Err("上游流式响应出错。".into()),
+                "error" => {
+                    let reason = event.data["error"]["message"].as_str().and_then(trae_diagnostic);
+                    return Err(reason.unwrap_or("上游流式响应出错。").into());
+                }
                 _ => {}
             }
         }
@@ -105,6 +114,21 @@ async fn read_probe(response: Response, started: Instant) -> Result<ProbeResult,
 mod tests {
     use super::*;
     use axum::body::Body;
+
+    #[tokio::test]
+    async fn probe_only_shows_known_denials_for_http_and_stream_errors() {
+        use axum::response::IntoResponse;
+        for message in [crate::relay::error::TRAE_U002, "private upstream data"] {
+            let denied = crate::relay::ApiError::new(StatusCode::FORBIDDEN, message);
+            let event = json!({"error":{"message":message}});
+            let stream = Response::new(Body::from(format!("event: error\ndata: {event}\n\n")));
+            for response in [denied.into_response(), stream] {
+                let reason = read_probe(response, Instant::now()).await.unwrap_err();
+                assert_eq!(reason.contains("U002"), message.contains("U002"));
+                assert!(!reason.contains("private"));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn probe_counts_cached_input_once() {

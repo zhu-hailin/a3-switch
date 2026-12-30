@@ -39,6 +39,22 @@ pub enum GatewayError {
     Other(String),
 }
 
+pub(super) const CERTIFICATE_ERROR: &str =
+    "Trae 网关 TLS 证书校验失败，请检查系统时间及代理的 HTTPS 解密设置。";
+
+fn certificate_error(error: &dyn std::error::Error) -> bool {
+    // reqwest hides the TLS cause behind a generic request error. Only
+    // classify the source chain, never expose a URL or certificate details.
+    let mut cause = error.source();
+    while let Some(err) = cause {
+        if err.to_string().contains("invalid peer certificate") {
+            return true;
+        }
+        cause = err.source();
+    }
+    false
+}
+
 pub struct GatewayConfig {
     pub base_url: String,
     pub ide_version: String,
@@ -921,10 +937,17 @@ impl Gateway {
             let response = sent
                 .send()
                 .await
-                .map_err(|e| ApiError::upstream(format!("Trae v5 工具轮次连接失败: {e}")))?;
+                .map_err(|e| if certificate_error(&e) {
+                    ApiError::upstream(CERTIFICATE_ERROR)
+                } else {
+                    ApiError::upstream(format!("Trae v5 工具轮次连接失败: {e}"))
+                })?;
             let status = response.status();
             if !status.is_success() {
                 let text = response.text().await.unwrap_or_default();
+                if let Some(denied) = super::error::trae_http_denial(status.as_u16(), &text) {
+                    return Err(denied);
+                }
                 return Err(ApiError::upstream(format!(
                     "Trae v5 工具轮次 HTTP {}: {}",
                     status.as_u16(),
@@ -1501,6 +1524,9 @@ impl Gateway {
             }
             match build(&self.http).send().await {
                 Ok(response) => return Ok(response),
+                Err(e) if certificate_error(&e) => {
+                    return Err(GatewayError::Transport(CERTIFICATE_ERROR.into()));
+                }
                 Err(e) => {
                     let retryable = e.is_connect() || (read_only && (e.is_timeout() || e.is_request()));
                     last = Some(e.to_string());
@@ -2544,6 +2570,56 @@ mod native_image_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 6);
     }
 
+    #[test]
+    fn history_resumes_claude_tool_results_with_budget_metadata() {
+        use crate::relay::convert::{from_anthropic, ToolFragment};
+        let g = fake_gateway("http://127.0.0.1:1");
+        let mut body = json!({
+            "model":"deepseek-v4.1-flash-1214",
+            "tools":[{"name":"lookup","input_schema":{"type":"object","properties":{}}}],
+            "messages":[
+                {"role":"user","content":"first-secret"},
+                {"role":"system","content":"<total_tokens>5400 tokens left</total_tokens>"}
+            ]
+        });
+        let prepare = |body: &Value| {
+            let req = from_anthropic(body, &[]).unwrap();
+            g.prepare_native_v5(&NativeRequest {
+                requested_model: body["model"].as_str().unwrap().into(),
+                messages: req.messages,
+                tools: req.tools,
+                choice: None,
+                effort: Effort::Auto,
+                session_seed: "budget".into(),
+            }, &cred(), None).unwrap()
+        };
+        let first = prepare(&body);
+        let mut state = first.continuation;
+        state.context_id = "run".into();
+        state.history_ids = vec!["h1".into(), "h2".into()];
+        let call = ToolFragment {
+            index: 0, id: "t".into(), name: "lookup".into(), arguments: "{}".into(),
+        };
+        g.history.save(first.history_key, state, "", &[call]);
+        let reminder = "<system-reminder><total_tokens>5000 tokens left</total_tokens></system-reminder>";
+        body["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":[{"type":"tool_use","id":"t","name":"lookup","input":{}}]}),
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"receipt"}]}),
+            json!({"role":"system","content":[{"type":"text","text":reminder}]}),
+        ]);
+        let t = prepare(&body).template;
+        assert_eq!(t["history_id_list"], json!(["h1","h2"]));
+        assert!(!t.to_string().contains("first-secret"));
+        assert_eq!(t["input"]["tool_results"]["results"][0]["content"], "receipt");
+        let vars = &t["run_context"]["base_render_context"]["render_context"]["variables"];
+        let vars: Value = serde_json::from_str(vars.as_str().unwrap()).unwrap();
+        assert!(vars["raw_input"].as_str().unwrap().ends_with(reminder));
+        body["messages"][3]["content"][0]["is_error"] = json!(true);
+        let replay = prepare(&body).template;
+        assert_eq!(replay["history_id_list"], json!([]));
+        assert!(replay["input"].to_string().contains("[Tool error]"));
+    }
+
     #[tokio::test]
     async fn history_resume_is_scoped_and_missing_replays_only_before_output() {
         let g = fake_gateway("http://127.0.0.1:1");
@@ -2581,6 +2657,7 @@ mod native_image_tests {
             assert!(!t["run_context"].is_null() && t["context_id"].is_null());
             assert!(!t["input"].to_string().contains("first-secret"));
             assert!(t["input"].to_string().contains("next-question"));
+            let turn = t["turn"].clone();
             let mut wire = String::new();
             if late {
                 wire.push_str("event: output_text_delta\ndata: {\"delta\":\"partial\"}\n\n");
@@ -2589,8 +2666,18 @@ mod native_image_tests {
             let sent = std::cell::Cell::new(0);
             let result = agent_v5::run_v5_stream(
                 (axum::http::Response::new(wire).into(), receipt, vec![]),
-                |_, _, _, _| {
+                |sealed, _, _, _| {
                     sent.set(sent.get() + 1);
+                    let key = agent_native::reveal_root_key().unwrap();
+                    let text = agent_native::unseal_with(&sealed, &key).unwrap();
+                    let full: Value = serde_json::from_str(&text).unwrap();
+                    assert_eq!(full["turn"], turn);
+                    assert_eq!(full["history_id_list"], json!([]));
+                    assert!(full["input"].to_string().contains("first-secret"));
+                    let vars = &full["run_context"]["base_render_context"]["render_context"]["variables"];
+                    let vars: Value = serde_json::from_str(vars.as_str().unwrap()).unwrap();
+                    let memory: Value = serde_json::from_str(vars["external_memory_context"].as_str().unwrap()).unwrap();
+                    assert_eq!(memory["requestId"], turn["user_message_id"]);
                     Box::pin(async {
                         Ok(axum::http::Response::new(
                             "event: request_completion\ndata: {\"finish_reason\":\"stop\",\"status\":\"completed\"}\n\n".to_owned()

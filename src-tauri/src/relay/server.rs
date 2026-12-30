@@ -1052,6 +1052,9 @@ async fn collect_stream(
                 }
             }
             "error" => {
+                if let Some(denied) = super::error::trae_denial(&ev.data) {
+                    return Err(denied);
+                }
                 upstream_error = Some(
                     ev.data
                         .get("message")
@@ -2315,8 +2318,8 @@ async fn openai_handler(
                     );
                 }
                 Err(e) => {
-                    let payload =
-                        json!({"error": {"message": e.message, "type": "upstream_error"}});
+                    let kind = if e.status == StatusCode::FORBIDDEN { "permission_error" } else { "upstream_error" };
+                    let payload = json!({"error": {"message": e.message, "type": kind}});
                     let _ = tx.send(Ok(sse_bytes(&payload)));
                 }
             }
@@ -2983,9 +2986,10 @@ impl AnthropicStreamer {
     }
 
     fn error(&self, error: ApiError) {
+        let kind = if error.status == StatusCode::FORBIDDEN { "permission_error" } else { "api_error" };
         self.emit(
             "error",
-            json!({"type": "error", "error": {"type": "api_error", "message": error.message}}),
+            json!({"type": "error", "error": {"type": kind, "message": error.message}}),
         );
     }
 
@@ -4418,6 +4422,25 @@ mod tests {
             .unwrap();
         assert_eq!(result.text_parts, ["你好🌏"]);
         assert_eq!(result.usage.get("prompt_tokens"), Some(&json!(123)));
+    }
+
+    #[tokio::test]
+    async fn trae_rejected_generation_is_not_a_bad_gateway() {
+        let body = r#"{"code":4011,"message":"access_rejected [U002]","detail":"private"}"#;
+        let direct = ApiError::from(gateway::GatewayError::Http { status: 403, body: body.into() });
+        assert_eq!(direct.status, StatusCode::FORBIDDEN);
+        assert!(direct.message.contains("U002") && !direct.message.contains("private"));
+        for (data, status) in [
+            (body, StatusCode::FORBIDDEN),
+            (r#"{"error":{"code":"4011","message":"private"}}"#, StatusCode::FORBIDDEN),
+            (r#"{"code":5000,"message":"server busy"}"#, StatusCode::BAD_GATEWAY),
+        ] {
+            let response = axum::http::Response::new(format!("event: error\ndata: {data}\n\n"));
+            let err = collect_stream(response.into(), &mut StreamResult::new(), |_| Ok(()))
+                .await.unwrap_err();
+            assert_eq!(err.status, status);
+            assert!(!err.message.contains("private"));
+        }
     }
 
     #[tokio::test]

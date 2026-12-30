@@ -1,0 +1,84 @@
+id:1
+event:context_config
+data:{"context_id":"ctx_117f2b15-3943-444e-9559-48609e604eee","agent":{"agent_type":"chat_v3","agent_id":"chat_v3","agent_name":"Chat","function":"chat_v3","is_custom_model":false,"provider":"","mode_type":0,"config_source":1,"access_type":0,"runtime_config":{"sub_agent_concurrency":{"enabled":false,"limit":5}}},"model":{"config_name":"deepseek-v4.1-flash-1214","model_name":"deepseek-v4.1-flash-1214__dev","extra_config":"{\"apply_file_path\":true,\"enable_invalid_json_hint\":true,\"is_new_pe\":true,\"native_function_call\":true,\"use_v2_process\":true}","model_extra_config":"{\"cloud_agent_snippet_content_max_char_count\":20000,\"enable_content_loop_detection\":true,\"enable_duplicated_tool_calls_reminder\":true,\"enable_exec_tools\":false,\"enable_exec_tools_unify\":false,\"enable_inject_chat_memory_variables\":true,\"enable_llm_error_model_degrade\":true,\"enable_restate_chat_memory_when_render_summary\":true,\"enable_retry_after_content_loop\":true,\"enable_retry_after_reasoning_loop\":true,\"enable_search_replace_apply_in_chat\":true,\"exec_tools_runtime\":{\"enabled\":false,\"tools\":[]},\"model_degrade_config\":{\"config_name\":\"Doubao-Seed-2.1-Turbo\"},\"model_retry_policy\":{\"enable_tool_call_reconcile\":true,\"enable_retry_after_transport_failure\":true,\"max_consecutive_retry_count\":5,\"retryable_stream_error_codes\":[-1,3003,3004,987]},\"pass_all_extra_info\":true,\"repeated_toolcall_interrupt_count\":8,\"repeated_toolcall_override_count\":5,\"spinning_detector\":{\"enabled\":true,\"treatment\":\"replan\",\"r1_min_cumulative_reads\":35,\"r2_min_segment_reads\":25,\"r3_min_segment_calls\":60,\"max_read_file_identities\":512,\"max_processed_events\":256,\"hash_salt\":\"spinning-detector-v1\"},\"stop_duplicated_tool_calls\":true,\"text_to_image_model\":\"seedream_5_5\",\"v2_max_toolcall_chars\":30000,\"v2_search_codebase_use_opt_logic\":true,\"v3_compaction_token_limit_ratio\":0.9,\"v3_disable_nfc_dummy_tool\":true,\"v3_enable_ask_user_question_tool\":false,\"v3_enable_skill_tool\":true,\"v3_enable_web_fetch_tool\":true,\"v3_grep_max_result_chars\":20000,\"v3_ls_max_result_chars\":20000,\"v3_micro_compact_config\":{\"gap_new_session_keep_rounds\":1,\"supported_tools\":[\"SearchCodebase\",\"GetDiagnostics\",\"OpenPreview\",\"Read\",\"Grep\",\"Glob\",\"LS\",\"Edit\",\"Write\",\"SearchReplace\",\"apply_patch\",\"Shell\",\"RunCommand\",\"CheckCommandStatus\",\"exec_command\",\"write_stdin\",\"WebSearch\",\"WebFetch\"]},\"v3_padding_line_num_before_line_content\":false,\"v3_read_enable_truncation\":false,\"v3_read_max_content_byte_size\":65536,\"v3_snippet_content_max_char_count\":20000,\"v3_solo_coder_compaction_restore_char_budget\":10000,\"v3_solo_coder_compaction_restore_item_char_budget\":4000,\"v3_solo_coder_compaction_restore_reading_nums\":5,\"v3_solo_coder_compaction_restore_skill_nums\":3,\"v3_solo_coder_cumulative_compaction_strategy\":\"compact_with_separate_model\"}","max_turn":70,"prompt_max_tokens":318000,"max_tokens":32000,"multimodal":true,"tool_response_multimodal":false,"effective_config_id":"sha256:35baf90d54bbe34dd13f600fc66139f341ace160cb4ec2c070cd582656c2165a","prompt_version":"sha256:ffe9b48c36eea7432d870751bd7b140420d4cc92bf02652e68bc3a8c229a8a11","output_length_recovery":{"enabled":true,"max_continuations":3},"display_name":"DeepSeek-V4.1-Flash-1214"}}
+
+id:2
+event:tool_schema_snapshot
+data:{"agent_id":"chat_v3","groups":[]}
+
+id:3
+event:history
+data:{"history":{"history_id":"6b3509d79bbd16190caf2fc3","conversation_id":"89779a9b2d724637a798fa2946f4a254","session_id":"4e04e2e97b4051552306b4cd","task_id":"","agent_run_id":"arun_da50e5286ce9a35d09f6","is_deleted":false,"messages":"{\"sp_hash\":\"c7c647b7774adf3f230352daac15875364a784570a251de32a8d3b10266c5180\",\"session_initial_part_message_index\":0,\"session_initial_part_content_index\":0,\"session_initial_part_start_index\":1,\"session_initial_part_end_index\":975,\"raw_messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"\\n\\u003csystem-reminder\\u003e\\nAs you answer the user's questions, you can use the following context:\\n\\n\\u003cenv\\u003e\\nYou have been invoked in the following environment:\\n- Primary working directory: \\n\\n- Operating system:  windows\\n- Today's date: 2026-12-30\\n- Assistant knowledge cutoff is August 2025.\\n- You are powered by the model named DeepSeek-V4.1-Flash-1214.\\n\\u003c/env\\u003e\\n\\n# important-instruction-reminders\\nDo what has been asked; nothing more, nothing less.\\nNEVER create files unless they're absolutely necessary for achieving your goal.\\nALWAYS prefer editing an existing file to creating a new one.\\nNEVER proactively create documentation files (*.md) or README files. Only create documentation files if explicitly requested by the User.\\n\\n    IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context or otherwise consider it in your response unless it is highly relevant to your task. Most of the time, it is not relevant.\\n\\n\\u003c/system-reminder\\u003e\\n\\n\\n\\n\\n\\n\",\"image_url\":null,\"cache_control\":null,\"video_url\":null,\"tool_name\":null},{\"type\":\"text\",\"text\":\"\\n\\u003csystem-reminder\\u003e\\n\\n# Response Language Settings\\nYou MUST follow these language requirements when responding to the user:\\n- Always use the same language as the user's latest message unless user explicitly asks.\\n- For code comments, follow the same language rule unless explicitly instructed otherwise\\n- Maintain consistency in language throughout the conversation\\n\\n\\u003c/system-reminder\\u003e\\n\\n\",\"image_url\":null,\"cache_control\":null,\"video_url\":null,\"tool_name\":null},{\"type\":\"text\",\"text\":\"\\n\\u003cuser_input\\u003e\\nReply with exactly OK\\n\\u003c/user_input\\u003e\\n\\n\\n\\n\\n\\n\",\"image_url\":null,\"cache_control\":null,\"video_url\":null,\"tool_name\":null}],\"name\":null,\"tool_call_id\":null,\"tool_calls\":null,\"extra_info\":null}],\"mode\":\"Raw\",\"raw_user_input\":\"Reply with exactly OK\"}","token_usage":0,"summary":"","created_at":1798638039,"updated_at":1798638039,"source":"user_input","user_id":"<account-uid>","agent_type":"chat_v3","item_summary":"","item_token_usage":430,"expired_at":1798724439,"history_source":"server","summarized_above":false,"micro_compacted":false,"privacy_mode":false,"parent_run_id":"","tenant_id":"","metadata":{"agent_id":"chat_v3","config_name":"deepseek-v4.1-flash-1214","gpt_permissions_settings_snapshot":"{\"sandbox_mode_enabled\":false,\"sandbox_network_config\":\"\",\"enable_exec_command_proactive_permission_request\":false,\"approvals_reviewer\":\"user\"}","v5_input_render":"{\"variables\":{\"automation_memory_context\":null,\"automation_memory_path\":null,\"browser_use\":null,\"chat_memory_context\":null,\"core_memories\":\"\",\"core_memory\":\"\",\"current_file_path\":null,\"cursor_line\":null,\"enable_automation_memory\":null,\"enable_ralph_loop_mode\":null,\"file_path\":null,\"has_current_file\":false,\"is_scheduled_task\":null,\"new_diagnostics\":\"\",\"ralph_loop_has_new_user_input\":null,\"ralph_loop_task_last_turn_mark_done\":null,\"ralph_loop_tasks_md_exists\":null,\"scheduled_task_id\":null,\"scheduled_task_name\":null,\"slash_browser_use\":null,\"slash_computer\":null,\"slash_goal\":null,\"system_reminder_switch_ralph_loop_review_phase\":null,\"system_reminder_switch_ralph_loop_spec_phase\":null,\"system_reminder_switch_ralph_loop_work_phase\":null},\"date\":\"2026-12-30\",\"upload_dir\":\"\",\"init_command\":false,\"intent_result\":{}}","v5_reference_usage":"{\"items\":[],\"environment_context_used\":true}"},"micro_compact_strategy":""}}
+
+id:4
+event:context_config
+data:{"context_id":"ctx_117f2b15-3943-444e-9559-48609e604eee","agent":{"agent_type":"chat_v3","agent_id":"chat_v3","agent_name":"Chat","function":"chat_v3","is_custom_model":false,"provider":"","mode_type":0,"config_source":1,"access_type":0,"runtime_config":{"sub_agent_concurrency":{"enabled":false,"limit":5}}},"model":{"config_name":"deepseek-v4.1-flash-1214","model_name":"deepseek-v4.1-flash-1214__dev","extra_config":"{\"apply_file_path\":true,\"enable_invalid_json_hint\":true,\"is_new_pe\":true,\"native_function_call\":true,\"use_v2_process\":true}","model_extra_config":"{\"cloud_agent_snippet_content_max_char_count\":20000,\"enable_content_loop_detection\":true,\"enable_duplicated_tool_calls_reminder\":true,\"enable_exec_tools\":false,\"enable_exec_tools_unify\":false,\"enable_inject_chat_memory_variables\":true,\"enable_llm_error_model_degrade\":true,\"enable_restate_chat_memory_when_render_summary\":true,\"enable_retry_after_content_loop\":true,\"enable_retry_after_reasoning_loop\":true,\"enable_search_replace_apply_in_chat\":true,\"exec_tools_runtime\":{\"enabled\":false,\"tools\":[]},\"minimal_mode\":{\"enabled\":false},\"model_degrade_config\":{\"config_name\":\"Doubao-Seed-2.1-Turbo\"},\"model_retry_policy\":{\"enable_retry_after_transport_failure\":true,\"enable_tool_call_reconcile\":true,\"max_consecutive_retry_count\":5,\"retryable_stream_error_codes\":[-1,3003,3004,987]},\"pass_all_extra_info\":true,\"repeated_toolcall_interrupt_count\":8,\"repeated_toolcall_override_count\":5,\"spinning_detector\":{\"enabled\":true,\"hash_salt\":\"spinning-detector-v1\",\"max_processed_events\":256,\"max_read_file_identities\":512,\"r1_min_cumulative_reads\":35,\"r2_min_segment_reads\":25,\"r3_min_segment_calls\":60,\"treatment\":\"replan\"},\"stop_duplicated_tool_calls\":true,\"text_to_image_model\":\"seedream_5_5\",\"v2_max_toolcall_chars\":30000,\"v2_search_codebase_use_opt_logic\":true,\"v3_compaction_token_limit_ratio\":0.9,\"v3_disable_nfc_dummy_tool\":true,\"v3_enable_ask_user_question_tool\":false,\"v3_enable_skill_tool\":true,\"v3_enable_web_fetch_tool\":true,\"v3_grep_max_result_chars\":20000,\"v3_ls_max_result_chars\":20000,\"v3_micro_compact_config\":{\"gap_new_session_keep_rounds\":1,\"supported_tools\":[\"SearchCodebase\",\"GetDiagnostics\",\"OpenPreview\",\"Read\",\"Grep\",\"Glob\",\"LS\",\"Edit\",\"Write\",\"SearchReplace\",\"apply_patch\",\"Shell\",\"RunCommand\",\"CheckCommandStatus\",\"exec_command\",\"write_stdin\",\"WebSearch\",\"WebFetch\"]},\"v3_padding_line_num_before_line_content\":false,\"v3_read_enable_truncation\":false,\"v3_read_max_content_byte_size\":65536,\"v3_snippet_content_max_char_count\":20000,\"v3_solo_coder_compaction_restore_char_budget\":10000,\"v3_solo_coder_compaction_restore_item_char_budget\":4000,\"v3_solo_coder_compaction_restore_reading_nums\":5,\"v3_solo_coder_compaction_restore_skill_nums\":3,\"v3_solo_coder_cumulative_compaction_strategy\":\"compact_with_separate_model\"}","max_turn":70,"prompt_max_tokens":318000,"max_tokens":32000,"multimodal":true,"tool_response_multimodal":false,"effective_config_id":"sha256:35baf90d54bbe34dd13f600fc66139f341ace160cb4ec2c070cd582656c2165a","prompt_version":"sha256:ffe9b48c36eea7432d870751bd7b140420d4cc92bf02652e68bc3a8c229a8a11","output_length_recovery":{"enabled":true,"max_continuations":3},"display_name":"DeepSeek-V4.1-Flash-1214"}}
+
+id:5
+event:tool_schema_snapshot
+data:{"agent_id":"chat_v3","groups":[]}
+
+id:6
+event:metadata
+data:{"model":"deepseek-v4.1-flash-1214__dev","allowed_tool_names":[],"allowed_deferred_tool_names":null}
+
+id:7
+event:context_usage
+data:{"items":[],"environment_context_used":true}
+
+id:8
+event:timing_cost
+data:{"config_name":"deepseek-v4.1-flash-1214","gateway_preprocess_timing":86,"gateway_server_processing_time":761,"agent_middleware_timing":10,"agent_preprocess_timing":168,"agent_postprocess_timing":0,"model_timing":{"name":"llm_raw_chat_v2","preprocess_timing":86,"postprocess_timing":0,"queue_timing":22,"platform_first_token_timing":557,"account_type":"","is_retry":false,"middleware_processing_time":111,"server_processing_time":941,"first_sse_event_time":755,"preprocessing_detail":{"check_risk":21,"build_llm_prompt":0,"chat_completion_prepare":0,"other":65},"platform_detail":{"preprocess_timing":0,"first_token_timing":0,"network_latency":0,"provider_first_token":0,"provider_network_latency":0,"other":0},"post_processing_detail":{"post_security_check":0,"other":0},"provider_model_name":"ep-20261216214014-ms7nf"}}
+
+id:9
+event:reasoning_delta
+data:{"delta":"The"}
+
+id:10
+event:reasoning_delta
+data:{"delta":" user says \"Reply"}
+
+id:11
+event:reasoning_delta
+data:{"delta":" with exactly OK\"."}
+
+id:12
+event:reasoning_delta
+data:{"delta":" Just"}
+
+id:13
+event:reasoning_delta
+data:{"delta":" reply"}
+
+id:14
+event:reasoning_delta
+data:{"delta":" OK"}
+
+id:15
+event:reasoning_delta
+data:{"delta":"."}
+
+id:16
+event:output_text_delta
+data:{"delta":"OK"}
+
+id:17
+event:token_usage
+data:{"name":"","prompt_tokens":3808,"completion_tokens":15,"total_tokens":3823,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"reasoning_tokens":13,"prompt_tokens_total":0,"completion_tokens_total":0,"total_tokens_total":0,"cache_creation_input_tokens_total":0,"cache_read_input_tokens_total":0,"reasoning_tokens_total":0,"cluster":"normal_context"}
+
+id:18
+event:reasoning_done
+data:{}
+
+id:19
+event:output_text_done
+data:{}
+
+id:20
+event:history
+data:{"history":{"history_id":"6b3509d89c4c84ad5fd6cc23","conversation_id":"89779a9b2d724637a798fa2946f4a254","session_id":"4e04e2e97b4051552306b4cd","task_id":"","agent_run_id":"arun_da50e5286ce9a35d09f6","is_deleted":false,"messages":"{\"raw_messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"OK\",\"image_url\":null,\"cache_control\":null,\"video_url\":null,\"tool_name\":null}],\"name\":null,\"tool_call_id\":null,\"tool_calls\":[],\"extra_info\":{\"model\":\"ep-20261216214014-ms7nf\",\"model_name\":\"deepseek-v4.1-flash-1214__dev\",\"version\":1,\"content\":\"{\\\"reasoning_content\\\":\\\"The user says \\\\\\\"Reply with exactly OK\\\\\\\". Just reply OK.\\\"}\",\"input_token\":13,\"expire_time\":2744718039984}}],\"mode\":\"Raw\"}","token_usage":3823,"summary":"","created_at":1798638040,"updated_at":1798638040,"source":"llm_default","user_id":"<account-uid>","agent_type":"chat_v3","item_summary":"","item_token_usage":1,"expired_at":1798724440,"history_source":"server","summarized_above":false,"micro_compacted":false,"privacy_mode":false,"parent_run_id":"","tenant_id":"","metadata":{"agent_id":"chat_v3","auto_router_model_name_v1":"deepseek-v4.1-flash-1214__dev","config_name":"deepseek-v4.1-flash-1214","exact_output_tokens_v1":"15","exact_prompt_tokens_v1":"3808","exact_reasoning_tokens_v1":"13","exact_token_semantics_v1":"provider_raw_usage_completion_includes_reasoning","exact_total_tokens_v1":"3823","exact_usage_v1":"chat_completion","tool_call_source_log_id":"20261230214038AF15B735822BEA823E4A"},"micro_compact_strategy":""}}
+
+id:21
+event:request_completion
+data:{"status":"completed","finish_reason":"stop"}
+

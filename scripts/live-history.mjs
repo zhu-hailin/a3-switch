@@ -25,6 +25,33 @@ export function fixture(pair) {
 // Use one instance for both paths of a conversation only when it must retain
 // the previous answer. In cross mode B3 resumes the *full* B2, on instance 1.
 async function compare(ask, mode, pair) {
+  if (mode === "raw") {
+    await ask({ group: "raw", session: randomUUID(), messages: [
+      {role: "user", content: "What is 2+2? Answer with the digit only."},
+    ] }, 0, false, "4");
+    return;
+  }
+  if (mode === "reminder") {
+    const code = randomCode(), receipt = randomCode();
+    const budget = n => ({ role: "system", content:
+      "<system-reminder><total_tokens>" + n + " tokens left</total_tokens></system-reminder>" });
+    const group = {
+      group: "reminder", session: randomUUID(),
+      tools: [{ name: "lookup", description: "Get a receipt code",
+        input_schema: { type: "object", properties: { item: { type: "string" } }, required: ["item"] } }],
+      messages: [{ role: "user", content: "The original serial is " + code +
+        ". Call lookup once with item book. After receiving the result reply only with its receipt code." }, budget(5400)],
+    };
+    const { text, call } = await ask(group, 0, false);
+    group.messages.push({role: "assistant", content: [...(text ? [{type: "text", text}] : []), call]},
+      {role: "user", content: [{type: "tool_result", tool_use_id: call.id, content: "Receipt code: " + receipt}]},
+      budget(5000));
+    const reply = await ask(group, 0, true, receipt);
+    group.messages.push({role: "assistant", content: reply.text},
+      {role: "user", content: "Give the original serial only. Do not use tools."}, budget(4500));
+    await ask(group, 0, true, code);
+    return;
+  }
   if (mode === "prefix") {
     // Stay on one explicit session, without appending the previous answer.
     // The condition is local telemetry only and never enters the request.
@@ -38,7 +65,7 @@ async function compare(ask, mode, pair) {
     }
     return;
   }
-  assert(["paired", "cross"].includes(mode), "A3_HISTORY_MODE 应为 paired、cross 或 prefix");
+  assert(["paired", "cross"].includes(mode), "A3_HISTORY_MODE 应为 paired、cross、prefix、reminder 或 raw");
   const make = (group, pair) => ({
     group, session: randomUUID(), messages: [], ...fixture(pair),
   });
@@ -98,8 +125,9 @@ export function verify(row, returnedSources) {
   assert(cumulative.length && !cumulative.some(r => r.missing_history), "没有完成原生轮或发生 missing_history 回退");
   assert(Number.isInteger(send.refs) && (resume ? send.refs > 0 : send.refs === 0),
     "历史引用数量与预期路径不符");
-  assert.equal(send.messages, resume ? 1 : messages, "实际发送消息数不匹配");
-  assert.equal(send.input, resume && group === "tool" ? "tool_results" : "user_message", "输入类型不匹配");
+  assert.equal(send.messages, resume ? (group === "reminder" ? 2 : 1) : messages, "实际发送消息数不匹配");
+  const toolReply = resume && (group === "tool" || (group === "reminder" && row.turn === 2));
+  assert.equal(send.input, toolReply ? "tool_results" : "user_message", "输入类型不匹配");
   assert(trace, "没有对应轨迹");
   // Each subround sample is already cumulative. Do not add them a second time.
   const last = cumulative.at(-1);
@@ -136,6 +164,18 @@ export function totals(rows) {
     credit: billed.length ? billed.reduce((n, r) => n + r.bill.credit, 0) : null };
 }
 
+export function printable(row) {
+  const attempts = row.attempts?.map(attempt => {
+    const copy = { ...attempt };
+    // Hashed tags are useful for in-process comparisons but remain stable
+    // correlation identifiers. Never write them to the diagnostic console.
+    delete copy.account;
+    delete copy.session;
+    return copy;
+  });
+  return { ...row, attempts };
+}
+
 async function live() {
   const { A3_TEST_ADDR: addr, A3_COLD_ADDRS: cold, A3_TEST_KEY: key,
     A3_HISTORY_MODE: mode = "paired", A3_HISTORY_CODES: pair } = process.env;
@@ -148,23 +188,36 @@ async function live() {
   const started = Date.now();
   async function ask({ group, condition, session, messages, tools }, slot, resume, expected) {
     const now = Date.now();
-    const row = { group, condition, turn: (messages.length + 1) / 2, slot, messages: messages.length,
+    const row = { group, condition, turn: (messages.length + 1) / (group === "reminder" ? 3 : 2), slot, messages: messages.length,
       resume, startMs: now - started, gapMs: previous.has(group) ? now - previous.get(group) : null };
     rows.push(row);
     try {
       const response = await fetch("http://" + targets[slot] + "/v1/messages", {
         method: "POST", headers: { "x-api-key": key, "content-type": "application/json", "x-session-id": session },
-        body: JSON.stringify({ model: model + "（Trae）", stream: false, messages, tools, max_tokens: 512, reasoning_effort: "low" }),
+        body: JSON.stringify({ model: model + "（Trae）", stream: false, messages, tools,
+          trae_channel: group === "raw" ? "raw" : undefined, max_tokens: 512, reasoning_effort: "low" }),
         redirect: "error", signal: AbortSignal.timeout(90000),
       });
       row.status = response.status;
-      const x = response.ok ? await response.json() : {};
+      const x = await response.json();
+      if (!response.ok) {
+        // Report only diagnostic codes and categories, never the response body.
+        const message = String(x.error?.message ?? "");
+        row.failure = message.match(/HTTP \d{3}|code=\d+|\bU002\b|\b4011\b|证书|连接|登录|额度|授权|余额|模型|过期|限流|未返回内容|上游错误|timeout|connect|certificate/gi) ?? [];
+      }
       process.stdout.write(slot + "\n");
       const { events, trace } = JSON.parse((await lines.next()).value);
       const select = type => events.filter(e => e.type === type);
       Object.assign(row, { attempts: select("send"), cumulative: select("stream"),
         bill: select("bill").at(-1) ?? null, trace, api: counts(x.usage), finish: x.stop_reason });
       assert(response.ok, "HTTP " + response.status);
+      if (group === "raw") {
+        assert(row.attempts.length === 0 && trace?.n > 0, "Raw Chat 路由或轨迹不匹配");
+        assert(x.stop_reason === "end_turn" && x.content.filter(p => p.type === "text")
+          .map(p => p.text).join("").trim() === expected, "Raw Chat 答案错误");
+        row.ok = true;
+        return;
+      }
       verify(row, x.usage?.trae_usage_sources);
       assert(trace.n > (traces.get(slot) ?? 0), "轨迹不是本轮新记录");
       traces.set(slot, trace.n);
@@ -176,7 +229,7 @@ async function live() {
       }
       assert(sessions.get(group) === send.session, "上游会话发生变化");
       const calls = x.content.filter(p => p.type === "tool_use");
-      const wantTool = group === "tool" && !resume;
+      const wantTool = (group === "tool" || group === "reminder") && !resume;
       assert(calls.length === Number(wantTool) && x.stop_reason === (wantTool ? "tool_use" : "end_turn"),
         "工具调用次数或结束原因不符");
       const call = calls[0], text = x.content.filter(p => p.type === "text").map(p => p.text).join("");
@@ -189,7 +242,7 @@ async function live() {
       return { text, call };
     } finally {
       previous.set(group, Date.now());
-      console.error("SUMMARY", JSON.stringify(row));
+      console.error("SUMMARY", JSON.stringify(printable(row)));
     }
   }
   try {
@@ -202,7 +255,7 @@ async function live() {
       resumed: r => r.group !== "tool" && r.resume,
       all: () => true,
     })) {
-      if (mode !== "prefix" || name === "all") {
+      if (!["prefix", "raw"].includes(mode) || name === "all") {
         console.error("TOTAL", name, JSON.stringify(totals(rows.filter(filter))));
       }
     }
@@ -215,6 +268,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.log("A3_HISTORY_CODES=" + codes.join(","));
     for (const prompt of prompts) console.log(prompt);
   } else {
-    await live();
+    try {
+      await live();
+    } catch (error) {
+      // Let the pipe close normally on Windows, including failed assertions.
+      console.error(error.message);
+      process.exitCode = 1;
+    }
   }
 }

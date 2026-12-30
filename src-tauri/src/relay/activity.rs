@@ -380,6 +380,7 @@ impl Pending {
         // WorkBuddy rate limits are the exception: the reset time and the
         // upstream's own short notice tell the user when it will recover.
         let reason: String = match error.status.as_u16() {
+            _ if super::error::trae_diagnostic(&error.message).is_some() => error.message.clone(),
             _ if error.message.starts_with("未配置 WorkBuddy 凭据") => {
                 "WorkBuddy 未配置登录凭据".into()
             }

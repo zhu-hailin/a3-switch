@@ -3173,6 +3173,10 @@ fn trae_chat_probe_error(error: &super::gateway::GatewayError) -> super::pool::H
     use super::gateway::GatewayError;
     use super::pool::Health;
     match error {
+        // A rejected generation can coexist with a valid account and quota.
+        // Do not rotate a working login in response to this gateway refusal.
+        GatewayError::Http { status, body } if super::error::trae_http_denial(*status, body)
+            .is_some_and(|e| e.message == super::error::TRAE_U002) => Health::Rejected,
         GatewayError::Http { status, body } => super::pool::chat_failure(Some(*status), body),
         GatewayError::Catalog { code, message } => super::pool::chat_failure(
             None,
@@ -3291,6 +3295,9 @@ async fn probe_trae_chat_model(
                 }
                 "done" => return Health::Unknown,
                 "error" => {
+                    if super::error::trae_denial(&event.data).is_some() {
+                        return Health::Rejected;
+                    }
                     let message = event
                         .data
                         .get("message")
@@ -3516,6 +3523,12 @@ mod tests {
         };
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
+
+        let refused = super::super::gateway::GatewayError::Http {
+            status: 403,
+            body: r#"{"code":4011,"message":"access_rejected [U002]"}"#.into(),
+        };
+        assert_eq!(trae_chat_probe_error(&refused), Health::Rejected);
 
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();

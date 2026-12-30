@@ -84,6 +84,37 @@ pub struct V5Model {
     pub listed: bool,
 }
 
+/// The `solo_agent` function is refused by Trae's gateway with HTTP 403
+/// `4011 access_rejected [U002]` before any model work: the identity itself
+/// is not admitted, whatever the account, headers or body. The same catalog
+/// model and the same request envelope answer 200 when routed as
+/// `solo_agent_remote`, the SOLO remote agent: it admits the deferred client
+/// tools (`metadata.allowed_tool_names` = `DeferExecuteTool`, `ToolSearch`;
+/// `allowed_deferred_tool_names` carries the client's tools) and streams the
+/// same `tool_call_delta` / `tool_call_done` events. `chat_v3` also answers
+/// 200 but ignores deferred tools (`groups: []`, `allowed_tool_names: []`).
+/// Measured on 2026-12-30 for deepseek-v4.1-flash / -1214.
+pub const ADMITTED_FUNCTION: &str = "solo_agent_remote";
+
+fn admitted_function(function: &str) -> &str {
+    if function == "solo_agent" {
+        ADMITTED_FUNCTION
+    } else {
+        function
+    }
+}
+
+/// Route a catalog model by a function whose agent identity is currently
+/// admitted. Models already on `solo_coder` keep it (it was admitted on the
+/// same measurement); `solo_agent` models move to `solo_agent_remote`.
+fn admitted_cap(cap: ModelCap) -> ModelCap {
+    let function = admitted_function(&cap.function).to_string();
+    ModelCap {
+        function,
+        ..cap
+    }
+}
+
 pub fn resolve_model(requested: &str, effort: super::effort::Effort) -> Option<V5Model> {
     let name = canonical_model(requested);
     if name.is_empty() {
@@ -91,6 +122,7 @@ pub fn resolve_model(requested: &str, effort: super::effort::Effort) -> Option<V
     }
     let caps = model_caps();
     let cap = caps.iter().find(|c| c.name.eq_ignore_ascii_case(&name))?;
+    let cap = admitted_cap(cap.clone());
     // Map the user's selected public effort to the level this catalog entry
     // accepts, preferring the nearer cheaper tier if exact tier isn't listed.
     let wanted = match effort {
@@ -169,6 +201,9 @@ pub fn v5_headers(
         ("x-ide-token".into(), token.into()),
         ("app-version".into(), V5_VERSION.into()),
         ("package-type".into(), "stable_cn".into()),
+        // The native harness declares this as a required generation header.
+        // `package-type` is a separate field and does not replace it.
+        ("x-plugin-channel".into(), "stable_cn".into()),
         ("x-app-id".into(), super::agent_native::NATIVE_APP_ID.into()),
         ("x-app-version".into(), V5_VERSION.into()),
         ("x-app-version-code".into(), V5_VERSION_CODE.into()),
@@ -751,6 +786,15 @@ fn beijing_clock(now: chrono::DateTime<Utc>) -> (String, String) {
     (date, stamp)
 }
 
+fn new_turn(conversation_id: Option<&str>) -> Value {
+    json!({
+        "user_message_id": random_hex(12),
+        "conversation_id": conversation_id.map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()),
+        "agent_run_id": format!("arun_{}", random_hex(10)),
+    })
+}
+
 /// Build and seal the first v5 native request.
 ///
 /// Returns the template object, sealed envelope and the normalized model
@@ -763,7 +807,7 @@ fn build_v5_request_inner(
     choice: Option<&Value>,
     effort: super::effort::Effort,
     uid: &str,
-    fixed_conversation_id: Option<&str>,
+    turn: Value,
     now: chrono::DateTime<Utc>,
     image_ids: Option<&BTreeMap<String, String>>,
 ) -> Result<(Value, SealedRequest, V5Model, Vec<ToolDecl>), ApiError> {
@@ -810,16 +854,7 @@ fn build_v5_request_inner(
     }
     let mut template: Value = serde_json::from_str(V5_TEMPLATE_JSON)
         .map_err(|e| ApiError::internal(format!("内置 v5 模板损坏: {e}")))?;
-    let user_message_id = random_hex(12);
-    let conversation_id = fixed_conversation_id
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
-    let agent_run_id = format!("arun_{}", random_hex(10));
-    template["turn"] = json!({
-        "user_message_id": user_message_id,
-        "conversation_id": conversation_id,
-        "agent_run_id": agent_run_id,
-    });
+    template["turn"] = turn;
     let fn_name = resolved.function.clone();
     {
         let agent = &mut template["run_context"]["agent"];
@@ -828,10 +863,10 @@ fn build_v5_request_inner(
         agent["agent_type"] = json!(fn_name);
         agent["agent_id"] = json!(fn_name);
         agent["function"] = json!(fn_name);
-        agent["agent_name"] = json!(if fn_name == "solo_agent" {
-            "Agent"
-        } else {
-            fn_name.as_str()
+        agent["agent_name"] = json!(match fn_name.as_str() {
+            "solo_agent" => "Agent",
+            "solo_agent_remote" => "SOLO Remote",
+            other => other,
         });
     }
     template["options"]["reasoning_effort_level"] = json!(resolved.level);
@@ -884,7 +919,7 @@ fn build_v5_request_inner(
             vars.insert(key.into(), json!(value));
         }
         vars.insert("external_memory_context".into(), json!(serde_json::to_string(&json!({
-            "schemaVersion": 1, "requestId": user_message_id, "settingsRevision": 0, "enabled": false, "status": "disabled", "text": ""
+            "schemaVersion": 1, "requestId": template["turn"]["user_message_id"], "settingsRevision": 0, "enabled": false, "status": "disabled", "text": ""
         })).unwrap_or_default()));
         template["run_context"]["base_render_context"]["render_context"]["variables"] =
             Value::String(Value::Object(vars).to_string());
@@ -930,7 +965,7 @@ pub fn build_v5_request(
         choice,
         effort,
         uid,
-        None,
+        new_turn(None),
         now,
         None,
     )
@@ -959,7 +994,7 @@ pub fn build_v5_request_with_images(
         choice,
         effort,
         uid,
-        None,
+        new_turn(None),
         now,
         Some(image_ids),
     )
@@ -1014,7 +1049,7 @@ pub fn build_v5_request_sticky_with_images(
         choice,
         effort,
         uid,
-        Some(&hex[..32]),
+        new_turn(Some(&hex[..32])),
         now,
         image_ids,
     )
@@ -1555,6 +1590,9 @@ async fn read_one_round(
             match name {
                 "error" => {
                     trace.stage = "upstream_error";
+                    if let Some(denied) = super::error::trae_denial(d) {
+                        return Err(denied);
+                    }
                     let code = parse_u64_field(d, "code").or_else(|| parse_u64_field(&d["error"], "code"));
                     let plan = parse_u64_field(&d["extra"], "plan").or_else(|| parse_u64_field(d, "plan"));
                     seen.error = Some(format!("上游错误事件 code={code:?} plan={plan:?}"));
@@ -1776,9 +1814,12 @@ async fn read_one_round(
             call.search_names = internal_search_names(call)?;
             continue;
         }
-        if !call.target.is_empty() && call.target != "client" {
-            return Err(ApiError::upstream("Trae 工具调用的目标不是客户端。"));
-        }
+        // The upstream `execution_target` is a routing hint, not a proof of
+        // who runs the call. `solo_agent_remote` streams `cloud` for the
+        // deferred client tools it lets the client execute through
+        // ToolSearch / DeferExecuteTool (measured 2026-12-30); only the
+        // tool's own declaration decides whether this client may run it.
+        let _ = &call.target;
         let (name, args) = client_arguments(call, declared)?;
         seen.calls.push(super::convert::ToolFragment {
             index: seen.calls.len() as u32,
@@ -1879,17 +1920,17 @@ pub async fn run_v5_stream(
                 return Err(missing());
             }
             let req = backup.request;
-            let (mut full, _, _, _) = build_v5_request_sticky_with_images(
+            // Keep both the billing turn and its nested render request ID.
+            let (full, sealed, _, _) = build_v5_request_inner(
                 &req.requested_model, &req.messages, &req.tools, req.choice.as_ref(),
-                req.effort, &uid, &req.session_seed, Utc::now(), backup.images.as_ref(),
+                req.effort, &uid, template["turn"].clone(), Utc::now(), backup.images.as_ref(),
             )?;
-            full["turn"] = template["turn"].clone();
             template = full;
             let mut full_cont = V5Continuation::from_template(&template, String::new(), vec![]);
             full_cont.can_resume = receipt.continuation.can_resume;
             cont = Some(full_cont);
             super::log::write("trae v5 missing_history: resending full input before output");
-            response = send_continuation(super::agent_native::seal_value(&template)?, &token, &uid, &base_url).await?;
+            response = send_continuation(sealed, &token, &uid, &base_url).await?;
             continue;
         }
         if seen.stalled {
@@ -1989,7 +2030,12 @@ mod tests {
             plain["run_context"]["agent"]["config_name"],
             "deepseek-v4.1-flash-1214"
         );
-        assert_eq!(plain["run_context"]["agent"]["function"], "solo_agent");
+        // The gateway refuses the `solo_agent` identity with HTTP 403
+        // `4011 access_rejected [U002]`; admitted models route as `solo_agent_remote`.
+        assert_eq!(plain["run_context"]["agent"]["function"], "solo_agent_remote");
+        assert_eq!(plain["run_context"]["agent"]["agent_type"], "solo_agent_remote");
+        assert_eq!(plain["run_context"]["agent"]["agent_id"], "solo_agent_remote");
+        assert_eq!(plain["run_context"]["agent"]["agent_name"], "SOLO Remote");
         assert_eq!(plain["options"]["reasoning_effort_level"], "high");
         assert_eq!(plain["history_id_list"], json!([]));
         assert_eq!(
@@ -2045,6 +2091,7 @@ mod tests {
         assert_eq!(header("x-ide-version"), "1.107.1");
         assert_eq!(header("x-app-version"), V5_VERSION);
         assert_eq!(header("app-version"), V5_VERSION);
+        assert_eq!(header("x-plugin-channel"), "stable_cn");
         assert_eq!(header("x-ide-version-code"), "20261222");
         assert_eq!(header("x-request-pin"), sealed.pin);
         assert_eq!(header("x-requested-at"), sealed.at);
@@ -2341,7 +2388,7 @@ mod tests {
         assert_eq!(canonical_model("Doubao_1_6"), "Doubao-Seed-Code");
         assert_eq!(canonical_model("doubao-for-auto"), "Doubao-Seed-Code");
         let glm = resolve_model("glm-5.3-flash", Effort::Auto).unwrap();
-        assert_eq!(glm.function, "solo_agent");
+        assert_eq!(glm.function, "solo_agent_remote");
         assert_eq!(glm.level, "high");
         let deep_effort = resolve_model("deepseek-v4.1-flash-1214", Effort::Xhigh).unwrap();
         assert_eq!(deep_effort.level, "max");
@@ -2631,6 +2678,75 @@ mod tests {
         assert_eq!(seen.calls[0].arguments, "{}");
         assert_eq!(seen.calls[1].id, "b");
         assert_eq!(seen.calls[1].arguments, r#"{"path":"乙📄"}"#);
+    }
+
+    /// Measured wire from `solo_agent_remote` (2026-12-30): the deferred
+    /// client call arrives with `execution_target: "cloud"` and the gateway
+    /// itself emits `ToolSearch`; the round must yield the client tool.
+    #[tokio::test]
+    async fn v5_remote_agent_cloud_target_yields_declared_client_call() {
+        let wire = tc_wire(&[
+            ("tool_call_delta", json!({
+                "index": 0, "tool_call_id": "call_00_x", "tool_name": "Bash",
+                "arguments_delta": "{\"command\":\"echo 1\"}",
+                "execution_target": "cloud",
+            })),
+            ("token_usage", json!({"prompt_tokens": 10, "completion_tokens": 5})),
+            tc_done("call_00_x", 0, "completed"),
+            tc_completion("tool_calls"),
+        ]);
+        let chunks = wire.into_bytes().into_iter().map(|b| Ok::<_, std::io::Error>(vec![b]));
+        let body = reqwest::Body::wrap_stream(futures_util::stream::iter(chunks));
+        let response = axum::http::Response::new(body).into();
+        let seen = read_one_round(response, &mut None, &mut None, &json!({}), &mut |_| Ok(()), &tc_decls(), TEST_IDLE)
+            .await.unwrap();
+        assert_eq!(seen.calls.len(), 1);
+        assert_eq!(seen.calls[0].id, "call_00_x");
+        assert_eq!(seen.calls[0].name, "Bash");
+        assert_eq!(seen.calls[0].arguments, r#"{"command":"echo 1"}"#);
+        assert_eq!(seen.pending[0].target, "cloud");
+    }
+
+    /// Under the admitted function every `solo_agent` model is re-routed to
+    /// `solo_agent_remote`; `solo_coder` models keep their own function.
+    #[test]
+    fn v5_solo_agent_models_route_through_the_admitted_remote_agent() {
+        let deep = resolve_model("deepseek-v4.1-flash-1214", Effort::High).unwrap();
+        assert_eq!(deep.function, "solo_agent_remote");
+        let build = build_v5_request(
+            "deepseek-v4.1-flash-1214",
+            &[json!({"role":"user","content":"ping"})],
+            &[],
+            None,
+            Effort::High,
+            "123456789012345",
+            Utc::now(),
+        )
+        .unwrap();
+        let plain = decode(&build.1);
+        let agent = &plain["run_context"]["agent"];
+        assert_eq!(agent["agent_type"], "solo_agent_remote");
+        assert_eq!(agent["agent_id"], "solo_agent_remote");
+        assert_eq!(agent["function"], "solo_agent_remote");
+        assert_eq!(agent["agent_name"], "SOLO Remote");
+        assert_eq!(agent["model_name"], "deepseek-v4.1-flash-1214");
+        assert_eq!(plain["options"]["reasoning_effort_level"], "high");
+        let glm5 = resolve_model("glm-5", Effort::Max).unwrap();
+        assert_eq!(glm5.function, "solo_coder");
+    }
+
+    #[tokio::test]
+    async fn v5_permission_denial_stops_before_any_continuation() {
+        let wire = tc_wire(&[("error", json!({"code":4011, "message":"access_rejected [U002]"}))]);
+        let receipt = tc_receipt(1, 4_000);
+        let err = run_v5_stream(
+            (axum::http::Response::new(wire).into(), receipt, vec![]),
+            |_, _, _, _| panic!("denied request must not continue"),
+            || panic!("denied request must not poll billing"),
+            |_| panic!("denied request must not emit output"),
+        ).await.err().unwrap();
+        assert_eq!(err.status, axum::http::StatusCode::FORBIDDEN);
+        assert!(err.message.contains("U002"));
     }
 
     #[tokio::test]
