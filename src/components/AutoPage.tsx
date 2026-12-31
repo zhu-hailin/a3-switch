@@ -1,9 +1,9 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { ArrowRight, Check, LockKeyhole, RefreshCw, Search } from "lucide-react";
 import type { ModelInfo, ProviderConfig } from "../bindings";
 import { creditMultiplierLabel, creditMultiplierTitle } from "../credit";
 import { CopyButton } from "./CopyButton";
-import { ProviderMark } from "./icons";
+import { ProviderMark, providerLabel } from "./icons";
 import { ProviderTabs, useStoredTab } from "./ProviderTabs";
 
 type ProviderFilter = "" | "trae" | "workbuddy";
@@ -28,15 +28,19 @@ export function AutoPage({ models, providers, value, busy, onSelect, onRefresh }
   const [provider, setProvider] = useStoredTab<ProviderFilter>(
     "a3switch.auto-provider-tab", "", ["", "trae", "workbuddy"]
   );
-  const enabled = new Set(providers.filter(p => p.enabled).map(p => p.id));
+  const enabled = useMemo(() => new Set(providers.filter(p => p.enabled).map(p => p.id)), [providers]);
   const current = models.find(m => m.clientId === value);
   const needle = query.trim().toLowerCase();
-  const visible = models.filter(m => (!provider || m.provider === provider)
-    && (m.clientId + " " + m.display).toLowerCase().includes(needle));
-  const groups = [
-    { title: "推荐模型", rows: visible.filter(m => m.cacheRecommended) },
-    { title: "全部模型", rows: visible.filter(m => !m.cacheRecommended) },
-  ];
+  const groups = useMemo(() => {
+    const recommended: ModelInfo[] = [];
+    const others: ModelInfo[] = [];
+    for (const model of models) {
+      if (provider && model.provider !== provider) continue;
+      if (needle && !(model.clientId + " " + model.display + " " + providerLabel(model.provider)).toLowerCase().includes(needle)) continue;
+      (model.cacheRecommended ? recommended : others).push(model);
+    }
+    return [{ title: "推荐模型", rows: recommended }, { title: "全部模型", rows: others }];
+  }, [models, provider, needle]);
   return (
     <div className="page-content auto-page">
       <header className="page-heading">
@@ -61,51 +65,53 @@ export function AutoPage({ models, providers, value, busy, onSelect, onRefresh }
         </p>
       </section>
       <div className="section-heading model-toolbar">
-        <ProviderTabs label="筛选供应商" value={provider} options={providerFilters} onChange={setProvider} />
+        <ProviderTabs panelId="auto-panel" label="筛选供应商" value={provider} options={providerFilters} onChange={setProvider} />
         <label className="search-field">
           <Search size={14} aria-hidden="true" />
           <input type="search" value={query} onChange={e => setQuery(e.target.value)}
             placeholder="搜索模型或供应商" aria-label="搜索模型或供应商" />
         </label>
       </div>
-      {groups.map(({ title, rows }) => rows.length > 0 && (
-        <section key={title} aria-label={title}>
-          <div className="section-heading">
-            <h2>{title}</h2>
-            <span className="muted">{rows.length} 个</span>
-          </div>
-          <div className="auto-options">
-            {rows.map(m => {
-              const selected = m.clientId === value;
-              const providerDisabled = !enabled.has(m.provider);
-              const lockTitle = m.lockReason || "当前账号的会员等级无法使用此模型";
-              const multiplier = creditMultiplierLabel(m.creditMultiplier);
-              return (
-                <button key={m.clientId} type="button" aria-pressed={selected}
-                  disabled={busy || providerDisabled || m.locked} title={m.locked ? lockTitle : undefined}
-                  onClick={() => !selected && !m.locked && onSelect(m.clientId)}>
-                  <ProviderMark id={m.provider} size={18} />
-                  <span className="auto-name">{m.clientId}</span>
-                  {m.locked && (
-                    <span className="model-lock auto-lock" role="img" aria-label={lockTitle} title={lockTitle}>
-                      <LockKeyhole size={14} aria-hidden="true" />
-                    </span>
-                  )}
-                  {multiplier && (
-                    <span className="model-ratio" title={creditMultiplierTitle(m.creditMultiplier)}>
-                      {multiplier}
-                    </span>
-                  )}
-                  {m.locked ? <small>需要会员</small>
-                    : m.cacheRecommended && <small>{m.id === "minimax-m4" ? "实测命中较少" : "实测有缓存"}</small>}
-                  {providerDisabled ? <span className="muted">未启用</span> : selected && !m.locked && <Check size={17} />}
-                </button>
-              );
-            })}
-          </div>
-        </section>
-      ))}
-      {!visible.length && <p className="empty">{needle ? "没有匹配的模型" : "暂无模型，请检查供应商登录状态。"}</p>}
+      <div className="auto-results" id="auto-panel" role="tabpanel" aria-labelledby="auto-panel-active">
+        {groups.map(({ title, rows }) => rows.length > 0 && (
+          <section key={title} aria-label={title}>
+            <div className="section-heading">
+              <h2>{title}</h2>
+              <span className="muted">{rows.length} 个</span>
+            </div>
+            <div className="auto-options">
+              {rows.map(m => {
+                const selected = m.clientId === value;
+                const providerDisabled = !enabled.has(m.provider);
+                const lockTitle = m.lockReason || "当前账号的会员等级无法使用此模型";
+                const multiplier = creditMultiplierLabel(m.creditMultiplier);
+                return (
+                  <button key={m.clientId} type="button" aria-pressed={selected}
+                    disabled={busy || providerDisabled || m.locked} title={m.locked ? lockTitle : undefined}
+                    onClick={() => !selected && !m.locked && onSelect(m.clientId)}>
+                    <ProviderMark id={m.provider} size={18} />
+                    <span className="auto-name">{m.clientId}</span>
+                    {m.locked && (
+                      <span className="model-lock auto-lock" role="img" aria-label={lockTitle} title={lockTitle}>
+                        <LockKeyhole size={14} aria-hidden="true" />
+                      </span>
+                    )}
+                    {multiplier && (
+                      <span className="model-ratio" title={creditMultiplierTitle(m.creditMultiplier)}>
+                        {multiplier}
+                      </span>
+                    )}
+                    {m.locked ? <small>需要会员</small>
+                      : m.cacheRecommended && <small>{m.id === "minimax-m4" ? "实测命中较少" : "实测有缓存"}</small>}
+                    {providerDisabled ? <span className="muted">未启用</span> : selected && !m.locked && <Check size={17} />}
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        ))}
+        {!groups.some(group => group.rows.length) && <p className="empty">{needle ? "没有匹配的模型" : "暂无模型，请检查供应商登录状态。"}</p>}
+      </div>
     </div>
   );
 }

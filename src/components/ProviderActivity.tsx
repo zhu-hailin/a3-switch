@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { inTauri, relayActivity, type RelayStats, type ActiveRequest } from "../bindings";
 import { providerLabel } from "./icons";
+import { ParticleLink } from "./ParticleLink";
 import { effortLabel } from "./effort";
 import "./activity.css";
 
@@ -89,39 +90,6 @@ export function ActivitySignal({ provider }: { provider: string }) {
   );
 }
 
-/** A terminal, packets and a tiny machine on a shared two-pixel grid. */
-function PixelLink() {
-  return (
-    <svg className="pixel-link" viewBox="0 0 100 24" fill="currentColor"
-      aria-hidden="true" shapeRendering="crispEdges">
-      <path opacity=".16" d="M0 21h25v1H0zM73 21h25v1H73zM27 19h2v1h-2zM69 19h3v1h-3z" />
-      <path d="M3 4h17v1h1v12h-1v1h-6v2h3v1H6v-1h3v-2H3v-1H2V5h1z" />
-      <path className="pixel-inset" d="M4 6h15v9H4z" />
-      <path d="M6 9h1v1h1v1H7v1H6v-1h1v-1H6z" />
-      <path className="pixel-caret" d="M9 11h3v1H9z" />
-      <path className="pixel-inset" d="M17 16h2v1h-2z" />
-      <path opacity=".34" stroke="currentColor" strokeDasharray="2 3" d="M25 11.5h48" />
-      <g className="pixel-flight">
-        <g className="pixel-packet">
-          <path opacity=".3" d="M26 11h2v1h-2z" />
-          <path opacity=".6" d="M29 10h2v3h-2z" />
-          <path d="M32 9h4v1h1v3h-1v1h-4v-1h-1v-3h1z" />
-        </g>
-      </g>
-      <g className="pixel-bot">
-        <path d="M85 3h3v2h-1v2h5v1h2v2h2v5h-2v1h-2v1H81v-1h-2v-1h-2v-5h2V8h2V7h5V5h-1z" />
-        <path className="pixel-inset" d="M82 9h9v1h1v4h-1v1h-9v-1h-1v-4h1z" />
-        <path className="pixel-awake" d="M83 11h2v2h-2zM88 11h2v2h-2z" />
-        <path className="pixel-sleep" d="M83 12h2v1h-2zM88 12h2v1h-2z" />
-        <path d="M82 17h9v2h-9zM81 19h3v2h-4v-1h1zM89 19h3v1h1v1h-4z" />
-        <path className="pixel-inset" d="M85 17h3v1h-3z" />
-        <path className="pixel-aerial" d="M85 2h3v2h-3z" />
-      </g>
-      <path className="pixel-stars" d="M74 3h1v1h1v1h-1v1h-1V5h-1V4h1zM96 5h2v2h-2zM68 15h2v2h-2z" />
-    </svg>
-  );
-}
-
 type Props = { onDetails: () => void; provider: string; enabled: boolean; running: boolean; connected?: boolean; unavailable?: string };
 
 function TrafficDetails({ request, live, stats, provider }: {
@@ -142,8 +110,7 @@ function TrafficDetails({ request, live, stats, provider }: {
   return (
     <div className="traffic-details">
       <div>
-        <b>{providerLabel(provider)}</b>
-        <span>{request.source}</span>
+        {!live && <><b>{providerLabel(provider)}</b><span>{request.source}</span></>}
         <time>{live ? "开始" : "上次请求"} {new Date(request.started).toLocaleTimeString("zh-CN", { hour12: false })}</time>
         {!live && <code>{request.model}</code>}
       </div>
@@ -172,14 +139,17 @@ export function ProviderActivity({ onDetails, provider, enabled, running, connec
   const idle = offline ? "请求状态暂不可用" : !running ? "转接服务已停止"
     : !enabled ? "供应商已停用" : unavailable || (connected === false ? "账号未接入" : "当前空闲");
   const names = new Set(active.map((r) => r.model));
-  const effort = active[0]?.effort;
   const current = active.find(r => r.streaming) ?? active.find(r => r.queue_since_ms != null) ?? active[0] ?? stats?.last;
+  const effort = current?.effort;
+  const available = !offline && running && enabled && connected !== false && !unavailable;
+  const flow = !active.length ? (available ? "idle" : "offline")
+    : current?.streaming ? "output" : current?.queue_since_ms != null ? "queued" : "waiting";
   return (
     <div className="provider-traffic" data-provider={provider} data-phase={phase} role="status">
       <div className="traffic-head">
         <button type="button" className="interaction-open" onClick={onDetails}
           aria-label="查看轨迹"><span>轨迹 ›</span></button>
-        <PixelLink />
+        <ParticleLink provider={provider} source={active.length ? current?.source : undefined} flow={flow} />
         <div className="traffic-summary">
           <strong>
             {active.length ? label : idle}
@@ -189,11 +159,18 @@ export function ProviderActivity({ onDetails, provider, enabled, running, connec
           {active.length > 0 && (
             <div className="traffic-model" title={active.map(r => r.model + (r.effort ? " · " + effortLabel(r.effort) : "")).join("\n")}>
               <code>{current?.model}</code>
-              <span>（{providerLabel(provider)}）{names.size > 1 ? `等 ${names.size} 个模型` : ""}</span>
+              {names.size > 1 && <span>等 {names.size} 个模型</span>}
             </div>
           )}
         </div>
       </div>
+      {active.length > 1 && active.some(r => r.source !== current?.source || r.streaming !== current.streaming) && (
+        <div className="traffic-peers">
+          {[...new Set(active.map(r => r.streaming
+            ? providerLabel(provider) + " → " + r.source
+            : r.source + " → " + providerLabel(provider)))].map(route => <span key={route}>{route}</span>)}
+        </div>
+      )}
       {current && <TrafficDetails request={current} provider={provider} live={!!active.length} stats={stats} />}
     </div>
   );

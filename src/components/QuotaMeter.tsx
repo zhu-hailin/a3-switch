@@ -14,7 +14,7 @@ type Props = {
   className?: string;
 };
 
-/** Pixel meter shared by account cards and provider quota panels. */
+/** Shared by account cards and provider quota panels. */
 export function QuotaMeter({ balance, cached, title, className }: Props) {
   const quota = quantifyQuota(balance);
   if (!quota) return <span className="muted">—</span>;
@@ -45,7 +45,7 @@ export function QuotaMeter({ balance, cached, title, className }: Props) {
           aria-valuenow={Number(quota.percent.toFixed(2))}
           aria-valuetext={valueText}
         >
-          <div className="credit-fill" style={{ width: quota.percent + "%" }} />
+          <div className="credit-fill" style={{ transform: `translateX(${quota.percent - 100}%)` }} />
         </div>
         <span className="credit-ratio">{ratio}%</span>
       </div>

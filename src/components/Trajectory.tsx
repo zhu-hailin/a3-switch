@@ -518,7 +518,7 @@ function RecordInspector({
 
 type Props = {
   provider: string;
-  stamp: string;
+  stamp: number;
 };
 
 type LedgerItem =
@@ -619,7 +619,6 @@ export function Trajectory({ provider, stamp }: Props) {
   const layoutRef = useRef<VirtualLayout | null>(null);
   const providerRef = useRef(provider);
   const loadedRef = useRef(false);
-  const pendingRefresh = useRef(false);
   const refreshSeq = useRef(0);
   const tailFetched = useRef(false);
 
@@ -649,7 +648,6 @@ export function Trajectory({ provider, stamp }: Props) {
       pendingReveal.current = null;
       pendingAnchor.current = null;
       lastScrollTop.current = 0;
-      pendingRefresh.current = false;
     }
     let live = true;
     let timer = 0;
@@ -692,12 +690,7 @@ export function Trajectory({ provider, stamp }: Props) {
         live = false;
       };
     }
-    timer = window.setTimeout(() => {
-      if (pendingRefresh.current) return;
-      pendingRefresh.current = true;
-      load();
-      window.setTimeout(() => { pendingRefresh.current = false; }, REFRESH_DEBOUNCE_MS);
-    }, REFRESH_DEBOUNCE_MS);
+    timer = window.setTimeout(load, REFRESH_DEBOUNCE_MS);
     return () => {
       live = false;
       window.clearTimeout(timer);

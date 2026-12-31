@@ -4,13 +4,13 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs::{self, OpenOptions},
-    io::Write,
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, LazyLock, Mutex,
+        Arc, LazyLock, Mutex, MutexGuard,
     },
     time::Instant,
 };
@@ -450,9 +450,26 @@ impl Trace {
     }
 }
 
+#[derive(Clone, Copy, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryState {
+    revision: u64,
+    has_completed: bool,
+}
+
+#[derive(Default)]
+struct Cache {
+    entries: BTreeMap<u64, Detail>,
+    loaded: HashSet<String>,
+    unsaved: HashSet<u64>,
+    states: BTreeMap<String, HistoryState>,
+}
+
 #[derive(Clone)]
 pub struct History {
-    records: Arc<Mutex<BTreeMap<u64, Detail>>>,
+    cache: Arc<Mutex<Cache>>,
+    // Serialize cold reads with clear/eviction without blocking live publishes on disk reads.
+    loading: Arc<Mutex<()>>,
     dir: Option<PathBuf>,
     next_id: Arc<AtomicU64>,
 }
@@ -460,50 +477,126 @@ pub struct History {
 impl Default for History {
     fn default() -> Self {
         Self {
-            records: Arc::new(Mutex::new(BTreeMap::new())),
+            cache: Default::default(),
+            loading: Default::default(),
             dir: None,
             next_id: Arc::new(AtomicU64::new(1)),
         }
     }
 }
 
+fn read_lines(path: &Path, mut visit: impl FnMut(&[u8])) -> std::io::Result<()> {
+    let mut reader = BufReader::new(fs::File::open(path)?);
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line)? != 0 {
+        visit(&line);
+        line.clear();
+    }
+    Ok(())
+}
+
 impl History {
-    /// Local history backed by append-only per-provider JSONL files. Every
-    /// completed request is kept without a count cap; clearing a provider
-    /// removes its file.
+    /// Only scan IDs at startup. The append-only files remain the source of
+    /// completed details until the user opens a provider's trajectory.
     pub fn with_dir(dir: &Path) -> Self {
-        let mut records = BTreeMap::new();
+        #[derive(Deserialize)]
+        struct Header {
+            row: Id,
+        }
+        #[derive(Deserialize)]
+        struct Id {
+            id: u64,
+            #[serde(default)]
+            done: bool,
+        }
+        let mut cache = Cache::default();
         let mut max_id = 0u64;
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                let Some(provider) = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.strip_prefix(HISTORY_PREFIX))
+                    .and_then(|s| s.strip_suffix(HISTORY_SUFFIX))
+                else {
                     continue;
                 };
-                if !name.starts_with(HISTORY_PREFIX) || !name.ends_with(HISTORY_SUFFIX) {
-                    continue;
-                }
-                let Ok(text) = fs::read_to_string(&path) else {
-                    continue;
-                };
-                for line in text.lines() {
-                    let line = line.trim();
-                    if line.is_empty() {
-                        continue;
+                let state = cache.states.entry(provider.to_owned()).or_default();
+                if let Err(error) = read_lines(&path, |line| {
+                    if let Ok(header) = serde_json::from_slice::<Header>(line) {
+                        max_id = max_id.max(header.row.id);
+                        state.has_completed |= header.row.done;
                     }
-                    let Ok(detail) = serde_json::from_str::<Detail>(line) else {
-                        continue;
-                    };
-                    max_id = max_id.max(detail.row.id);
-                    records.insert(detail.row.id, detail);
+                }) {
+                    super::log::write(&format!("history scan failed: {error}"));
                 }
             }
         }
         Self {
-            records: Arc::new(Mutex::new(records)),
+            cache: Arc::new(Mutex::new(cache)),
             dir: Some(dir.to_path_buf()),
             next_id: Arc::new(AtomicU64::new(max_id.saturating_add(1))),
+            ..Self::default()
         }
+    }
+
+    pub fn state(&self, provider: &str) -> HistoryState {
+        self.cache
+            .lock()
+            .unwrap()
+            .states
+            .get(provider)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn records_for(&self, provider: &str) -> MutexGuard<'_, Cache> {
+        let _loading = self.loading.lock().unwrap();
+        let mut cache = self.cache.lock().unwrap();
+        let Some(path) = self.history_path(provider) else {
+            return cache;
+        };
+        if cache.loaded.contains(provider) {
+            return cache;
+        }
+        // From now on publish keeps newly completed requests in memory too.
+        cache.loaded.insert(provider.into());
+        drop(cache);
+        let result = read_lines(&path, |line| {
+            if let Ok(detail) = serde_json::from_slice::<Detail>(line) {
+                if detail.row.provider == provider {
+                    self.cache
+                        .lock()
+                        .unwrap()
+                        .entries
+                        .entry(detail.row.id)
+                        .or_insert(detail);
+                }
+            }
+        });
+        let mut cache = self.cache.lock().unwrap();
+        if let Err(error) = result {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                cache.loaded.remove(provider);
+                super::log::write(&format!("history load failed: {error}"));
+            }
+        }
+        cache
+    }
+
+    /// Never evict live requests, memory-only histories or failed writes.
+    pub fn release_cache(&self) {
+        if self.dir.is_none() {
+            return;
+        }
+        let _loading = self.loading.lock().unwrap();
+        let mut cache = self.cache.lock().unwrap();
+        cache.loaded.clear();
+        let Cache {
+            entries, unsaved, ..
+        } = &mut *cache;
+        entries.retain(|id, d| !d.row.done || unsaved.contains(id));
     }
 
     pub(super) fn allocate_id(&self) -> u64 {
@@ -522,19 +615,20 @@ impl History {
         Some(dir.join(format!("{HISTORY_PREFIX}{safe}{HISTORY_SUFFIX}")))
     }
 
-    fn persist_detail(&self, detail: &Detail) {
-        let Some(path) = self.history_path(&detail.row.provider) else {
-            return;
-        };
+    fn persist_detail(&self, detail: &Detail) -> std::io::Result<()> {
+        let path = self
+            .history_path(&detail.row.provider)
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
         if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)?;
         }
-        let Ok(line) = serde_json::to_string(detail) else {
-            return;
-        };
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = writeln!(file, "{line}");
-        }
+        let mut line = serde_json::to_vec(detail)?;
+        line.push(b'\n');
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?
+            .write_all(&line)
     }
 
     pub(super) fn publish(&self, t: &Trace) {
@@ -547,36 +641,73 @@ impl History {
                 p.text = redact(&p.text)
             }
         }
-        let mut all = self.records.lock().unwrap();
+        let mut cache = self.cache.lock().unwrap();
         let id = data.row.id;
-        let was_done = all.get(&id).is_some_and(|d| d.row.done);
-        data.row.revision = all.get(&id).map_or(1, |d| d.row.revision + 1);
-        if t.row.done && !was_done {
-            self.persist_detail(&data);
+        let provider = &data.row.provider;
+        let previous = cache.entries.get(&id);
+        let was_done = previous.is_some_and(|d| d.row.done);
+        data.row.revision = previous.map_or(1, |d| d.row.revision + 1);
+        // Plain token updates don't change the timeline until completion.
+        if data.row.done
+            || data.row.phase == "上游排队"
+            || previous.map(|d| &d.row.phase) != Some(&data.row.phase)
+        {
+            let state = cache.states.entry(provider.clone()).or_default();
+            state.revision += 1;
+            state.has_completed |= data.row.done;
         }
-        all.insert(id, data);
+        if data.row.done && !was_done && self.dir.is_some() {
+            match self.persist_detail(&data) {
+                Ok(()) if !cache.loaded.contains(provider) => {
+                    cache.entries.remove(&id);
+                    return;
+                }
+                Ok(()) => {}
+                Err(error) => {
+                    cache.unsaved.insert(id);
+                    super::log::write(&format!("history write failed: {error}"));
+                }
+            }
+        }
+        cache.entries.insert(id, data);
     }
     pub fn list(&self, provider: &str) -> Vec<Row> {
-        self.records
-            .lock()
-            .unwrap()
+        self.records_for(provider)
+            .entries
             .values()
             .rev()
             .filter(|d| d.row.provider == provider)
             .map(|d| d.row.clone())
             .collect()
     }
-    pub fn clear(&self, provider: &str) {
-        self.records
-            .lock()
-            .unwrap()
-            .retain(|_, d| !d.row.done || d.row.provider != provider);
+    pub fn clear(&self, provider: &str) -> std::io::Result<()> {
+        let _loading = self.loading.lock().unwrap();
+        let mut cache = self.cache.lock().unwrap();
         if let Some(path) = self.history_path(provider) {
-            let _ = fs::remove_file(path);
+            if let Err(error) = fs::remove_file(path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(error);
+                }
+            }
         }
+        let state = cache.states.entry(provider.into()).or_default();
+        state.revision += 1;
+        state.has_completed = false;
+        let Cache {
+            entries, unsaved, ..
+        } = &mut *cache;
+        entries.retain(|id, d| {
+            if d.row.done && d.row.provider == provider {
+                unsaved.remove(id);
+                return false;
+            }
+            true
+        });
+        Ok(())
     }
     pub(super) fn with_details<R>(&self, provider: &str, f: impl FnOnce(&[&Detail]) -> R) -> R {
-        let all = self.records.lock().unwrap();
+        let cache = self.records_for(provider);
+        let all = &cache.entries;
         let mut details: Vec<&Detail> = all
             .values()
             .filter(|d| d.row.provider == provider)
@@ -585,7 +716,8 @@ impl History {
         f(&details)
     }
     pub fn detail(&self, provider: &str, id: u64) -> Option<Detail> {
-        let all = self.records.lock().unwrap();
+        let cache = self.records_for(provider);
+        let all = &cache.entries;
         let mut d = all.get(&id).filter(|d| d.row.provider == provider)?.clone();
         let mut remaining = TOTAL;
         for call in d.parts.iter().filter(|p| {
@@ -660,7 +792,7 @@ mod tests {
         h.publish(&Trace::new(54, "workbuddy", "m", "cc"));
         assert_eq!(h.list("trae").len(), 53);
         assert!(h.detail("trae", 0).is_some());
-        h.clear("trae");
+        h.clear("trae").unwrap();
         assert_eq!(h.list("trae").len(), 1);
         assert_eq!(h.list("workbuddy").len(), 1);
     }
@@ -712,11 +844,62 @@ mod tests {
         assert_eq!(reopened.allocate_id(), 71);
         assert_eq!(reopened.detail("trae", 1).unwrap().row.id, 1);
         assert!(reopened.detail("trae", 70).is_some());
-        reopened.clear("trae");
+        reopened.clear("trae").unwrap();
         assert!(reopened.list("trae").is_empty());
         assert!(!dir.path().join("interactions-trae.jsonl").exists());
         let cleared = History::with_dir(dir.path());
         assert!(cleared.list("trae").is_empty());
+    }
+
+    #[test]
+    fn cold_history_reloads_only_the_requested_provider_and_keeps_live_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = History::with_dir(dir.path());
+        for provider in ["trae", "workbuddy"] {
+            let mut t = Trace::new(h.allocate_id(), provider, "m", "cc");
+            t.text("saved");
+            t.finish(None, Some(2));
+            h.publish(&t);
+        }
+        assert!(h.cache.lock().unwrap().entries.is_empty());
+        let h = History::with_dir(dir.path());
+        assert!(h.state("trae").has_completed);
+        assert!(h.cache.lock().unwrap().entries.is_empty());
+        let mut live = Trace::new(h.allocate_id(), "trae", "m", "cc");
+        assert_eq!(live.row.id, 3);
+        h.publish(&live);
+        let start = h.state("trae").revision;
+        h.publish(&live);
+        assert_eq!(h.state("trae").revision, start);
+        assert_eq!(h.list("trae").len(), 2);
+        assert_eq!(h.cache.lock().unwrap().entries.len(), 2);
+        h.release_cache();
+        assert_eq!(h.cache.lock().unwrap().entries.len(), 1);
+        live.finish(None, Some(3));
+        h.publish(&live);
+        assert!(h.state("trae").revision > start);
+        assert!(h.cache.lock().unwrap().entries.is_empty());
+        assert_eq!(h.detail("trae", 1).unwrap().parts[0].text, "saved");
+        assert_eq!(h.list("trae").len(), 2);
+        h.release_cache();
+        h.clear("trae").unwrap();
+        assert!(!h.state("trae").has_completed);
+        assert!(h.list("trae").is_empty());
+        assert_eq!(h.list("workbuddy").len(), 1);
+    }
+
+    #[test]
+    fn cache_eviction_preserves_failed_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = History::with_dir(dir.path());
+        fs::create_dir(dir.path().join("interactions-trae.jsonl")).unwrap();
+        let mut t = Trace::new(1, "trae", "m", "cc");
+        t.finish(None, Some(2));
+        h.publish(&t);
+        h.release_cache();
+        assert!(h.detail("trae", 1).is_some());
+        assert!(h.clear("trae").is_err());
+        assert!(h.state("trae").has_completed);
     }
 
     #[test]

@@ -4,6 +4,7 @@ import { inTauri, testModel, type ModelInfo, type ProbeResult, type ProviderConf
 import { creditMultiplierLabel, creditMultiplierTitle } from "../credit";
 import { CopyButton } from "./CopyButton";
 import { effortLabel } from "./effort";
+import { ProviderTabs } from "./ProviderTabs";
 import { providerLabel } from "./icons";
 
 function compact(n: number | null) {
@@ -127,14 +128,9 @@ export const ModelList = memo(function ModelList({
     <section className="section model-section" aria-label="模型列表">
       <div className="section-heading model-toolbar">
         {onChange ? (
-          <div role="group" className="choice-group" aria-label="筛选供应商">
-            {["", ...providers.map(p => p.id)].map(id => (
-              <button key={id} className="button" type="button" aria-pressed={filter === id}
-                onClick={() => setFilter(id)}>
-                {id ? providerLabel(id) : "全部"}
-              </button>
-            ))}
-          </div>
+          <ProviderTabs label="筛选供应商" panelId="models-panel" value={filter}
+            options={[{ id: "", label: "全部" }, ...providers.map(p => ({ id: p.id, label: providerLabel(p.id) }))]}
+            onChange={setFilter} />
         ) : (
           <div className="section-actions">
             <h2>模型</h2>
@@ -157,7 +153,8 @@ export const ModelList = memo(function ModelList({
             onChange={event => setOnlySelected(event.target.checked)} />仅看已选</label>
         </div>
       )}
-      <div className="model-list">
+      <div className="model-list" id={onChange ? "models-panel" : undefined}
+        role={onChange ? "tabpanel" : undefined} aria-labelledby={onChange ? "models-panel-active" : undefined}>
         {visible.length === 0 ? (
           <p className="empty">
             {onlySelected ? "当前没有匹配的已选模型，可取消「仅看已选」。"

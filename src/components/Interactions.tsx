@@ -1,44 +1,46 @@
 import { useFeedback } from "./Feedback";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { ArrowLeft, Trash2 } from "lucide-react";
-import { interactionClear, interactionList, type InteractionRow } from "../bindings";
+import { interactionClear, interactionState } from "../bindings";
 import { providerLabel } from "./icons";
 import { Trajectory } from "./Trajectory";
 import "./interactions.css";
 
 /** Provider trajectory view: one local, unlimited ledger and timeline. */
 export function Interactions({ provider, onBack }: { provider: string; onBack: () => void }) {
-  const [rows, setRows] = useState<InteractionRow[]>([]);
+  const [state, setState] = useState({ revision: 0, hasCompleted: false });
   const [epoch, refresh] = useState(0);
   const { notify } = useFeedback();
   useEffect(() => {
     let live = true;
     let timer: number;
+    let pending = false;
     async function poll() {
+      if (pending || document.hidden) return;
+      pending = true;
       try {
-        const next = await interactionList(provider);
-        if (live) setRows(next);
+        const next = await interactionState(provider);
+        if (live) setState(prev =>
+          prev.revision === next.revision && prev.hasCompleted === next.hasCompleted ? prev : next
+        );
       } catch {
         // Keep the previous snapshot; the trajectory view reports its own errors.
       }
-      if (live) timer = window.setTimeout(poll, 300);
+      pending = false;
+      if (live && !document.hidden) timer = window.setTimeout(poll, 300);
     }
+    const resume = () => {
+      clearTimeout(timer);
+      void poll();
+    };
+    document.addEventListener("visibilitychange", resume);
     void poll();
     return () => {
+      document.removeEventListener("visibilitychange", resume);
       live = false;
       clearTimeout(timer);
     };
   }, [provider, epoch]);
-  // Finished rows and phase/queue transitions refresh the trajectory. Plain
-  // streaming tokens do not, so generating replies never re-fetch per token.
-  const stamp = useMemo(
-    () => rows.map((row) => {
-      if (row.done) return `${row.id}:${row.revision}`;
-      if (row.phase === "上游排队") return `${row.id}:q:${row.revision}`;
-      return `${row.id}:live:${row.phase}`;
-    }).join(","),
-    [rows]
-  );
   return (
     <section className="ix" data-provider={provider}>
       <header>
@@ -49,11 +51,11 @@ export function Interactions({ provider, onBack }: { provider: string; onBack: (
         <div className="ix-head-actions">
           <button
             title="清空该供应商已保存的轨迹，保留进行中的请求"
-            disabled={!rows.some((row) => row.done)}
+            disabled={!state.hasCompleted}
             onClick={async () => {
               try {
                 await interactionClear(provider);
-                setRows([]);
+                setState(prev => ({ ...prev, hasCompleted: false }));
                 refresh((value) => value + 1);
               } catch {
                 notify("error", "清空记录失败", "请稍后重试。");
@@ -65,7 +67,7 @@ export function Interactions({ provider, onBack }: { provider: string; onBack: (
           </button>
         </div>
       </header>
-      <Trajectory provider={provider} stamp={stamp} />
+      <Trajectory provider={provider} stamp={state.revision} />
     </section>
   );
 }

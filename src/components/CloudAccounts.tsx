@@ -1,5 +1,5 @@
 import { useFeedback } from "./Feedback";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   inTauri,
   poolCheck,
@@ -825,7 +825,8 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
       </header>
 
       <ProviderTabs
-        label="云端账号供应商分页"
+        label="云端账号供应商"
+        panelId="cloud-panel"
         value={providerTab}
         options={[
           { id: "workbuddy", label: "WorkBuddy" },
@@ -834,15 +835,13 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
         onChange={setProviderTab}
       />
 
-      <section
-        className="section provider-panel"
-        aria-labelledby="cloud-workbuddy-title"
-        hidden={providerTab !== "workbuddy"}
-      >
+      <section id="cloud-panel" className="section" role="tabpanel" aria-labelledby="cloud-panel-active">
+        {providerTab === "workbuddy" ? <Fragment key="workbuddy">
         <div className="section-heading">
           <h2 id="cloud-workbuddy-title" className="cloud-name">
             <ProviderMark id="workbuddy" size={20} />
             WorkBuddy
+            {data && <span className="muted">{data.accounts.length} 个账号</span>}
           </h2>
           <div className="section-actions">
             <button
@@ -1034,17 +1033,12 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
             })}
           </div>
         )}
-      </section>
-
-      <section
-        className="section provider-panel"
-        aria-labelledby="cloud-trae-title"
-        hidden={providerTab !== "trae"}
-      >
+        </Fragment> : <Fragment key="trae">
         <div className="section-heading">
           <h2 id="cloud-trae-title" className="cloud-name">
             <ProviderMark id="trae" size={20} />
             Trae
+            {traeData && <span className="muted">{traeData.accounts.length} 个账号</span>}
           </h2>
           <div className="section-actions">
             <button
@@ -1252,6 +1246,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
             })}
           </div>
         )}
+        </Fragment>}
       </section>
 
       {assignFor && (

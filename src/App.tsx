@@ -153,6 +153,7 @@ export default function App() {
   const [models, setModels] = useState<ModelInfo[]>(
     demo ? demoModels : []
   );
+  const [navDirection, setNavDirection] = useState<"up" | "down">();
   const [current, setCurrent] = useState(() => {
     const hash = window.location.hash.replace(/^#/, "");
     return hash || "overview";
@@ -216,9 +217,10 @@ export default function App() {
   }
 
   /** Keep the hash in step so a view can be linked and reloaded. */
-  const open = useCallback((target: string) => {
+  const open = useCallback((target: string, direction?: "up" | "down") => {
     if (target === current) return;
     if (isSettingsPage(target) && !isSettingsPage(current)) returnTo.current = current;
+    setNavDirection(direction);
     setCurrent(target);
     try {
       window.history.replaceState(null, "", `#${target}`);
@@ -598,7 +600,7 @@ export default function App() {
         providers={providers}
         current={page}
         onSelect={open}
-        onBack={() => open(returnTo.current)}
+        onBack={() => open(returnTo.current, "up")}
         demo={demo}
         collapsed={sidebarCollapsed}
         onToggleCollapsed={toggleSidebar}
@@ -619,7 +621,7 @@ export default function App() {
       />
 
       <main className="workspace">
-        <div className="workspace-scroll" key={current}>
+        <div className="workspace-scroll" key={current} data-nav-direction={navDirection}>
           {!ready ? (
             <p className="empty" role="status">正在读取本机状态…</p>
           ) : page === "auto" ? (

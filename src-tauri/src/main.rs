@@ -430,12 +430,12 @@ async fn relay_start(
     })
 }
 
-#[tauri::command]
-fn interaction_list(state: State<'_, AppState>, provider: String) -> Vec<relay::history::Row> {
-    state.activity.history.list(&provider)
+#[tauri::command(async)]
+fn interaction_state(state: State<'_, AppState>, provider: String) -> relay::history::HistoryState {
+    state.activity.history.state(&provider)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn interaction_detail(
     state: State<'_, AppState>,
     provider: String,
@@ -444,12 +444,12 @@ fn interaction_detail(
     state.activity.history.detail(&provider, id)
 }
 
-#[tauri::command]
-fn interaction_clear(state: State<'_, AppState>, provider: String) {
-    state.activity.clear_history(&provider);
+#[tauri::command(async)]
+fn interaction_clear(state: State<'_, AppState>, provider: String) -> Result<(), String> {
+    state.activity.clear_history(&provider).map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn trajectory_get(
     state: State<'_, AppState>,
     provider: String,
@@ -1751,9 +1751,7 @@ fn ensure_main_window(app: &tauri::AppHandle) -> Result<(), String> {
         .build()
         .map_err(|error| error.to_string())?;
     let _ = window.set_title("A3Switch");
-    // The rebuilt HWND has its own window proc: reinstall the close-to-tray
-    // hook and re-apply the saved theme, exactly as the setup code does for
-    // the window created from tauri.conf.json.
+    // Each HWND needs its own close-to-tray hook and saved theme.
     #[cfg(windows)]
     if let Ok(hwnd) = window.hwnd() {
         close_to_tray::install(hwnd.0);
@@ -1815,6 +1813,8 @@ fn enter_lightweight_inner(app: &tauri::AppHandle) {
         return;
     }
     apply_lightweight_flag(app, true);
+    let history = app.state::<AppState>().activity.history.clone();
+    tauri::async_runtime::spawn_blocking(move || history.release_cache());
     if let Some(window) = app.get_webview_window("main") {
         // `destroy` skips the close-to-tray interception in the native window
         // proc, which is what actually releases the webview processes.
@@ -2008,7 +2008,6 @@ pub fn run() {
             // "disconnected" with nothing recorded on this side.
             relay::log::init(&config_dir);
             let snapshot = tauri::async_runtime::block_on(config.get());
-            let theme = snapshot.settings.theme.clone();
             let auto_start = snapshot.relay.start_on_launch;
             let silent_start = snapshot.settings.silent_start;
             let lightweight_on = snapshot.settings.lightweight;
@@ -2072,15 +2071,6 @@ pub fn run() {
             // Dedicated scheduler: startup detection plus a tick aligned to
             // every local midnight (and 60-second fallback for sleep/clock jumps).
             checkin::spawn_auto_scheduler(app.handle().clone());
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.set_title("A3Switch");
-                sync_window_theme(&window, &theme);
-                #[cfg(windows)]
-                if let Ok(hwnd) = window.hwnd() {
-                    close_to_tray::install(hwnd.0);
-                }
-            }
-
             let open = MenuItem::with_id(app, "open", "打开 A3Switch", true, None::<&str>)?;
             let lightweight = CheckMenuItem::with_id(
                 app,
@@ -2126,20 +2116,15 @@ pub fn run() {
                 .ok_or("缺少 A3Switch 托盘图标。")?;
             tray.icon(icon.clone()).build(app)?;
 
-            // Silent start: come up in the tray and leave the window hidden.
-            // Lightweight start: the window created from tauri.conf.json during
-            // setup is torn down right away; only the backend runs. The flag
-            // is set before the destroy so the ExitRequested guard lets the
-            // process survive having no window left.
+            // Defer creation until after reading preferences. Lightweight startup
+            // never launches WebView2, even briefly. Silent mode still preloads it.
             if lightweight_on {
                 apply_lightweight_flag(app.handle(), true);
-                let handle = app.handle().clone();
-                let _ = run_on_main_thread_blocking(&handle, {
-                    let handle = handle.clone();
-                    move || enter_lightweight_inner(&handle)
-                });
-            } else if !silent_start && !std::env::args_os().any(|arg| arg == "--background") {
-                show_main(app.handle());
+            } else {
+                ensure_main_window(app.handle()).map_err(std::io::Error::other)?;
+                if !silent_start && !std::env::args_os().any(|arg| arg == "--background") {
+                    show_main(app.handle());
+                }
             }
 
             // "Stay in the tray" only means something if the relay comes back
@@ -2214,7 +2199,7 @@ pub fn run() {
             relay_status,
             relay_start,
             relay_activity,
-            interaction_list,
+            interaction_state,
             interaction_detail,
             interaction_clear,
             trajectory_get,

@@ -666,8 +666,8 @@ export type Interaction = {
   parts: InteractionPart[]; clipped: boolean; dropped: boolean;
   links: { id: string; request: number; result: InteractionPart }[];
 };
-export const interactionList = (provider: string) =>
-  call<InteractionRow[]>("interaction_list", { provider });
+export const interactionState = (provider: string) =>
+  call<{ revision: number; hasCompleted: boolean }>("interaction_state", { provider });
 export const interactionDetail = (provider: string, id: number) =>
   call<Interaction | null>("interaction_detail", { provider, id });
 export const interactionClear = (provider: string) =>

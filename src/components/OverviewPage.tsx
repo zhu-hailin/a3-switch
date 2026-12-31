@@ -54,20 +54,20 @@ export function OverviewPage({
       <section className="section" aria-labelledby="relay-title">
         <div className="section-heading">
           <h2 id="relay-title">转接服务</h2>
-          <div className="section-actions">
-            <span className="status">
-              <span className="status-dot" data-active={running} aria-hidden="true" />
-              {running ? "运行中" : "已停止"}
+          <label className="switch-field">
+            <span aria-live="polite">
+              {busy === "relay" ? (running ? "停止中…" : "启动中…") : running ? "运行中" : "已停止"}
             </span>
-            <button
-              type="button"
-              className={running ? "button" : "button button-primary"}
-              onClick={onToggleRelay}
+            <input
+              type="checkbox"
+              role="switch"
+              className="switch"
+              aria-labelledby="relay-title"
+              checked={running}
               disabled={busy === "relay"}
-            >
-              {busy === "relay" ? "处理中…" : running ? "停止服务" : "启动服务"}
-            </button>
-          </div>
+              onChange={onToggleRelay}
+            />
+          </label>
         </div>
 
         <dl className="settings-list">

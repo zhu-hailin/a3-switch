@@ -68,8 +68,8 @@ impl Activity {
     }
 
     /// Clear one provider's saved history and dismiss its last error badge.
-    pub fn clear_history(&self, provider: &str) {
-        self.history.clear(provider);
+    pub fn clear_history(&self, provider: &str) -> std::io::Result<()> {
+        self.history.clear(provider)?;
         self.feed.send_if_modified(|s| {
             let Some(stats) = s.stats.get_mut(provider) else {
                 return false;
@@ -81,6 +81,7 @@ impl Activity {
                 false
             }
         });
+        Ok(())
     }
 
     pub async fn snapshot(&self, after: Option<u64>) -> Snapshot {
@@ -574,7 +575,7 @@ mod tests {
             .starts_with("400"));
         assert_eq!(activity.history.list("trae").len(), 1);
 
-        activity.clear_history("trae");
+        activity.clear_history("trae").unwrap();
         let cleared = activity.snapshot(Some(snapshot.revision)).await;
         assert!(cleared.stats["trae"].error.is_none());
         assert!(activity.history.list("trae").is_empty());

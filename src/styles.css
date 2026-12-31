@@ -583,6 +583,8 @@ code {
   gap: 8px;
 }
 
+.cloud-name .muted { font-weight: 400; font-variant-numeric: tabular-nums; }
+
 .cloud-account-list {
   display: grid;
   gap: 7px;
@@ -832,7 +834,7 @@ code {
 }
 
 .cloud-account-quota .credit-track {
-  height: 10px;
+  height: 6px;
 }
 
 .cloud-quota-empty {
@@ -914,6 +916,26 @@ code {
   font-weight: 650;
 }
 
+/* A single layer follows the selected row, even across provider groups. */
+@media (min-width: 601px) {
+  .sidebar-nav {
+    position: relative;
+    isolation: isolate;
+  }
+  .sidebar-nav .nav-item[aria-current="page"] { background: transparent; }
+  .nav-highlight {
+    position: absolute;
+    top: 0;
+    inset-inline: 2px;
+    z-index: -1;
+    pointer-events: none;
+    background: var(--selected);
+    border-radius: 6px;
+    transition: transform var(--motion-surface) var(--motion-ease);
+  }
+  .sidebar[data-collapsed] .nav-highlight { inset-inline: 0; }
+}
+
 .nav-item svg,
 .nav-item img {
   flex: none;
@@ -987,6 +1009,19 @@ code {
    misalignment and unpainted text. `backwards` releases the layer on finish. */
 .workspace-scroll > * {
   animation: page-in 150ms var(--motion-ease) backwards;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .workspace-scroll[data-nav-direction="down"] { --nav-entry: 12px; }
+  .workspace-scroll[data-nav-direction="up"] { --nav-entry: -12px; }
+  .workspace-scroll[data-nav-direction] > * {
+    animation: nav-page-in var(--motion-view) var(--motion-ease) backwards;
+  }
+}
+
+@keyframes nav-page-in {
+  from { opacity: .6; transform: translateY(var(--nav-entry)); }
+  to { opacity: 1; transform: translateY(0); }
 }
 
 .page-content {
@@ -1064,8 +1099,7 @@ code {
   font-weight: 660;
 }
 
-.section-actions,
-.status {
+.section-actions {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -1082,28 +1116,9 @@ code {
   row-gap: 6px;
 }
 
-.status,
 .muted {
   color: var(--secondary);
   font-size: 12px;
-}
-
-.status {
-  gap: 6px;
-  white-space: nowrap;
-}
-
-.status-dot {
-  flex: none;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--offline);
-  transition: background-color var(--motion-surface) var(--motion-ease);
-}
-
-.status-dot[data-active="true"] {
-  background: var(--online);
 }
 
 .button {
@@ -1841,6 +1856,7 @@ code {
   .sidebar-nav {
     grid-column: 1 / -1;
   }
+  .nav-highlight { display: none; }
   .sidebar-nav:not(.settings-nav) > * { flex-shrink: 0; }
   .settings-nav { flex-wrap: wrap; }
   .update-actions { width: 100%; }
@@ -1931,12 +1947,64 @@ code {
 }
 
 .provider-tabs {
-  justify-self: start;
-  flex-wrap: wrap;
+  display: flex;
+  position: relative;
+  align-items: center;
+  gap: 24px;
+  min-width: 0;
+  box-shadow: inset 0 -1px var(--line);
 }
 
-.provider-panel[hidden] {
-  display: none;
+.model-toolbar .provider-tabs {
+  flex: 1 0 max-content;
+}
+
+.provider-tabs [role="tab"] {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  color: var(--secondary);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--motion-fast) ease;
+}
+
+.provider-tabs [role="tab"]:hover {
+  color: var(--ink);
+}
+
+.provider-tabs [aria-selected="true"] {
+  color: var(--action);
+}
+
+.provider-tabs [role="tab"]:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.provider-indicator {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 40px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--action);
+  transform-origin: left;
+  pointer-events: none;
+}
+
+.provider-indicator[data-moving] {
+  transition: transform var(--motion-surface) var(--motion-ease);
+}
+
+.auto-results {
+  display: grid;
+  gap: inherit;
+  min-width: 0;
 }
 
 .settings-hint {

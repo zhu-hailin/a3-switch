@@ -49,7 +49,7 @@ export function AccountPanel({login, expiresAt, refreshable, source, gateway, st
   );
 }
 
-function PixelBalance({ usage }: { usage: UsageView | null }) {
+function QuotaBalance({ usage }: { usage: UsageView | null }) {
   const amount = usage?.balance;
   if (amount == null || !Number.isFinite(amount)) return <span className="muted">—</span>;
   const title = usage?.updatedAt
@@ -73,7 +73,7 @@ export function QuotaPanel({ provider, usage, children }: QuotaProps) {
       <dl className="settings-list">
         <div className="settings-row">
           <dt>当前额度</dt>
-          <dd><PixelBalance usage={usage} /></dd>
+          <dd><QuotaBalance usage={usage} /></dd>
         </div>
       </dl>
       {children}

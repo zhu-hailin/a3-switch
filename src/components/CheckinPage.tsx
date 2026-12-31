@@ -1,5 +1,5 @@
 import { useFeedback } from "./Feedback";
-import { useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { CalendarCheck, Check, Clock3, LoaderCircle, Plus } from "lucide-react";
 import {
   checkinOverview,
@@ -175,13 +175,14 @@ function WorkBuddyAccountList({
   busy: boolean;
   onCheckin: (account: WorkBuddyCloudAccount) => void;
 }) {
+  const byUid = useMemo(() => new Map(rows.map(row => [row.uid, row])), [rows]);
   if (accounts.length === 0) {
     return <p className="checkin-muted">暂无 WorkBuddy 账号。请先在「账号切换」页登录。</p>;
   }
   return (
     <ul className="checkin-trae-accounts">
       {accounts.map((account) => {
-        const row = rows.find((item) => item.uid === account.uid);
+        const row = byUid.get(account.uid);
         const working = busyUid === account.uid;
         const done = row?.status === "claimed" || row?.status === "already";
         let status: string;
@@ -442,7 +443,7 @@ function ProviderCard({
   );
 }
 
-export function CheckinPage() {
+export const CheckinPage = memo(function CheckinPage() {
   const demo = !inTauri();
   const [providerTab, setProviderTab] = useStoredTab<"workbuddy" | "trae" | "doubao">(
     "a3switch.checkin-provider-tab", "workbuddy", ["workbuddy", "trae", "doubao"]
@@ -515,7 +516,7 @@ export function CheckinPage() {
   };
 
   const run = async () => {
-    if (demo || running || overview?.running) return;
+    if (demo || checkingUid || running || overview?.running) return;
     setRunning(true);
     try {
       const next = await checkinRun();
@@ -541,6 +542,7 @@ export function CheckinPage() {
   };
 
   const busy = running || !!overview?.running;
+  const provider = overview?.providers.find(item => item.id === providerTab);
 
   /** Manual check-in for one WorkBuddy account only. */
   const checkinWorkbuddyAccount = async (account: WorkBuddyCloudAccount) => {
@@ -592,7 +594,7 @@ export function CheckinPage() {
         <button
           type="button"
           className="button button-primary checkin-run"
-          disabled={demo || busy || saving !== null || loading}
+          disabled={demo || busy || checkingUid !== null || saving !== null || loading}
           onClick={() => void run()}
         >
           {busy ? <LoaderCircle size={15} className="spin" aria-hidden="true" /> : <CalendarCheck size={15} aria-hidden="true" />}
@@ -601,7 +603,8 @@ export function CheckinPage() {
       </header>
 
       <ProviderTabs
-        label="签到供应商分页"
+        label="签到供应商"
+        panelId="checkin-panel"
         value={providerTab}
         options={[
           { id: "workbuddy", label: "WorkBuddy" },
@@ -610,50 +613,48 @@ export function CheckinPage() {
         ]}
         onChange={setProviderTab}
       />
-      {loading && !overview ? (
-        <p className="empty">正在读取签到状态…</p>
-      ) : overview ? (
-        <div className="checkin-grid">
-          {overview.providers.filter((provider) => provider.id === providerTab).map((provider) => (
-            <ProviderCard
-              key={provider.id}
-              provider={provider}
-              today={overview.today}
-              busy={busy || demo}
-              saving={saving === provider.id}
-              onToggleAuto={(id, enabled) => void toggleAuto(id, enabled)}
-              extra={
-                provider.id === "trae" ? (
-                  traeQueue ? (
-                    <TraeAccountList
-                      queue={traeQueue}
-                      busy={busy || demo}
-                      busyAny={busy || checkingUid !== null || demo}
-                      busyUid={checkingUid}
-                      onAssign={(account) => setAssigning(account)}
-                      onCheckin={(account) => void checkinTraeAccount(account)}
-                    />
-                  ) : (
-                    <p className="checkin-muted">正在读取 Trae 账号的设备状态…</p>
-                  )
-                ) : provider.id === "workbuddy" ? (
-                  wbAccounts ? (
-                    <WorkBuddyAccountList
-                      accounts={wbAccounts}
-                      rows={provider.last?.accounts ?? []}
-                      busyUid={checkingUid}
-                      busy={busy || checkingUid !== null || demo}
-                      onCheckin={(account) => void checkinWorkbuddyAccount(account)}
-                    />
-                  ) : (
-                    <p className="checkin-muted">正在读取 WorkBuddy 账号…</p>
-                  )
-                ) : undefined
-              }
-            />
-          ))}
-        </div>
-      ) : null}
+      <div className="checkin-grid" id="checkin-panel" role="tabpanel" aria-labelledby="checkin-panel-active">
+        {loading && !overview ? (
+          <p className="empty">正在读取签到状态…</p>
+        ) : overview && provider ? (
+          <ProviderCard
+            key={provider.id}
+            provider={provider}
+            today={overview.today}
+            busy={busy || demo}
+            saving={saving !== null}
+            onToggleAuto={(id, enabled) => void toggleAuto(id, enabled)}
+            extra={
+              provider.id === "trae" ? (
+                traeQueue ? (
+                  <TraeAccountList
+                    queue={traeQueue}
+                    busy={busy || demo}
+                    busyAny={busy || checkingUid !== null || demo}
+                    busyUid={checkingUid}
+                    onAssign={(account) => setAssigning(account)}
+                    onCheckin={(account) => void checkinTraeAccount(account)}
+                  />
+                ) : (
+                  <p className="checkin-muted">正在读取 Trae 账号的设备状态…</p>
+                )
+              ) : provider.id === "workbuddy" ? (
+                wbAccounts ? (
+                  <WorkBuddyAccountList
+                    accounts={wbAccounts}
+                    rows={provider.last?.date === overview.today ? provider.last.accounts ?? [] : []}
+                    busyUid={checkingUid}
+                    busy={busy || checkingUid !== null || demo}
+                    onCheckin={(account) => void checkinWorkbuddyAccount(account)}
+                  />
+                ) : (
+                  <p className="checkin-muted">正在读取 WorkBuddy 账号…</p>
+                )
+              ) : undefined
+            }
+          />
+        ) : null}
+      </div>
 
       {assigning && (
         <NewDeviceDialog
@@ -669,4 +670,4 @@ export function CheckinPage() {
       )}
     </div>
   );
-}
+});
