@@ -670,6 +670,8 @@ export default function App() {
               themeDisabled={pendingTheme !== null || (!demo && !config)}
               silentStart={config?.settings.silentStart ?? false}
               onSilentStartChange={(silentStart) => void saveSettings({ silentStart })}
+              lightweight={config?.settings.lightweight ?? false}
+              onLightweightChange={(lightweight) => void saveSettings({ lightweight })}
               reasoningEffort={config?.settings.reasoningEffort ?? "auto"}
               onEffortChange={(reasoningEffort) => void saveSettings({ reasoningEffort })}
               settingsBusy={busy === "settings"}

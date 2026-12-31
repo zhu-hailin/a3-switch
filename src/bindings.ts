@@ -92,6 +92,8 @@ export type Settings = {
   launchAtStartup: boolean;
   /** Come up in the tray without showing the window. */
   silentStart: boolean;
+  /** Keep the backend running without a webview window to save memory. */
+  lightweight: boolean;
 };
 
 export type PoolHealth = "ready" | "empty" | "invalid" | "unauthorized" | "limited" | "network" | "unknown" | "removed" | "rejected";

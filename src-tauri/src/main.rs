@@ -15,12 +15,14 @@ mod virtual_device;
 use std::collections::{HashMap, HashSet};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, State, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
@@ -254,6 +256,7 @@ pub struct SettingsPatch {
     language: Option<String>,
     launch_at_startup: Option<bool>,
     silent_start: Option<bool>,
+    lightweight: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1518,6 +1521,7 @@ fn sync_window_theme(window: &tauri::WebviewWindow, theme: &str) {
 
 #[tauri::command]
 async fn settings_update(
+    app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     patch: SettingsPatch,
@@ -1528,6 +1532,7 @@ async fn settings_update(
         }
     }
     let theme_changed = patch.theme.is_some();
+    let lightweight_change = patch.lightweight;
     let settings = state
         .config
         .update(|cfg| {
@@ -1549,11 +1554,35 @@ async fn settings_update(
             if let Some(silent) = patch.silent_start {
                 cfg.settings.silent_start = silent;
             }
+            if let Some(lightweight) = patch.lightweight {
+                cfg.settings.lightweight = lightweight;
+            }
             cfg.settings.clone()
         })
         .await?;
     if theme_changed {
         sync_window_theme(&window, &settings.theme);
+    }
+    if let Some(enable) = lightweight_change {
+        // Toggling lightweight mode from the settings page tears the window
+        // down; only the transition into the mode can run from here.
+        if enable && !lightweight_enabled() {
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = run_on_main_thread_blocking(&handle, {
+                    let handle = handle.clone();
+                    move || enter_lightweight_inner(&handle)
+                });
+            });
+        } else if !enable && lightweight_enabled() {
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = run_on_main_thread_blocking(&handle, {
+                    let handle = handle.clone();
+                    move || leave_lightweight_inner(&handle)
+                });
+            });
+        }
     }
     Ok(settings)
 }
@@ -1675,7 +1704,84 @@ fn startup_set(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
     startup.is_enabled().map_err(|error| error.to_string())
 }
 
-fn show_main(app: &tauri::AppHandle) {
+/// Process-wide lightweight-mode flag.
+///
+/// `true` means the backend runs alone: the main webview window is destroyed
+/// (not merely hidden) so its renderer and WebView2 processes release their
+/// memory. The relay, check-in scheduler, renewals and account monitors keep
+/// running because they only depend on `AppState`.
+static LIGHTWEIGHT: AtomicBool = AtomicBool::new(false);
+/// The tray's "轻量化模式" check item, kept for check-state updates.
+static LIGHTWEIGHT_ITEM: OnceLock<CheckMenuItem<tauri::Wry>> = OnceLock::new();
+
+fn lightweight_enabled() -> bool {
+    LIGHTWEIGHT.load(Ordering::Relaxed)
+}
+
+/// Marks lightweight mode on/off in memory and syncs the tray check mark.
+fn apply_lightweight_flag(app: &tauri::AppHandle, enabled: bool) {
+    LIGHTWEIGHT.store(enabled, Ordering::Relaxed);
+    if let Some(item) = LIGHTWEIGHT_ITEM.get() {
+        let _ = item.set_checked(enabled);
+    }
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_tooltip(Some(if enabled {
+            "A3Switch（轻量化模式）"
+        } else {
+            "A3Switch"
+        }));
+    }
+}
+
+/// Creates the main webview window from `tauri.conf.json` if it is absent.
+fn ensure_main_window(app: &tauri::AppHandle) -> Result<(), String> {
+    if app.get_webview_window("main").is_some() {
+        return Ok(());
+    }
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "main")
+        .cloned()
+        .ok_or_else(|| "缺少主窗口配置。".to_string())?;
+    let window = tauri::WebviewWindowBuilder::from_config(app, &config)
+        .map_err(|error| error.to_string())?
+        .build()
+        .map_err(|error| error.to_string())?;
+    let _ = window.set_title("A3Switch");
+    // The rebuilt HWND has its own window proc: reinstall the close-to-tray
+    // hook and re-apply the saved theme, exactly as the setup code does for
+    // the window created from tauri.conf.json.
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        close_to_tray::install(hwnd.0);
+    }
+    let theme = tauri::async_runtime::block_on(app.state::<AppState>().config.get())
+        .settings
+        .theme;
+    sync_window_theme(&window, &theme);
+    Ok(())
+}
+
+/// Shows the main window, creating it again when lightweight mode destroyed it.
+///
+/// Returns `true` when a new window had to be created (the renderer starts
+/// from a fresh page in that case).
+fn show_main_window(app: &tauri::AppHandle) -> bool {
+    let mut created = false;
+    if app.get_webview_window("main").is_none() {
+        match ensure_main_window(app) {
+            Ok(()) => created = true,
+            Err(error) => {
+                relay::log::write(&format!(
+                    "lightweight: could not recreate main window: {error}"
+                ));
+                return false;
+            }
+        }
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -1683,6 +1789,104 @@ fn show_main(app: &tauri::AppHandle) {
         #[cfg(windows)]
         close_to_tray::ensure_visible();
     }
+    created
+}
+
+/// Runs `task` on the Tauri main thread and waits for it to finish.
+///
+/// On the main thread the closure runs inline (Tauri's dispatcher handles
+/// that); from a worker thread it is queued on the event loop.
+fn run_on_main_thread_blocking<T: Send + 'static>(
+    app: &tauri::AppHandle,
+    task: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(task());
+    })
+    .map_err(|error| error.to_string())?;
+    rx.recv().map_err(|error| error.to_string())
+}
+
+/// Enters lightweight mode: the main window is destroyed so its webview
+/// renderer exits. Backend tasks are untouched.
+fn enter_lightweight_inner(app: &tauri::AppHandle) {
+    if LIGHTWEIGHT.load(Ordering::Relaxed) && app.get_webview_window("main").is_none() {
+        return;
+    }
+    apply_lightweight_flag(app, true);
+    if let Some(window) = app.get_webview_window("main") {
+        // `destroy` skips the close-to-tray interception in the native window
+        // proc, which is what actually releases the webview processes.
+        if let Err(error) = window.destroy() {
+            relay::log::write(&format!(
+                "lightweight: failed to destroy main window: {error}"
+            ));
+            let _ = window.hide();
+        }
+    }
+}
+
+/// Leaves lightweight mode: the window is recreated and brought to the front.
+fn leave_lightweight_inner(app: &tauri::AppHandle) {
+    apply_lightweight_flag(app, false);
+    show_main_window(app);
+}
+
+fn show_main(app: &tauri::AppHandle) {
+    show_main_window(app);
+}
+
+/// Toggles lightweight mode at the user's request: persists the setting,
+/// then enters or leaves the mode on the main thread.
+fn set_lightweight_mode(app: &tauri::AppHandle, enable: bool) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = handle.state::<AppState>();
+        let _ = state
+            .config
+            .update(|cfg| {
+                cfg.settings.lightweight = enable;
+            })
+            .await;
+        let _ = run_on_main_thread_blocking(&handle, {
+            let handle = handle.clone();
+            move || {
+                if enable {
+                    enter_lightweight_inner(&handle);
+                } else {
+                    leave_lightweight_inner(&handle);
+                }
+            }
+        });
+    });
+}
+
+/// Opens the main window from outside the webview (tray, second instance).
+///
+/// In lightweight mode this first leaves the mode and persists that choice,
+/// so the next launch is not lightweight again by surprise. The window may
+/// have to be rebuilt, which is why the work runs on the async runtime and
+/// hops to the main thread for the window operations.
+fn open_main_window(app: &tauri::AppHandle) {
+    if !lightweight_enabled() {
+        show_main(app);
+        return;
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = handle.state::<AppState>();
+        let _ = state
+            .config
+            .update(|cfg| {
+                cfg.settings.lightweight = false;
+            })
+            .await;
+        let _ = run_on_main_thread_blocking(&handle, {
+            let handle = handle.clone();
+            move || leave_lightweight_inner(&handle)
+        });
+    });
 }
 
 #[cfg(windows)]
@@ -1729,7 +1933,9 @@ mod close_to_tray {
         MAIN_HWND.store(hwnd as isize, Ordering::Relaxed);
         let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, main_close_proc as *const () as isize) };
         if prev != 0 {
-            let _ = OLD_WNDPROC.compare_exchange(0, prev, Ordering::Relaxed, Ordering::Relaxed);
+            // A recreated main window has its own proc chain; the previous
+            // value from the destroyed window is stale and must be replaced.
+            OLD_WNDPROC.store(prev, Ordering::Relaxed);
         }
     }
 
@@ -1775,7 +1981,7 @@ pub fn run() {
         .manage(update::Updates::default())
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             if !args.iter().any(|arg| arg == "--background") {
-                show_main(app);
+                open_main_window(app);
             }
         }))
         .plugin(tauri_plugin_autostart::init(
@@ -1805,6 +2011,7 @@ pub fn run() {
             let theme = snapshot.settings.theme.clone();
             let auto_start = snapshot.relay.start_on_launch;
             let silent_start = snapshot.settings.silent_start;
+            let lightweight_on = snapshot.settings.lightweight;
             let store = Arc::new(CredentialStore::with_config_dir(&config_dir));
             let gateway = Arc::new(Gateway::new(GatewayConfig::from_env()));
             let catalog = server::Catalog::new(gateway.clone(), store.clone());
@@ -1875,14 +2082,32 @@ pub fn run() {
             }
 
             let open = MenuItem::with_id(app, "open", "打开 A3Switch", true, None::<&str>)?;
+            let lightweight = CheckMenuItem::with_id(
+                app,
+                "lightweight",
+                "轻量化模式",
+                true,
+                lightweight_on,
+                None::<&str>,
+            )?;
+            let _ = LIGHTWEIGHT_ITEM.set(lightweight.clone());
             let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &quit])?;
+            let menu = Menu::with_items(app, &[&open, &lightweight, &quit])?;
             let tray = TrayIconBuilder::with_id("main")
                 .tooltip("A3Switch")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "open" => show_main(app),
+                    // Opening from the tray leaves lightweight mode: the
+                    // setting is on only while the window is gone.
+                    "open" => open_main_window(app),
+                    "lightweight" => {
+                        // Toggle: choosing it enters lightweight mode (window
+                        // closed to tray as a backend service). Choosing it
+                        // again, or "打开 A3Switch", restores the window.
+                        let enable = !lightweight_enabled();
+                        set_lightweight_mode(app, enable);
+                    }
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -1893,7 +2118,7 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        show_main(tray.app_handle());
+                        open_main_window(tray.app_handle());
                     }
                 });
             let icon = app
@@ -1902,7 +2127,18 @@ pub fn run() {
             tray.icon(icon.clone()).build(app)?;
 
             // Silent start: come up in the tray and leave the window hidden.
-            if !silent_start && !std::env::args_os().any(|arg| arg == "--background") {
+            // Lightweight start: the window created from tauri.conf.json during
+            // setup is torn down right away; only the backend runs. The flag
+            // is set before the destroy so the ExitRequested guard lets the
+            // process survive having no window left.
+            if lightweight_on {
+                apply_lightweight_flag(app.handle(), true);
+                let handle = app.handle().clone();
+                let _ = run_on_main_thread_blocking(&handle, {
+                    let handle = handle.clone();
+                    move || enter_lightweight_inner(&handle)
+                });
+            } else if !silent_start && !std::env::args_os().any(|arg| arg == "--background") {
                 show_main(app.handle());
             }
 
@@ -2027,8 +2263,22 @@ pub fn run() {
             provider_update,
             app_info
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, event| {
+            // Destroying the main window (lightweight mode) makes Tauri request
+            // an exit because no window remains. The backend must stay alive
+            // in that case; only an explicit "退出" (AppHandle::exit) or the
+            // OS ending the session may terminate the process.
+            if let tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } = event
+            {
+                if lightweight_enabled() {
+                    api.prevent_exit();
+                }
+            }
+        });
 }
 
 fn main() {

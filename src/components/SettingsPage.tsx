@@ -15,6 +15,8 @@ type Props = {
   themeDisabled: boolean;
   silentStart: boolean;
   onSilentStartChange: (enabled: boolean) => void;
+  lightweight: boolean;
+  onLightweightChange: (enabled: boolean) => void;
   reasoningEffort: ReasoningEffort;
   onEffortChange: (level: ReasoningEffort) => void;
   settingsBusy: boolean;
@@ -35,6 +37,8 @@ export function SettingsPage({
   themeDisabled,
   silentStart,
   onSilentStartChange,
+  lightweight,
+  onLightweightChange,
   reasoningEffort,
   onEffortChange,
   settingsBusy,
@@ -130,6 +134,23 @@ export function SettingsPage({
               checked={silentStart}
               disabled={settingsBusy}
               onChange={(event) => onSilentStartChange(event.target.checked)}
+            />
+          </label>
+
+          <label className="settings-row settings-control-row">
+            <span>
+              轻量化模式
+              <small className="settings-hint">
+                只保留后台服务（转接、自动签到、自动续期），关闭窗口释放界面内存；从托盘「打开 A3Switch」恢复
+              </small>
+            </span>
+            <input
+              type="checkbox"
+              className="switch"
+              role="switch"
+              checked={lightweight}
+              disabled={settingsBusy || demo}
+              onChange={(event) => onLightweightChange(event.target.checked)}
             />
           </label>
 

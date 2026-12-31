@@ -105,6 +105,9 @@ pub struct Settings {
     pub launch_at_startup: bool,
     /// Start into the tray without showing the window.
     pub silent_start: bool,
+    /// Lightweight mode: keep the backend (relay, auto check-in, renewals)
+    /// running without a webview window, so the UI does not take memory.
+    pub lightweight: bool,
 }
 
 pub const DEFAULT_AUTO_MODEL: &str = "deepseek-v4.1-flash（WorkBuddy）";
@@ -157,6 +160,7 @@ impl Default for Settings {
             language: default_language(),
             launch_at_startup: false,
             silent_start: false,
+            lightweight: false,
         }
     }
 }
@@ -433,5 +437,39 @@ mod tests {
             .providers
             .iter()
             .all(|provider| provider.id != "doubao"));
+    }
+
+    #[tokio::test]
+    async fn lightweight_defaults_off_persists_and_keeps_old_configs_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::load(dir.path());
+        let fresh = store.get().await;
+        assert!(!fresh.settings.lightweight);
+        assert_eq!(
+            serde_json::to_value(&fresh.settings).unwrap()["lightweight"],
+            false
+        );
+
+        store
+            .update(|cfg| cfg.settings.lightweight = true)
+            .await
+            .unwrap();
+        let reopened = ConfigStore::load(dir.path()).get().await;
+        assert!(reopened.settings.lightweight);
+        assert_eq!(
+            serde_json::to_value(&reopened.settings).unwrap()["lightweight"],
+            true
+        );
+
+        // A config.json written before the setting existed has no
+        // `lightweight` key and must load as a normal (windowed) launch.
+        let legacy = r#"{"settings":{"theme":"dark","silentStart":true},"providers":[],"keys":[]}"#;
+        std::fs::write(dir.path().join("config.json"), legacy).unwrap();
+        let loaded = ConfigStore::load(dir.path()).get().await;
+        assert!(!loaded.settings.lightweight);
+        assert!(
+            loaded.settings.silent_start,
+            "sibling settings must survive"
+        );
     }
 }

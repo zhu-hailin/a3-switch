@@ -62,7 +62,7 @@ export const demoConfig: AppConfig = {
       lastCheckinAt: null, options: {}, selectedModels: [], modelsHidden: false,
     },
   ],
-  settings: { autoModel: "deepseek-v4.1-flash（WorkBuddy）", theme: "light", language: "zh-CN", launchAtStartup: false, silentStart: false, reasoningEffort: "auto" },
+  settings: { autoModel: "deepseek-v4.1-flash（WorkBuddy）", theme: "light", language: "zh-CN", launchAtStartup: false, silentStart: false, lightweight: false, reasoningEffort: "auto" },
 };
 
 export const demoCredential: CredentialInfo = {
