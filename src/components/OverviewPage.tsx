@@ -20,10 +20,10 @@ type Props = {
   onOpenProvider: (id: string) => void;
 };
 
-function endpoint(status: RelayStatus | null, config: AppConfig | null) {
+function baseEndpoint(status: RelayStatus | null, config: AppConfig | null) {
   const port = status?.port ?? config?.relay.port ?? 15722;
   const host = status?.bind ?? config?.relay.bind ?? "127.0.0.1";
-  return "http://" + (host === "0.0.0.0" ? "127.0.0.1" : host) + ":" + port + "/v1";
+  return "http://" + (host === "0.0.0.0" ? "127.0.0.1" : host) + ":" + port;
 }
 
 export function OverviewPage({
@@ -41,6 +41,9 @@ export function OverviewPage({
 }: Props) {
   const running = status?.running ?? false;
   const enabled = config?.providers.filter((provider) => provider.enabled) ?? [];
+  const baseUrl = baseEndpoint(status, config);
+  const openaiEndpoint = baseUrl + "/v1";
+  const anthropicEndpoint = baseUrl;
 
   return (
     <div className="page-content">
@@ -71,9 +74,19 @@ export function OverviewPage({
           <div className="settings-row">
             <dt>公共地址</dt>
             <dd className="endpoint-value">
-              <code>{endpoint(status, config)}</code>
+              <div className="endpoint-list">
+                <div className="endpoint-line">
+                  <span className="endpoint-tag">OpenAI</span>
+                  <code>{openaiEndpoint}</code>
+                  <CopyButton value={openaiEndpoint} label="复制 OpenAI 接口地址" />
+                </div>
+                <div className="endpoint-line">
+                  <span className="endpoint-tag">Anthropic</span>
+                  <code>{anthropicEndpoint}</code>
+                  <CopyButton value={anthropicEndpoint} label="复制 Anthropic 接口地址" />
+                </div>
+              </div>
               <div className="section-actions">
-                <CopyButton value={endpoint(status, config)} label="复制接口地址" />
                 <CcSwitchImport port={status?.running ? status.port : null} />
               </div>
             </dd>

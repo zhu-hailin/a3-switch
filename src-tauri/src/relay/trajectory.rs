@@ -14,7 +14,7 @@ const PREVIEW_CHARS: usize = 260;
 /// Default ledger window size in cells. Long histories open on the newest
 /// page and load earlier pages on demand, so the client never receives or
 /// renders the whole history at once.
-const DEFAULT_WINDOW_CELLS: usize = 300;
+const DEFAULT_WINDOW_CELLS: usize = 30;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -654,6 +654,37 @@ mod tests {
         let numbered: Vec<u32> = collected.iter().map(|turn| turn.turn).collect();
         assert_eq!(numbered, (1..=10).collect::<Vec<_>>());
         assert!(collected.iter().all(|turn| turn.cells.len() == 2));
+    }
+
+    #[test]
+    fn default_page_holds_thirty_cells_and_walks_older() {
+        let h = History::default();
+        for turn in 1..=20u64 {
+            let mut trace = Trace::new(turn, "trae", "m1", "cc");
+            trace.request(
+                &json!({"messages":[{"role":"user","content":format!("u{turn}")}]}),
+                10,
+                "m1",
+                true,
+            );
+            trace.text("ok");
+            trace.finish(None, Some(1));
+            h.publish(&trace);
+        }
+        let newest = build(&h, "trae", None, None);
+        assert_eq!(newest.total_turns, 20);
+        assert_eq!(newest.turns.len(), 15);
+        let loaded_cells: usize = newest.turns.iter().map(|turn| turn.cells.len()).sum();
+        assert_eq!(loaded_cells, 30);
+        assert_eq!(newest.turns.first().unwrap().turn, 6);
+        assert_eq!(newest.turns.last().unwrap().turn, 20);
+        assert!(newest.has_older);
+
+        let older = build(&h, "trae", Some(6), None);
+        assert_eq!(older.turns.len(), 5);
+        assert_eq!(older.turns.first().unwrap().turn, 1);
+        assert_eq!(older.turns.last().unwrap().turn, 5);
+        assert!(!older.has_older);
     }
 
     #[test]
