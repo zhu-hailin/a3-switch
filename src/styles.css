@@ -796,8 +796,22 @@ code {
   color: var(--error-text);
 }
 
+.cloud-account-limits {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  margin-top: 3px;
+  min-width: 0;
+}
+
 .cloud-limit {
+  display: block;
+  max-width: 100%;
   color: var(--error-text);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .cloud-account-error {
@@ -1622,7 +1636,7 @@ code {
   gap: 9px;
   overflow-wrap: anywhere;
 }
-.auto-route code, .auto-options small, .auto-options button[aria-pressed="true"] svg {
+.auto-route > div > code, .auto-options small, .auto-options button[aria-pressed="true"] svg {
   color: var(--pixel);
   font-weight: 600;
 }
@@ -1639,7 +1653,53 @@ code {
 .auto-options button:hover:enabled { background: var(--hover); }
 .auto-options button[aria-pressed="true"] { background: var(--selected); }
 .auto-options button:focus-visible { outline-offset: -3px; }
-.auto-options button > span:first-of-type { flex: 1; }
+.auto-options .auto-name { flex: 1; }
+.auto-name, .auto-title, .auto-source {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+.auto-name { gap: 9px; }
+.auto-route strong { min-width: 0; }
+.auto-route .auto-name { display: flex; }
+.auto-title { gap: 3px 9px; flex-wrap: wrap; }
+.auto-name .model-text { row-gap: 2px; }
+.auto-name .model-id { white-space: normal; font-weight: 400; }
+.auto-source {
+  flex: none;
+  white-space: nowrap;
+  color: var(--secondary);
+  font-size: 12px;
+  font-weight: 400;
+}
+.model-mark {
+  display: block;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  background: center / contain no-repeat;
+  color: var(--secondary);
+}
+.model-mark[data-brand="deepseek"] { background-image: url("./assets/agents/deepseek-color.svg"); }
+.model-mark[data-brand="doubao"] { background-image: url("./assets/doubao.png"); border-radius: 5px; }
+.model-mark[data-brand="zai"] { background-image: url("./assets/agents/zai.svg"); }
+.model-mark[data-brand="kimi"] { background-image: url("./assets/agents/kimi-color.svg"); }
+.model-mark[data-brand="minimax"] { background-image: url("./assets/agents/minimax-color.svg"); }
+.model-mark[data-brand="hunyuan"] { background-image: url("./assets/agents/hunyuan-color.svg"); }
+.model-mark[data-brand="qwen"] { background-image: url("./assets/agents/qwen-color.svg"); }
+.model-mark[data-brand="stepfun"] { background-image: url("./assets/agents/stepfun.svg"); }
+.model-mark[data-brand="mimo"] { background-image: url("./assets/agents/xiaomimimo.svg"); }
+.model-mark[data-brand="openai"] { background-image: url("./assets/agents/openai.svg"); }
+.model-mark[data-brand="claude"] { background-image: url("./assets/agents/claude-color.svg"); }
+.model-mark[data-brand="gemini"] { background-image: url("./assets/agents/gemini-color.svg"); }
+.model-mark[data-brand="grok"] { background-image: url("./assets/agents/grok.svg"); }
+:root[data-theme="dark"] .model-mark:is([data-brand="stepfun"], [data-brand="zai"], [data-brand="mimo"], [data-brand="openai"], [data-brand="grok"]) {
+  filter: invert(1);
+}
+:root[data-theme="dark"] .model-mark[data-brand="kimi"] { filter: invert(1) hue-rotate(180deg); }
+:root[data-theme="dark"] .model-mark[data-brand="qwen"] {
+  filter: brightness(1.55) saturate(.7);
+}
 .auto-options small { white-space: nowrap; }
 .model-settings { gap: 11px; }
 .model-settings > .muted { margin-top: -6px; }

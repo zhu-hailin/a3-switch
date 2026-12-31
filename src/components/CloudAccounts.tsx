@@ -88,6 +88,11 @@ function avatarLabel(account: { nickname: string; uid: string }) {
   return Array.from(text)[0]?.toUpperCase() ?? "W";
 }
 
+/**
+ * Active rate limits for one account, rendered as a standalone block below
+ * the account's other information: one model per line, soonest reset first,
+ * with the limit reason on hover.
+ */
 function LimitBadges({ limits }: { limits?: AccountLimit[] }) {
   const now = Date.now() / 1000;
   const active = (limits ?? [])
@@ -95,7 +100,7 @@ function LimitBadges({ limits }: { limits?: AccountLimit[] }) {
     .sort((a, b) => a.until - b.until);
   if (!active.length) return null;
   return (
-    <>
+    <div className="cloud-account-limits" role="status" aria-label="限流状态">
       {active.map((limit) => {
         const date = new Date(limit.until * 1000);
         const time = date.toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit" });
@@ -106,7 +111,7 @@ function LimitBadges({ limits }: { limits?: AccountLimit[] }) {
           </span>
         );
       })}
-    </>
+    </div>
   );
 }
 
@@ -553,6 +558,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
       const next = await workbuddyCloudRemove(account.uid);
       if (alive.current) setData(next);
       if (alive.current && pendingWorkbuddyUid === account.uid) setPendingWorkbuddyUid(null);
+      if (account.active) await onWorkbuddyChanged();
       void loadUsages();
     } catch (cause) {
       if (alive.current) reportWorkBuddy(reason(cause));
@@ -978,7 +984,6 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
                   <div className="cloud-account-meta">
                     <span title={account.uid}>UID {maskUid(account.uid)}</span>
                     <span>访问凭据{formatExpiry(account.expiresAt)}</span>
-                    <LimitBadges limits={account.limits} />
                     <span className={account.renewalRevoked ? "cloud-account-error" : undefined}>
                       {account.renewalRevoked ? "续期授权已失效" : account.refreshable
                         ? data.autoRenew ? "提前 10 天自动续期" : "自动续期已关闭"
@@ -1000,6 +1005,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
                   {!account.renewalRevoked && account.lastError && (
                     <p className="cloud-account-error" role="alert">{account.lastError}</p>
                   )}
+                  <LimitBadges limits={account.limits} />
                 </div>
                 <div className="cloud-account-actions">
                   {account.renewalRevoked && account.uid !== "local" && (
@@ -1177,7 +1183,6 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
                           {traeRenews[account.uid].error ?? `已续签 · ${formatExpiry(traeRenews[account.uid].expiresAt)}`}
                         </span>
                       )}
-                      <LimitBadges limits={account.limits} />
                     </div>
                     <div className="cloud-account-device">
                       {device ? (
@@ -1219,6 +1224,7 @@ export function CloudAccounts({ onWorkbuddyChanged, onTraeChanged, ...poolProps 
                     {account.lastError && (
                       <p className="cloud-account-error" role="alert">{account.lastError}</p>
                     )}
+                    <LimitBadges limits={account.limits} />
                   </div>
                   <div className="cloud-account-actions">
                     {!account.active && (

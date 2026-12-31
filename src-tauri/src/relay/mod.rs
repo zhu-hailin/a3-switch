@@ -5,6 +5,7 @@ pub mod agent_v5;
 mod v5_history;
 pub mod auth;
 pub mod config;
+pub mod directory;
 pub mod convert;
 pub mod effort;
 pub mod error;

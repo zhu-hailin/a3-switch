@@ -16,6 +16,11 @@ export function useAccountSwitches() {
   return useContext(Switches);
 }
 
+const Directories = createContext<Completions>({ trae: 0, workbuddy: 0 });
+export function useDirectoryChanges() {
+  return useContext(Directories);
+}
+
 const Completed = createContext<Completions | null>(null);
 
 export function useCompletedRequests(provider: keyof Completions) {
@@ -51,12 +56,17 @@ export function ActivityFeed({ children }: { children: ReactNode }) {
   const workbuddy = requests?.stats.workbuddy?.success ?? 0;
   const traeSwitches = requests?.stats.trae?.switches ?? 0;
   const wbSwitches = requests?.stats.workbuddy?.switches ?? 0;
+  const traeDirectory = requests?.stats.trae?.directory ?? 0;
+  const wbDirectory = requests?.stats.workbuddy?.directory ?? 0;
+  const directories = useMemo(() => ({ trae: traeDirectory, workbuddy: wbDirectory }), [traeDirectory, wbDirectory]);
   const switches = useMemo(() => ({ trae: traeSwitches, workbuddy: wbSwitches }), [traeSwitches, wbSwitches]);
   const counts = useMemo(() => ({ trae, workbuddy }), [trae, workbuddy]);
   return (
     <Completed.Provider value={ready && requests ? counts : null}>
       <Switches.Provider value={switches}>
-        <Feed.Provider value={requests}>{children}</Feed.Provider>
+        <Directories.Provider value={directories}>
+          <Feed.Provider value={requests}>{children}</Feed.Provider>
+        </Directories.Provider>
       </Switches.Provider>
     </Completed.Provider>
   );

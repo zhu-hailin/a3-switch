@@ -20,7 +20,7 @@ type Props = {
   modelList: ReactNode;
   busy: string | null;
   onToggleEnabled: (enabled: boolean) => void;
-  onReconnect: (force?: boolean) => Promise<void>;
+  onReconnect: () => Promise<void>;
   onSaveAuth: (input: null | {
     accessToken: string;
     refreshToken: string;
@@ -65,12 +65,14 @@ export function WorkBuddyPage({
     else if (wb?.warning) notify("warning", "WorkBuddy", wb.warning);
   }, [notify, wb?.failure, wb?.warning]);
   const [mode, setMode] = useState<"authorize" | "login" | "manual" | null>(null);
-  const expired = /HTTP (401|403)|已过期/.test(wb?.failure ?? "");
+  const expired = !!wb?.authExpired;
   const canAuthorize = !!(configured || wb?.savedAuth);
   const connected = configured && !wb?.failure && provider.enabled;
   useEffect(() => {
-    if (!inTauri() || !configured || saving || !provider.enabled) return;
-    const timer = window.setTimeout(() => void onReconnect(true), wb?.failure ? 60000 : 300000);
+    if (!inTauri() || !configured || saving || !provider.enabled || !wb?.failure) return;
+    const timer = window.setTimeout(() => {
+      if (document.visibilityState === "visible") void onReconnect();
+    }, 60000);
     return () => window.clearTimeout(timer);
   }, [configured, provider.enabled, saving, wb, onReconnect]);
 

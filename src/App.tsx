@@ -1,4 +1,5 @@
 import { useFeedback } from "./components/Feedback";
+import { sortModels } from "./modelOrder";
 import { Interactions } from "./components/Interactions";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { primeProviderUsage, useUsage } from "./useCredits";
@@ -10,7 +11,8 @@ import {
   inTauri,
   keyCreate,
   keyDelete,
-  listModels,
+  modelDirectory,
+  type ModelDirectory,
   providerUpdate,
   providerUsage,
   relayPrefsUpdate,
@@ -18,10 +20,8 @@ import {
   relayStatus,
   relayStop,
   settingsUpdate,
-  workbuddyModels,
   workbuddyUsage,
   workbuddySetAuth,
-  workbuddyStatus,
   workbuddyAuthorize,
   workbuddyLogin,
   type AppConfig,
@@ -39,7 +39,7 @@ import { ProviderPage } from "./components/ProviderPage";
 import { SettingsPage, type Theme } from "./components/SettingsPage";
 import { AutoPage } from "./components/AutoPage";
 import { Sidebar, isSettingsPage } from "./components/Sidebar";
-import { useAccountSwitches } from "./components/ProviderActivity";
+import { useAccountSwitches, useDirectoryChanges } from "./components/ProviderActivity";
 import { CloudAccounts } from "./components/CloudAccounts";
 import { CheckinPage } from "./components/CheckinPage";
 import { VirtualDevicesPage } from "./components/VirtualDevicesPage";
@@ -140,6 +140,35 @@ async function prefetchProviderUsage() {
   await Promise.all(tasks);
 }
 
+// Ordinary reads join the in-flight request. A switch invalidates both the
+// old rows and their pending response before any other account work starts.
+function useModelDirectory(provider: "trae" | "workbuddy", initial: ModelInfo[], status: WorkBuddyStatus | null = null) {
+  const [snapshot, setSnapshot] = useState<ModelDirectory>({ models: initial, workbuddy: status, warning: null });
+  const pending = useRef<Promise<string | null> | null>(null);
+  const load = useCallback((mode: "read" | "force" | "changed" = "read") => {
+    if (mode === "read" && pending.current) return pending.current;
+    if (mode === "changed") setSnapshot({ models: [], workbuddy: null, warning: null });
+    const request: Promise<string | null> = modelDirectory(provider, mode === "force").then(next => {
+      if (pending.current !== request) return null;
+      setSnapshot(prev => {
+        const models = JSON.stringify(prev.models) === JSON.stringify(next.models) ? prev.models : next.models;
+        return { ...next, models };
+      });
+      return next.workbuddy?.failure ?? next.warning;
+    }).catch(error => {
+      if (pending.current !== request) return null;
+      console.warn(provider, "模型目录读取失败", error);
+      setSnapshot({ models: [], workbuddy: null, warning: message(error) });
+      return message(error);
+    }).finally(() => {
+      if (pending.current === request) pending.current = null;
+    });
+    pending.current = request;
+    return request;
+  }, [provider]);
+  return [snapshot, load] as const;
+}
+
 export default function App() {
   const demo = !inTauri();
   const updates = useUpdates(demo);
@@ -150,9 +179,7 @@ export default function App() {
   const [credential, setCredential] = useState<CredentialInfo | null>(
     demo ? demoCredential : null
   );
-  const [models, setModels] = useState<ModelInfo[]>(
-    demo ? demoModels : []
-  );
+  const [{ models }, loadTraeModels] = useModelDirectory("trae", demo ? demoModels : []);
   const [navDirection, setNavDirection] = useState<"up" | "down">();
   const [current, setCurrent] = useState(() => {
     const hash = window.location.hash.replace(/^#/, "");
@@ -168,17 +195,15 @@ export default function App() {
   const [pendingTheme, setPendingTheme] = useState<Theme | null>(null);
   const [info, setInfo] = useState<AppInfo | null>(null);
   const traeBalance = useUsage("trae", fetchTraeUsage, current === "trae" && !!credential);
-  const [wb, setWb] = useState<WorkBuddyStatus | null>(demo ? demoWb : null);
+  const [{ models: wbModels, workbuddy: wb }, loadWorkbuddy] =
+    useModelDirectory("workbuddy", demo ? demoWbModels : [], demo ? demoWb : null);
+  const retryWorkbuddy = useCallback(async () => { await loadWorkbuddy(); }, [loadWorkbuddy]);
   const wbUsage = useUsage(
     "workbuddy",
     workbuddyUsage,
     current === "workbuddy" && !!wb?.configured && !wb.failure
   );
-  const [wbModels, setWbModels] = useState<ModelInfo[]>(demo ? demoWbModels : []);
-  const allModels = useMemo(() => [...models, ...wbModels].sort(
-    (a, b) => Number(b.cacheRecommended) - Number(a.cacheRecommended)
-      || a.id.localeCompare(b.id) || a.provider.localeCompare(b.provider)
-  ), [models, wbModels]);
+  const allModels = useMemo(() => sortModels([...models, ...wbModels]), [models, wbModels]);
   const savedTheme = config?.settings.theme === "dark" ? "dark" : "light";
   const theme = pendingTheme ?? (demo ? previewTheme : savedTheme);
 
@@ -235,37 +260,16 @@ export default function App() {
     setConfig(nextConfig);
   }, []);
 
-  /**
-   * WorkBuddy keeps its own account, quota and model list. Loading it into the
-   * same state as Trae's is what made its page display Trae's credits.
-   */
-  const loadWorkbuddy = useCallback(async (force = false) => {
-    try {
-      const status = await workbuddyStatus(force);
-      setWb(status);
-      if (status.configured && !status.failure) {
-        setWbModels(await workbuddyModels());
-      } else {
-        setWbModels([]);
-      }
-    } catch {
-      setWb(null);
-      setWbModels([]);
-    }
-  }, []);
-
   const loadSlow = useCallback(() => {
     void credentialInfo()
       .then(setCredential)
       .catch(() => setCredential(null));
-    void listModels()
-      .then(setModels)
-      .catch(() => setModels([]));
+    void loadTraeModels();
     void appInfo()
       .then(setInfo)
       .catch(() => setInfo(null));
     void loadWorkbuddy();
-  }, [loadWorkbuddy]);
+  }, [loadWorkbuddy, loadTraeModels]);
 
   useEffect(() => {
     if (demo) return;
@@ -284,6 +288,39 @@ export default function App() {
       live = false;
     };
   }, [demo, refresh, loadSlow]);
+
+  const traeEnabled = config?.providers.some(p => p.id === "trae" && p.enabled);
+  const wbEnabled = config?.providers.some(p => p.id === "workbuddy" && p.enabled);
+  const changes = useDirectoryChanges();
+  const seen = useRef(changes);
+  useEffect(() => {
+    const prev = seen.current;
+    seen.current = changes;
+    if (demo || document.visibilityState !== "visible") return;
+    if (traeEnabled && changes.trae > prev.trae) void loadTraeModels();
+    if (wbEnabled && changes.workbuddy > prev.workbuddy) void loadWorkbuddy();
+  }, [demo, changes, traeEnabled, wbEnabled, loadTraeModels, loadWorkbuddy]);
+  useEffect(() => {
+    if (demo || (!traeEnabled && !wbEnabled)) return;
+    const pull = () => {
+      if (document.visibilityState !== "visible") return;
+      if (traeEnabled) void loadTraeModels();
+      if (wbEnabled) void loadWorkbuddy();
+    };
+    // Restoring the window usually fires both events.
+    let resume: number | undefined;
+    const schedule = () => {
+      window.clearTimeout(resume);
+      resume = window.setTimeout(pull, 150);
+    };
+    document.addEventListener("visibilitychange", schedule);
+    window.addEventListener("focus", schedule);
+    return () => {
+      window.clearTimeout(resume);
+      document.removeEventListener("visibilitychange", schedule);
+      window.removeEventListener("focus", schedule);
+    };
+  }, [demo, traeEnabled, wbEnabled, loadTraeModels, loadWorkbuddy]);
 
   const toggleRelay = async () => {
     setBusy("relay");
@@ -305,6 +342,11 @@ export default function App() {
     }
   };
 
+  const refreshAfterWorkbuddyChange = async () => {
+    wbUsage.reset();
+    await Promise.all([loadWorkbuddy("changed"), refresh()]);
+  };
+
   /** Save pasted WorkBuddy credentials; throws so the form can show the reason. */
   const saveWorkbuddyAuth = async (input: null | {
     accessToken: string;
@@ -314,8 +356,7 @@ export default function App() {
   }) => {
     if (input) await workbuddySetAuth(input);
     else await workbuddyAuthorize();
-    wbUsage.reset();
-    await Promise.all([loadWorkbuddy(), refresh()]);
+    await refreshAfterWorkbuddyChange();
   };
 
   const authorizeWorkbuddy = async () => {
@@ -332,13 +373,14 @@ export default function App() {
 
   const refreshAfterTraeChange = async () => {
     traeBalance.reset();
+    const directory = loadTraeModels("changed");
     try {
       setCredential(await credentialInfo());
     } catch {
       setCredential(null);
     }
-    void listModels(true).then(setModels).catch(() => undefined);
-    await refresh();
+    const [failure] = await Promise.all([directory, refresh()]);
+    if (failure) notify("error", "刷新 Trae 目录失败", failure);
   };
 
   /** Browser login issues both accessToken and refreshToken so renewal can work. */
@@ -346,8 +388,7 @@ export default function App() {
     setBusy("login");
     try {
       await workbuddyLogin();
-      wbUsage.reset();
-      await Promise.all([loadWorkbuddy(true), refresh()]);
+      await refreshAfterWorkbuddyChange();
     } finally {
       setBusy(null);
     }
@@ -384,8 +425,7 @@ export default function App() {
     lastSwitches.current = switches;
     if (switches.trae > previous.trae) void refreshAfterTraeChange().catch(e => notify("error", "刷新 Trae 账号失败", message(e)));
     if (switches.workbuddy > previous.workbuddy) {
-      wbUsage.reset();
-      void Promise.all([loadWorkbuddy(true), refresh()]).catch(e => notify("error", "刷新 WorkBuddy 账号失败", message(e)));
+      void refreshAfterWorkbuddyChange().catch(e => notify("error", "刷新 WorkBuddy 账号失败", message(e)));
     }
   }, [switches]);
 
@@ -440,22 +480,9 @@ export default function App() {
   async function refreshModels() {
     setBusy("refreshModels");
     try {
-      const [trae, workbuddy] = await Promise.allSettled([
-        listModels(true), workbuddyModels(true),
-      ]);
-      const failures: string[] = [];
-      if (trae.status === "fulfilled") {
-        setModels(trae.value);
-      } else {
-        failures.push("Trae 刷新失败。" + message(trae.reason));
-      }
-      if (workbuddy.status === "fulfilled") {
-        setWbModels(workbuddy.value);
-        setWb(prev => prev && { ...prev, models: workbuddy.value.length, failure: null });
-      } else {
-        failures.push("WorkBuddy 刷新失败。" + message(workbuddy.reason));
-      }
-      for (const failure of failures) notify("error", "刷新模型失败", failure);
+      const [trae, workbuddy] = await Promise.all([loadTraeModels("force"), loadWorkbuddy("force")]);
+      if (trae) notify("error", "Trae 刷新失败", trae);
+      if (workbuddy) notify("error", "WorkBuddy 刷新失败", workbuddy);
     } finally {
       setBusy(null);
     }
@@ -639,10 +666,7 @@ export default function App() {
                 await providerUpdate(id, { autoSwitch });
                 await refresh();
               }}
-              onWorkbuddyChanged={async () => {
-                wbUsage.reset();
-                await Promise.all([loadWorkbuddy(true), refresh()]);
-              }}
+              onWorkbuddyChanged={refreshAfterWorkbuddyChange}
               onTraeChanged={refreshAfterTraeChange}
             />
           ) : details && provider ? (
@@ -695,7 +719,7 @@ export default function App() {
               busy={busy}
               onDetails={() => open(provider.id + "/interactions")}
               onToggleEnabled={(enabled) => void setProviderEnabled(provider.id, enabled)}
-              onReconnect={loadWorkbuddy}
+              onReconnect={retryWorkbuddy}
               onSaveAuth={saveWorkbuddyAuth}
               onLogin={loginWorkbuddy}
             />

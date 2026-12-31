@@ -3,7 +3,7 @@ import { ArrowRight, Check, LockKeyhole, RefreshCw, Search } from "lucide-react"
 import type { ModelInfo, ProviderConfig } from "../bindings";
 import { creditMultiplierLabel, creditMultiplierTitle } from "../credit";
 import { CopyButton } from "./CopyButton";
-import { ProviderMark, providerLabel } from "./icons";
+import { ModelMark, ProviderMark, providerLabel } from "./icons";
 import { ProviderTabs, useStoredTab } from "./ProviderTabs";
 
 type ProviderFilter = "" | "trae" | "workbuddy";
@@ -22,6 +22,21 @@ type Props = {
   onSelect: (id: string) => void;
   onRefresh?: () => void;
 };
+
+function AutoModelName({ model }: { model: ModelInfo }) {
+  return (
+    <span className="auto-name">
+      <ModelMark model={model} />
+      <span className="model-text">
+        <span className="auto-title">
+          {model.display || model.id}
+          <span className="auto-source"><ProviderMark id={model.provider} size={14} />（{providerLabel(model.provider)}）</span>
+        </span>
+        <code className="model-id" title={model.clientId}>{model.clientId}</code>
+      </span>
+    </span>
+  );
+}
 
 export function AutoPage({ models, providers, value, busy, onSelect, onRefresh }: Props) {
   const [query, setQuery] = useState("");
@@ -54,8 +69,7 @@ export function AutoPage({ models, providers, value, busy, onSelect, onRefresh }
           <code>auto</code>
           <CopyButton value="auto" label="复制模型 ID" compact />
           <ArrowRight size={17} aria-hidden="true" />
-          {current && <ProviderMark id={current.provider} size={18} />}
-          <strong>{value || "请选择模型"}</strong>
+          <strong>{current ? <AutoModelName model={current} /> : value || "请选择模型"}</strong>
         </div>
         <p className="muted">
           {!current ? "未找到映射模型，请刷新列表或重新选择。" :
@@ -89,8 +103,7 @@ export function AutoPage({ models, providers, value, busy, onSelect, onRefresh }
                   <button key={m.clientId} type="button" aria-pressed={selected}
                     disabled={busy || providerDisabled || m.locked} title={m.locked ? lockTitle : undefined}
                     onClick={() => !selected && !m.locked && onSelect(m.clientId)}>
-                    <ProviderMark id={m.provider} size={18} />
-                    <span className="auto-name">{m.clientId}</span>
+                    <AutoModelName model={m} />
                     {m.locked && (
                       <span className="model-lock auto-lock" role="img" aria-label={lockTitle} title={lockTitle}>
                         <LockKeyhole size={14} aria-hidden="true" />

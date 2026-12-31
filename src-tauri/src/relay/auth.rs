@@ -322,6 +322,14 @@ impl TraeAddPoll {
     }
 }
 
+impl Credential {
+    // Process-local identity only. Never store credentials in the directory.
+    pub(super) fn catalog_session(&self) -> super::directory::Session {
+        use sha2::{Digest, Sha256};
+        (credential_uid(self), Sha256::digest(self.token.as_bytes()).into())
+    }
+}
+
 fn credential_uid(credential: &Credential) -> String {
     credential.user_id.trim().to_string()
 }
@@ -1308,6 +1316,19 @@ impl CredentialStore {
         entry.last_error = None;
         entry.retry_after = None;
         let _ = self.write_cloud(&cloud);
+    }
+
+    #[cfg(test)]
+    pub(super) async fn set_test_login(&self, uid: &str, token: &str) {
+        *self.inner.lock().await = Some(Credential {
+            user_id: uid.into(),
+            token: token.into(),
+            ..Credential::default()
+        });
+    }
+
+    pub(super) async fn catalog_session(&self) -> Option<super::directory::Session> {
+        self.inner.lock().await.as_ref().map(Credential::catalog_session)
     }
 
     pub async fn active_uid(&self) -> Option<String> {

@@ -5,7 +5,7 @@ import { creditMultiplierLabel, creditMultiplierTitle } from "../credit";
 import { CopyButton } from "./CopyButton";
 import { effortLabel } from "./effort";
 import { ProviderTabs } from "./ProviderTabs";
-import { providerLabel } from "./icons";
+import { ModelMark, providerLabel } from "./icons";
 
 function compact(n: number | null) {
   if (!n) return "未知";
@@ -206,6 +206,7 @@ export const ModelList = memo(function ModelList({
                             title={model.locked ? lockTitle : undefined}
                             onChange={event => update([model], event.target.checked)} />
                         )}
+                        <ModelMark model={model} />
                         <span className="model-text">
                           <span className="model-name">
                             <span>{model.display}</span>
@@ -222,9 +223,7 @@ export const ModelList = memo(function ModelList({
                               </span>
                             )}
                           </span>
-                          {model.id.toLowerCase() !== model.display.toLowerCase() && (
-                            <code className="model-id">{id}</code>
-                          )}
+                          <code className="model-id" title={id}>{id}</code>
                           {result && !testingRow && (
                             <span role="status" className={typeof result === "string" ? "probe-error" : "probe-ok"}>
                               {typeof result === "string" ? result : probeSummary(result)}

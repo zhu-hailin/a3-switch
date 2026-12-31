@@ -2,7 +2,7 @@
 
 [MIT 许可证](LICENSE)
 
-导入弹窗的部分品牌图标来自 [Lobe Icons](https://github.com/lobehub/lobe-icons)（[MIT](src/assets/agents/LICENSE)）。
+模型列表和导入弹窗的部分品牌图标来自 [Lobe Icons](https://github.com/lobehub/lobe-icons)（[MIT](src/assets/agents/LICENSE)）。
 
 Windows 本地转接工具：在本机提供 **OpenAI**（`/v1/chat/completions`）与 **Anthropic**（`/v1/messages`）兼容接口，把请求转发到 **Trae** 或 **WorkBuddy**，并提供多账号池、自动切号、签到与虚拟设备管理、模型测速、实时状态和调用轨迹。
 
@@ -205,6 +205,8 @@ Windows 本地转接工具：在本机提供 **OpenAI**（`/v1/chat/completions`
 ## 模型与生成设置
 
 ### Auto 模式
+
+Auto、管理模型、供应商页面与 `/v1/models` 共用按账号和登录会话隔离的模型目录及会员判断。切换账号后，旧会话的结果会被丢弃。手动刷新会重新查询上游。WorkBuddy 目录暂时不可用时，原倍率最多额外保留 60 秒，遇到已知优惠起止时间会提前失效。客户端列表仍遵循供应商启用状态和已选模型范围。
 
 - 在侧栏「Auto 模式」中选择已启用供应商的模型作为 `auto` 映射目标。客户端（如 CC Switch）刷新模型列表后选用 `auto`，之后在 A3Switch 修改映射，**下一次请求即生效**。
 - 正在生成的回复继续使用原模型。映射保存在配置中，重启后保留，且独立于「管理模型」的显示/隐藏设置。目标供应商停用时不会自动改走其他供应商。

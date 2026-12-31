@@ -1,7 +1,6 @@
 //! Axum HTTP relay: OpenAI Chat Completions and Anthropic Messages endpoints
 //! backed by Trae and WorkBuddy.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,6 +15,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
 
 use super::access::authorized;
+use super::directory::{Directory, FailedRead, Plans, Session};
 use super::activity::{Activity, Pending};
 use super::agent_native;
 use super::agent_v5;
@@ -44,6 +44,7 @@ const CATALOG_TTL: Duration = Duration::from_secs(300);
 
 /// The desktop and HTTP server share one immutable catalog per refresh.
 pub struct CatalogSnapshot {
+    session: Session,
     entries: Vec<Value>,
     pub models: Vec<ModelInfo>,
     names: Vec<String>,
@@ -71,7 +72,9 @@ impl CatalogSnapshot {
 
 pub struct Catalog {
     current: Mutex<Option<Arc<CatalogSnapshot>>>,
-    refreshing: Mutex<()>,
+    refreshing: Mutex<Option<FailedRead<Session, ApiError>>>,
+    plans: Plans<Session>,
+    pub updates: std::sync::OnceLock<Activity>,
     gateway: Arc<Gateway>,
     store: SharedStore,
 }
@@ -80,7 +83,9 @@ impl Catalog {
     pub fn new(gateway: Arc<Gateway>, store: SharedStore) -> Arc<Self> {
         Arc::new(Self {
             current: Mutex::new(None),
-            refreshing: Mutex::new(()),
+            refreshing: Mutex::new(None),
+            plans: Plans::default(),
+            updates: Default::default(),
             gateway,
             store,
         })
@@ -89,48 +94,111 @@ impl Catalog {
     pub async fn snapshot(&self) -> Result<Arc<CatalogSnapshot>, ApiError> {
         let current = self.current.lock().await.clone();
         if let Some(snapshot) = &current {
-            if !snapshot.entries.is_empty() && snapshot.fetched_at.elapsed() < CATALOG_TTL {
+            if !snapshot.entries.is_empty() && snapshot.fetched_at.elapsed() < CATALOG_TTL
+                && self.store.catalog_session().await.as_ref() == Some(&snapshot.session) {
                 return Ok(snapshot.clone());
             }
         }
-        self.refresh(current.as_ref()).await
+        self.refresh(current.as_ref(), false).await
     }
 
     /// Collapse concurrent cold starts and misses against the same snapshot.
     async fn refresh(
         &self,
         previous: Option<&Arc<CatalogSnapshot>>,
+        force: bool,
     ) -> Result<Arc<CatalogSnapshot>, ApiError> {
-        let _refreshing = self.refreshing.lock().await;
+        let started = Instant::now();
+        let mut failed = self.refreshing.lock().await;
+        let cred = self.store.get().await.map_err(ApiError::from)?;
+        let session = cred.catalog_session();
         if let Some(current) = self.current.lock().await.as_ref() {
-            if !previous.is_some_and(|old| Arc::ptr_eq(old, current)) {
+            if current.session == session && !previous.is_some_and(|old| Arc::ptr_eq(old, current)) {
                 return Ok(current.clone());
             }
         }
-        let cred = self.store.get().await.map_err(ApiError::from)?;
-        let entries = self
-            .gateway
-            .fetch_catalog(&cred.token, &cred.user_id, "chat_v3")
-            .await
-            .map_err(ApiError::from)?;
+        if let Some(error) = failed.as_ref().and_then(|f| f.shared(&session, started, force)) {
+            return Err(error);
+        }
+        let entries = match self.gateway.fetch_catalog(&cred.token, &cred.user_id, "chat_v3").await {
+            Ok(entries) => entries,
+            Err(error) => {
+                let error = ApiError::from(error);
+                *failed = Some(FailedRead { key: session, error: error.clone(), at: Instant::now() });
+                if let Some(feed) = self.updates.get() {
+                    feed.directory_changed("trae");
+                }
+                return Err(error);
+            }
+        };
+        *failed = None;
         let models = gateway::visible_models(&entries, self.gateway.config.context_profile);
         let names = models
             .iter()
             .map(|model| model.config_name.clone())
             .collect();
         let snapshot = Arc::new(CatalogSnapshot {
+            session,
             entries,
             models,
             names,
             fetched_at: Instant::now(),
         });
-        *self.current.lock().await = Some(snapshot.clone());
+        let mut slot = self.current.lock().await;
+        self.ensure_current(&snapshot).await?;
+        *slot = Some(snapshot.clone());
+        if let Some(feed) = self.updates.get() {
+            feed.directory_changed("trae");
+        }
         Ok(snapshot)
     }
 
     pub async fn reload(&self) -> Result<Arc<CatalogSnapshot>, ApiError> {
         let previous = self.current.lock().await.clone();
-        self.refresh(previous.as_ref()).await
+        self.refresh(previous.as_ref(), true).await
+    }
+
+    async fn ensure_current(&self, snapshot: &CatalogSnapshot) -> Result<(), ApiError> {
+        if self.store.catalog_session().await.as_ref() != Some(&snapshot.session) {
+            return Err(ApiError::upstream("Trae 账号已变更，已丢弃旧目录。"));
+        }
+        Ok(())
+    }
+
+    async fn plan(&self, snapshot: &CatalogSnapshot, force: bool) -> Result<gateway::MembershipInfo, ApiError> {
+        let cred = self.store.get().await.map_err(ApiError::from)?;
+        if cred.catalog_session() != snapshot.session {
+            return Err(ApiError::upstream("Trae 账号已变更，请刷新目录。"));
+        }
+        let info = self.plans.get(snapshot.session.clone(), Duration::from_secs(60), force,
+            self.gateway.membership(&cred.token, &cred.user_id)).await;
+        self.ensure_current(snapshot).await?;
+        Ok(info)
+    }
+
+    pub async fn directory(&self, force: bool) -> Result<Directory, ApiError> {
+        // Rotate an expiring token before selecting a session-scoped snapshot.
+        self.store.get().await.map_err(ApiError::from)?;
+        let (snapshot, warning) = if force {
+            match self.reload().await {
+                Ok(snapshot) => (snapshot, None),
+                Err(error) => {
+                    let cached = self.current.lock().await.clone()
+                        .filter(|s| s.fetched_at.elapsed() < CATALOG_TTL)
+                        .ok_or_else(|| error.clone())?;
+                    self.ensure_current(&cached).await?;
+                    (cached, Some(error.message))
+                }
+            }
+        } else {
+            (self.snapshot().await?, None)
+        };
+        let plan = self.plan(&snapshot, force).await?;
+        let mut directory = Directory::new(snapshot.models.clone(), plan,
+            |m, plan| gateway::model_membership(&m.allowed_identities, plan), warning);
+        directory.max_profiles = snapshot.names.iter()
+            .filter(|id| snapshot.supports_max(id)).cloned().collect();
+        Ok(directory)
     }
 
     async fn resolve(
@@ -157,7 +225,7 @@ impl Catalog {
         };
         match lookup(snapshot) {
             Err(gateway::GatewayError::ModelNotFound(_)) => {
-                let updated = self.refresh(Some(snapshot)).await?;
+                let updated = self.refresh(Some(snapshot), false).await?;
                 lookup(&updated).map_err(ApiError::from)
             }
             result => result.map_err(ApiError::from),
@@ -175,10 +243,6 @@ pub struct RelayState {
     pub store: SharedStore,
     /// Optional adapter. The desktop can switch it on and off while serving.
     pub workbuddy: Option<Arc<WorkBuddy>>,
-    /// Validated account plan per provider for request gating. Used when the
-    /// plan was fetched already; otherwise route_chat asks the official host.
-    membership:
-        Arc<tokio::sync::RwLock<HashMap<String, (String, gateway::MembershipInfo, Instant)>>>,
 }
 
 impl RelayState {
@@ -197,44 +261,6 @@ impl RelayState {
             store: catalog.store.clone(),
             catalog,
             workbuddy,
-            membership: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        }
-    }
-
-    /// Resolve the active plan through the official endpoint and remember the
-    /// latest validated value for quick lock decisions. Failed refresh returns
-    /// the last known plan; never converts an error into "free".
-    pub async fn trae_membership(&self, force: bool) -> gateway::MembershipInfo {
-        let uid = self.store.active_uid().await.unwrap_or_default();
-        if !force {
-            let cache = self.membership.read().await;
-            if let Some((key, info, at)) = cache.get("trae") {
-                if *key == uid && at.elapsed() < Duration::from_secs(60) {
-                    return info.clone();
-                }
-            }
-        }
-        let previous = self
-            .membership
-            .read()
-            .await
-            .get("trae")
-            .map(|(_, info, _)| info.clone());
-        match self.store.get().await {
-            Ok(cred) => match self.gateway.membership(&cred.token, &cred.user_id).await {
-                Ok(info) => {
-                    self.membership
-                        .write()
-                        .await
-                        .insert("trae".into(), (uid, info.clone(), Instant::now()));
-                    info
-                }
-                Err(e) => {
-                    super::log::write(&format!("trae membership lookup failed: {e}"));
-                    previous.unwrap_or_else(gateway::MembershipInfo::unknown)
-                }
-            },
-            Err(_) => previous.unwrap_or_else(gateway::MembershipInfo::unknown),
         }
     }
 
@@ -247,41 +273,10 @@ impl RelayState {
         if info.allowed_identities.is_empty() {
             return None;
         }
-        let membership = self.trae_membership(false).await;
+        let membership = self.catalog.plan(&snapshot, false).await.ok()?;
         let lock = gateway::model_membership(&info.allowed_identities, &membership);
         lock.locked
             .then(|| ApiError::membership(lock.reason.unwrap_or_else(|| "需要会员。".into())))
-    }
-
-    /// Query WorkBuddy membership via its summary endpoint and cache by account.
-    pub async fn wb_membership(&self, wb: &WorkBuddy, force: bool) -> gateway::MembershipInfo {
-        let uid = wb.active_uid().await.unwrap_or_default();
-        if !force {
-            if let Some((key, info, at)) = self.membership.read().await.get("workbuddy") {
-                if *key == uid && at.elapsed() < Duration::from_secs(120) {
-                    return info.clone();
-                }
-            }
-        }
-        let previous = self
-            .membership
-            .read()
-            .await
-            .get("workbuddy")
-            .map(|(_, info, _)| info.clone());
-        match wb.membership(force).await {
-            Ok(info) => {
-                self.membership
-                    .write()
-                    .await
-                    .insert("workbuddy".into(), (uid, info.clone(), Instant::now()));
-                info
-            }
-            Err(e) => {
-                super::log::write(&format!("workbuddy membership lookup failed: {e}"));
-                previous.unwrap_or_else(gateway::MembershipInfo::unknown)
-            }
-        }
     }
 
     async fn workbuddy_blocked(&self, wb: &WorkBuddy, model: &str) -> Option<ApiError> {
@@ -289,7 +284,7 @@ impl RelayState {
         if tiers.is_empty() {
             return None;
         }
-        let membership = self.wb_membership(wb, false).await;
+        let membership = wb.membership(false).await.ok()?;
         let lock = workbuddy::model_membership(model, &tiers, &membership);
         lock.locked
             .then(|| ApiError::membership(lock.reason.unwrap_or_else(|| "需要会员。".into())))
@@ -778,67 +773,54 @@ async fn provider_models(
     // The alias is independent of which direct model IDs the client can discover.
     // Catalog membership is attached to every returned row, including auto, so
     // clients can disable a plan-gated choice rather than hitting a 403.
-    let rows = |models: &[ModelInfo],
-                membership: &gateway::MembershipInfo,
-                lock_for: &dyn Fn(&str) -> gateway::ModelAccess| {
-        let mut data = selected
-            .as_ref()
-            .map(|ids| listed_models(provider, models, ids))
-            .unwrap_or_default();
-        if mapped {
-            if let Some(model) = models.iter().find(|m| m.config_name == name) {
-                let mut alias = listed_models(provider, std::slice::from_ref(model), &[]).remove(0);
-                alias["id"] = json!("auto");
-                alias["config_name"] = json!("auto");
-                alias["display_name"] = json!("Auto");
-                // Clients group the model menu by `owned_by`; keep auto out of a provider group.
-                alias["owned_by"] = json!("自动选择");
-                data.push(alias);
-            }
-        }
-        for item in &mut data {
-            let config_name = item["config_name"]
-                .as_str()
-                .unwrap_or_default()
-                .trim_end_matches("[1m]");
-            let lock = lock_for(config_name);
-            item["locked"] = json!(lock.locked);
-            item["require_membership"] = json!(lock.require_membership);
-            item["membership_status"] = json!(membership.status);
-            item["membership_plan"] = json!(membership.plan);
-            if let Some(reason) = lock.reason {
-                item["lock_reason"] = json!(reason);
-            }
-        }
-        data
-    };
-    if provider == "trae" {
-        let snapshot = state.catalog.snapshot().await?;
-        let membership = state.trae_membership(false).await;
-        Ok(rows(&snapshot.models, &membership, &|model| {
-            snapshot
-                .models
-                .iter()
-                .find(|m| m.config_name == model)
-                .map(|m| gateway::model_membership(&m.allowed_identities, &membership))
-                .unwrap_or(gateway::ModelAccess {
-                    locked: false,
-                    require_membership: false,
-                    reason: None,
-                })
-        }))
+    let directory = if provider == "trae" {
+        state.catalog.directory(false).await?
     } else {
-        let wb = state.workbuddy().await?;
-        let models = wb
-            .models(false)
-            .await
-            .map_err(|e| ApiError::upstream(e.to_string()))?;
-        let membership = state.wb_membership(wb, false).await;
-        let tiers = wb.membership_tiers_from_local();
-        Ok(rows(&models, &membership, &|model| {
-            workbuddy::model_membership(model, &tiers, &membership)
-        }))
+        state.workbuddy().await?.directory(false).await
+            .map_err(|e| ApiError::upstream(e.to_string()))?
+    };
+    directory_rows(provider, selected.as_deref(), mapped.then_some(name), &directory)
+}
+
+fn directory_rows(
+    provider: &str,
+    selected: Option<&[String]>,
+    target: Option<&str>,
+    directory: &super::directory::Directory,
+) -> Result<Vec<Value>, ApiError> {
+    let models = &directory.models;
+    let membership = &directory.membership;
+    let mut data = selected
+        .map(|ids| listed_models(provider, models, ids))
+        .unwrap_or_default();
+    if let Some(name) = target {
+        if let Some(model) = models.iter().find(|m| m.config_name == name) {
+            let mut alias = listed_models(provider, std::slice::from_ref(model), &[]).remove(0);
+            alias["id"] = json!("auto");
+            alias["config_name"] = json!("auto");
+            alias["display_name"] = json!("Auto");
+            // Clients group the model menu by `owned_by`; keep auto out of a provider group.
+            alias["owned_by"] = json!("自动选择");
+            data.push(alias);
+        }
     }
+    for item in &mut data {
+        let config_name = item["config_name"]
+            .as_str()
+            .unwrap_or_default();
+        let target_id = target.filter(|_| item["id"] == "auto").unwrap_or(config_name);
+        let lock = directory.access.get(target_id)
+            .or_else(|| directory.access.get(target_id.trim_end_matches("[1m]")))
+            .ok_or_else(|| ApiError::upstream("模型与目录权限快照不一致。"))?;
+        item["locked"] = json!(lock.locked);
+        item["require_membership"] = json!(lock.require_membership);
+        item["membership_status"] = json!(membership.status);
+        item["membership_plan"] = json!(membership.plan);
+        if let Some(reason) = &lock.reason {
+            item["lock_reason"] = json!(reason);
+        }
+    }
+    Ok(data)
 }
 
 fn listed_models(provider: &str, models: &[ModelInfo], selected: &[String]) -> Vec<Value> {
@@ -3512,6 +3494,47 @@ mod tests {
         task.abort();
     }
 
+    #[tokio::test]
+    async fn catalog_discards_late_account_and_same_uid_relogin() {
+        use tokio::sync::Notify;
+        let started = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let app = Router::new().route(gateway::CATALOG_PATH, post({
+            let started = started.clone();
+            let resume = resume.clone();
+            move || {
+                let started = started.clone();
+                let resume = resume.clone();
+                async move {
+                    started.notify_one();
+                    resume.notified().await;
+                    axum::Json(json!({"config_info_list": [{
+                        "config_name":"example","config_source":31,
+                        "model_detail_list":[{"model_name":"example__dev"}]
+                    }]}))
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let store = Arc::new(CredentialStore::test_store());
+        let catalog = Catalog::new(Arc::new(test_gateway(format!("http://{addr}"))), store.clone());
+        store.set_test_login("a", "first").await;
+        for (uid, token) in [("b", "second"), ("b", "new-login")] {
+            let request = tokio::spawn({
+                let catalog = catalog.clone();
+                async move { catalog.reload().await }
+            });
+            tokio::time::timeout(Duration::from_secs(4), started.notified()).await.unwrap();
+            store.set_test_login(uid, token).await;
+            resume.notify_one();
+            assert!(request.await.unwrap().is_err());
+            assert!(catalog.current.lock().await.is_none());
+        }
+        task.abort();
+    }
+
     fn isolated_relay(config: Option<SharedConfig>) -> RelayState {
         let gateway = Arc::new(test_gateway("http://127.0.0.1:1".into()));
         let store = Arc::new(CredentialStore::test_store());
@@ -3523,7 +3546,6 @@ mod tests {
             gateway,
             store,
             workbuddy: Some(Arc::new(WorkBuddy::unconfigured_for_test())),
-            membership: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         }
     }
 
@@ -3674,6 +3696,40 @@ mod tests {
         let rows = listed_models("trae", &[model], &[]);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["credit_multiplier"], json!(0.06));
+    }
+
+    #[test]
+    fn auto_and_long_context_rows_inherit_target_access() {
+        let model = ModelInfo {
+            config_name: "paid".into(),
+            display: "Paid".into(),
+            wire: "paid".into(),
+            context: Some(1_000_000),
+            max_output: None,
+            context_source: "catalog",
+            efforts: None,
+            credit_multiplier: None,
+            allowed_identities: Vec::new(),
+        };
+        let directory = crate::relay::directory::Directory::new(
+            vec![model],
+            gateway::MembershipInfo::unknown(),
+            |_, _| gateway::ModelAccess {
+                locked: true,
+                require_membership: true,
+                reason: Some("paid only".into()),
+            },
+            None,
+        );
+        let rows = directory_rows("trae", Some(&[]), Some("paid"), &directory).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1]["config_name"], "paid[1m]");
+        assert_eq!(rows[2]["id"], "auto");
+        for row in rows {
+            assert_eq!(row["locked"], true);
+            assert_eq!(row["require_membership"], true);
+            assert_eq!(row["lock_reason"], "paid only");
+        }
     }
 
     #[tokio::test]
@@ -3860,6 +3916,7 @@ mod tests {
                 .to_vec()
         };
         *state.catalog.current.lock().await = Some(Arc::new(CatalogSnapshot {
+            session: state.store.catalog_session().await.unwrap(),
             entries: vec![json!({})],
             models: models("trae-only"),
             names: vec![],
@@ -4830,7 +4887,6 @@ mod tests {
             gateway: gw,
             store,
             workbuddy: Some(Arc::new(WorkBuddy::unconfigured_for_test())),
-            membership: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         };
         let activity = state.activity.clone();
         let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5089,7 +5145,6 @@ mod tests {
             gateway: base_gateway,
             store,
             workbuddy: Some(wb.clone()),
-            membership: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         };
         let body = json!({
             "model": "deepseek-v4.1-flash",
@@ -5195,7 +5250,6 @@ mod tests {
             gateway,
             store: store.clone(),
             workbuddy: None,
-            membership: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         };
         let cred = store.get().await.unwrap();
         let result = send_trae_with_failover(

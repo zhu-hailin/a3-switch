@@ -155,6 +155,7 @@ export const relayStop = () => call<void>("relay_stop");
 
 export type RelayStats = {
   switches: number;
+  directory: number;
   success: number;
   failed: number;
   last: ActiveRequest | null;
@@ -188,7 +189,13 @@ export type ProbeResult = {
 
 export const testModel = (model: string) => call<ProbeResult>("test_model", { model });
 
-export const listModels = (force = false) => call<ModelInfo[]>("list_models", { force });
+export type ModelDirectory = {
+  models: ModelInfo[];
+  workbuddy: WorkBuddyStatus | null;
+  warning: string | null;
+};
+export const modelDirectory = (provider: "trae" | "workbuddy", force = false) =>
+  call<ModelDirectory>("model_directory", { provider, force });
 
 export const credentialInfo = () => call<CredentialInfo | null>("credential_info");
 
@@ -394,6 +401,7 @@ export const traeCheckinRun = (claim = true, uids?: string[]) =>
 export const traeCheckinAccounts = () => call<TraeCheckinQueue>("trae_checkin_accounts");
 
 export type WorkBuddyStatus = {
+  authExpired?: boolean;
   encrypted?: boolean;
   warning?: string | null;
   savedAuth?: boolean;
@@ -409,10 +417,8 @@ export type WorkBuddyStatus = {
 
 export const workbuddyUsage = () =>
   call<{ balance: number; quota: number | null }>("workbuddy_usage");
-export const workbuddyStatus = (force = false) => call<WorkBuddyStatus>("workbuddy_status", { force });
 export const workbuddyAuthorize = () => call<{ models: number }>("workbuddy_authorize");
 export const workbuddyLogin = () => call<{ models: number }>("workbuddy_login");
-export const workbuddyModels = (force = false) => call<ModelInfo[]>("workbuddy_models", { force });
 
 export type AccountLimit = {
   model: string | null;

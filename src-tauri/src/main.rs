@@ -494,53 +494,58 @@ async fn relay_stop(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelDirectory {
+    models: Vec<ModelInfo>,
+    workbuddy: Option<serde_json::Value>,
+    warning: Option<String>,
+}
+
+fn desktop_models(provider: &'static str, directory: relay::directory::Directory) -> Vec<ModelInfo> {
+    let membership = directory.membership;
+    directory.models.into_iter().map(|m| {
+        let lock = &directory.access[&m.config_name];
+        ModelInfo {
+            client_id: server::model_id(&m.config_name, provider),
+            cache_recommended: config::cache_recommended(provider, &m.config_name),
+            supports_max_profile: directory.max_profiles.contains(&m.config_name),
+            provider,
+            id: m.config_name,
+            display: m.display,
+            context_window: m.context,
+            context_source: m.context_source,
+            supported_efforts: m.efforts,
+            max_output_tokens: m.max_output,
+            credit_multiplier: m.credit_multiplier,
+            locked: lock.locked,
+            require_membership: lock.require_membership,
+            lock_reason: lock.reason.clone(),
+            membership_status: membership.status.clone(),
+            membership_plan: membership.plan.clone(),
+        }
+    }).collect()
+}
+
+/// One response per provider. Status and model rows describe the same login.
 #[tauri::command]
-async fn list_models(
+async fn model_directory(
     state: State<'_, AppState>,
-    force: Option<bool>,
-) -> Result<Vec<ModelInfo>, String> {
-    let snapshot = if force.unwrap_or(false) {
-        state.catalog.reload().await
-    } else {
-        state.catalog.snapshot().await
+    provider: String,
+    force: bool,
+) -> Result<ModelDirectory, String> {
+    match provider.as_str() {
+        "trae" => {
+            let directory = state.catalog.directory(force).await.map_err(|e| e.message)?;
+            Ok(ModelDirectory {
+                warning: directory.warning.clone(),
+                models: desktop_models("trae", directory),
+                workbuddy: None,
+            })
+        }
+        "workbuddy" => workbuddy_directory(&state, force).await,
+        _ => Err("未知供应商".into()),
     }
-    .map_err(|e| e.message)?;
-    let membership = match state.store.get().await {
-        Ok(cred) => state
-            .gateway
-            .membership(&cred.token, &cred.user_id)
-            .await
-            .unwrap_or_else(|e| {
-                relay::log::write(&format!("trae membership status unavailable: {e}"));
-                relay::gateway::MembershipInfo::unknown()
-            }),
-        Err(_) => relay::gateway::MembershipInfo::unknown(),
-    };
-    Ok(snapshot
-        .models
-        .iter()
-        .map(|m| {
-            let lock = relay::gateway::model_membership(&m.allowed_identities, &membership);
-            ModelInfo {
-                id: m.config_name.clone(),
-                client_id: server::model_id(&m.config_name, "trae"),
-                provider: "trae",
-                display: m.display.clone(),
-                context_window: m.context,
-                context_source: m.context_source,
-                supported_efforts: m.efforts.clone(),
-                max_output_tokens: m.max_output,
-                supports_max_profile: snapshot.supports_max(&m.config_name),
-                cache_recommended: relay::config::cache_recommended("trae", &m.config_name),
-                credit_multiplier: m.credit_multiplier,
-                locked: lock.locked,
-                require_membership: lock.require_membership,
-                lock_reason: lock.reason,
-                membership_status: membership.status.clone(),
-                membership_plan: membership.plan.clone(),
-            }
-        })
-        .collect())
 }
 
 #[tauri::command]
@@ -1038,38 +1043,48 @@ async fn remember_checkin(
         .map_err(|e| format!("WorkBuddy 已签到，本机记录保存失败：{e}"))
 }
 
-/// Credential status for the second upstream, shaped like `CredentialInfo`.
-#[tauri::command]
-async fn workbuddy_status(
-    state: State<'_, AppState>,
-    force: Option<bool>,
-) -> Result<serde_json::Value, String> {
-    let resume_error = state.workbuddy_resume_error.lock().await.clone();
+async fn workbuddy_directory(state: &AppState, force: bool) -> Result<ModelDirectory, String> {
+    let session = state.workbuddy.catalog_session().await;
     let configured = state.workbuddy.configured().await;
-    let path = state.workbuddy.auth_path();
-    let base_url = state.workbuddy.base_url().await;
-    let (models, failure) = if configured {
-        match state.workbuddy.models(force.unwrap_or(false)).await {
-            Ok(list) => (list.len(), None),
-            Err(e) => (0, Some(e.to_string())),
+    let mut failure = None;
+    let mut auth_expired = false;
+    let mut warning = None;
+    let mut models = Vec::new();
+    if configured {
+        match state.workbuddy.directory(force).await {
+            Ok(directory) => {
+                warning = directory.warning.clone();
+                models = desktop_models("workbuddy", directory);
+            }
+            Err(error) => {
+                auth_expired = error.is_terminal_refresh();
+                failure = Some(error.to_string());
+            }
         }
     } else {
-        (0, resume_error)
-    };
+        failure = state.workbuddy_resume_error.lock().await.clone();
+    }
+    let path = state.workbuddy.auth_path();
+    let base_url = state.workbuddy.base_url().await;
     let (expires_at, refreshable) = state.workbuddy.session_info().await;
-    Ok(serde_json::json!({
+    let status = serde_json::json!({
         "configured": configured,
         "expiresAt": expires_at,
         "refreshable": refreshable,
         "authFile": path,
         "savedAuth": state.workbuddy.has_saved_auth(),
         "encrypted": state.workbuddy.encrypted(),
-        "warning": state.workbuddy.warning().await,
+        "warning": state.workbuddy.warning().await.or(warning.clone()),
+        "authExpired": auth_expired,
         "authFileExists": state.workbuddy.auth_file_exists(),
         "baseUrl": base_url,
-        "models": models,
+        "models": models.len(),
         "failure": failure,
-    }))
+    });
+    if state.workbuddy.catalog_session().await != session {
+        return Err("WorkBuddy 账号已变更，请刷新目录。".into());
+    }
+    Ok(ModelDirectory { models, workbuddy: Some(status), warning })
 }
 
 #[tauri::command]
@@ -1426,51 +1441,6 @@ async fn connect_workbuddy_switch(
     Ok(serde_json::json!({ "models": models.len() }))
 }
 
-/// Model list for the second upstream (empty when unconfigured).
-#[tauri::command]
-async fn workbuddy_models(
-    state: State<'_, AppState>,
-    force: Option<bool>,
-) -> Result<Vec<ModelInfo>, String> {
-    if !state.workbuddy.configured().await {
-        return Ok(Vec::new());
-    }
-    let models = state
-        .workbuddy
-        .models(force.unwrap_or(false))
-        .await
-        .map_err(|e| e.to_string())?;
-    let membership = state.workbuddy.membership(false).await.unwrap_or_else(|e| {
-        relay::log::write(&format!("workbuddy membership status unavailable: {e}"));
-        relay::gateway::MembershipInfo::unknown()
-    });
-    let tiers = state.workbuddy.membership_tiers_from_local();
-    Ok(models
-        .into_iter()
-        .map(|m| {
-            let lock = relay::workbuddy::model_membership(&m.config_name, &tiers, &membership);
-            ModelInfo {
-                client_id: server::model_id(&m.config_name, "workbuddy"),
-                cache_recommended: relay::config::cache_recommended("workbuddy", &m.config_name),
-                provider: "workbuddy",
-                id: m.config_name,
-                display: m.display,
-                context_window: m.context,
-                context_source: m.context_source,
-                supported_efforts: m.efforts,
-                max_output_tokens: m.max_output,
-                supports_max_profile: false,
-                credit_multiplier: m.credit_multiplier,
-                locked: lock.locked,
-                require_membership: lock.require_membership,
-                lock_reason: lock.reason,
-                membership_status: membership.status.clone(),
-                membership_plan: membership.plan.clone(),
-            }
-        })
-        .collect())
-}
-
 // --- configuration commands --------------------------------------------------
 #[tauri::command]
 async fn config_get(state: State<'_, AppState>) -> Result<ConfigView, String> {
@@ -1806,6 +1776,46 @@ fn run_on_main_thread_blocking<T: Send + 'static>(
     rx.recv().map_err(|error| error.to_string())
 }
 
+/// Background cadence for re-validating model catalogs. WorkBuddy's own cache
+/// decides whether its TTL (or a promotion boundary) has passed, so this only
+/// triggers a read-through; fresh snapshots cost no upstream request.
+const CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(120);
+
+/// Startup warm-up and periodic background validation of both providers'
+/// model/rate directories. Failures are logged and leave the previous
+/// snapshots in place; neither blocks the other provider.
+async fn refresh_catalogs_in_background(state: &AppState) {
+    let trae = async {
+        if !state.config.provider_enabled("trae").await {
+            return;
+        }
+        match tokio::time::timeout(Duration::from_secs(30), state.catalog.snapshot()).await {
+            Ok(Ok(snapshot)) => relay::log::write(&format!(
+                "trae catalog warm: {} models",
+                snapshot.models.len()
+            )),
+            Ok(Err(error)) => relay::log::write(&format!(
+                "trae catalog warm failed (serving previous snapshot if any): {}",
+                error.message
+            )),
+            Err(_) => relay::log::write("trae catalog warm timed out"),
+        }
+    };
+    let workbuddy = async {
+        if !state.config.provider_enabled("workbuddy").await || !state.workbuddy.configured().await {
+            return;
+        }
+        match tokio::time::timeout(Duration::from_secs(30), state.workbuddy.models(false)).await {
+            Ok(Ok(rows)) => relay::log::write(&format!("workbuddy catalog warm: {} models", rows.len())),
+            Ok(Err(error)) => relay::log::write(&format!(
+                "workbuddy catalog warm failed (serving previous snapshot if any): {error}"
+            )),
+            Err(_) => relay::log::write("workbuddy catalog warm timed out"),
+        }
+    };
+    tokio::join!(trae, workbuddy);
+}
+
 /// Enters lightweight mode: the main window is destroyed so its webview
 /// renderer exits. Backend tasks are untouched.
 fn enter_lightweight_inner(app: &tauri::AppHandle) {
@@ -2051,9 +2061,12 @@ pub fn run() {
                 store: store.clone(),
                 machine_id,
             }));
+            let activity = relay::activity::Activity::with_dir(&config_dir);
+            catalog.updates.get_or_init(|| activity.clone());
+            workbuddy.updates.get_or_init(|| activity.clone());
             app.manage(AppState {
                 config,
-                activity: relay::activity::Activity::with_dir(&config_dir),
+                activity,
                 relay: Mutex::new(None),
                 relay_key: Mutex::new(String::new()),
                 store,
@@ -2169,6 +2182,22 @@ pub fn run() {
                 }
             });
 
+            // Bypass-style catalog cache (read-through + TTL): warm both
+            // providers at launch so the first model/rate read is a cache hit,
+            // then keep them fresh in the background. WorkBuddy's loader only
+            // calls upstream once its TTL (or a promotion boundary) has passed.
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                let state = handle.state::<AppState>();
+                refresh_catalogs_in_background(state.inner()).await;
+                loop {
+                    tokio::time::sleep(CATALOG_REFRESH_INTERVAL).await;
+                    let state = handle.state::<AppState>();
+                    refresh_catalogs_in_background(state.inner()).await;
+                }
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -2205,7 +2234,7 @@ pub fn run() {
             trajectory_get,
             test_model,
             relay_stop,
-            list_models,
+            model_directory,
             trae_cloud_accounts,
             trae_cloud_import,
             trae_cloud_prepare_add,
@@ -2226,7 +2255,6 @@ pub fn run() {
             startup_status,
             startup_set,
             provider_usage,
-            workbuddy_status,
             workbuddy_usage,
             workbuddy_authorize,
             workbuddy_login,
@@ -2239,7 +2267,6 @@ pub fn run() {
             workbuddy_cloud_usages,
             workbuddy_cloud_checkin,
             workbuddy_cloud_renew,
-            workbuddy_models,
             workbuddy_set_auth,
             keys_list,
             key_create,

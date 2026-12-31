@@ -8,6 +8,7 @@ use tokio::sync::watch;
 #[derive(Clone, Default, Serialize)]
 struct Stats {
     switches: u64,
+    directory: u64,
     success: u64,
     failed: u64,
     last: Option<Request>,
@@ -52,6 +53,13 @@ impl Activity {
             history: History::with_dir(dir),
             queues: super::queue::QueueHub::with_dir(dir),
         }
+    }
+
+    pub fn directory_changed(&self, provider: &'static str) {
+        self.feed.send_modify(|s| {
+            s.stats.entry(provider).or_default().directory += 1;
+            s.revision += 1;
+        });
     }
 
     pub fn account_switched(&self, provider: &'static str) {

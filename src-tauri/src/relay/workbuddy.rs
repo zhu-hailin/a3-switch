@@ -43,6 +43,14 @@ const LOGIN_PENDING_CODE: i64 = 11217;
 const ACCOUNT_PENDING_CODE: i64 = 12151;
 const RENEW_WINDOW_SECONDS: i64 = 10 * 24 * 60 * 60;
 const CLOUD_USAGE_TTL: Duration = Duration::from_secs(300);
+/// Lifetime of a WorkBuddy model/rate snapshot. A promotion boundary shortens
+/// it so the advertised multiplier changes when the promotion starts or ends.
+const MODELS_TTL: Duration = Duration::from_secs(300);
+/// Backoff before retrying a failed background refresh while a snapshot exists.
+const MODELS_RETRY: Duration = Duration::from_secs(30);
+/// Account's own model directory: every tool-capable model and its effective
+/// credit multiplier, including running promotions.
+const LIVE_MODELS_PATH: &str = "/v2/enterprises/personal/models";
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum WorkBuddyError {
@@ -63,7 +71,7 @@ pub enum WorkBuddyError {
 impl WorkBuddyError {
     /// Only a definite refresh-token rejection is final for this token pair.
     /// A timeout, 5xx, or another temporary failure must remain retryable.
-    fn is_terminal_refresh(&self) -> bool {
+    pub fn is_terminal_refresh(&self) -> bool {
         match self {
             Self::RenewalRevoked => true,
             Self::Http { status, .. } if *status >= 500 || matches!(*status, 408 | 429) => false,
@@ -219,6 +227,14 @@ struct Credential {
     auth: WorkBuddyAuth,
     generation: u64,
     revision: u64,
+}
+
+type CatalogSession = (String, u64);
+
+impl Credential {
+    fn catalog_session(&self) -> CatalogSession {
+        (account_key(&self.auth), self.generation)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1341,10 +1357,59 @@ pub struct WorkBuddy {
     cloud_usage_cache: Mutex<HashMap<String, CachedCloudUsage>>,
     http: reqwest::Client,
     version: String,
-    models: Mutex<Option<Vec<ModelInfo>>>,
+    models: Mutex<Option<CachedModels>>,
+    /// Serializes model-directory reloads so concurrent misses share one fetch.
+    models_refresh: Mutex<Option<super::directory::FailedRead<CatalogSession, WorkBuddyError>>>,
+    pub updates: std::sync::OnceLock<super::activity::Activity>,
     /// Last validated account-plan summary. Invalidated on credential changes.
-    membership_cache: Mutex<Option<(String, super::gateway::MembershipInfo, std::time::Instant)>>,
+    membership_cache: super::directory::Plans<CatalogSession>,
     pool_switch: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// One model/rate snapshot together with the instant it stops being served
+/// without a fresh upstream read.
+#[derive(Clone, Debug)]
+struct CachedModels {
+    owner: CatalogSession,
+    fetched_at: Instant,
+    stale_until: Instant,
+    warning: Option<String>,
+    rows: Vec<ModelInfo>,
+    expires_at: Instant,
+}
+
+impl CachedModels {
+    fn new(
+        owner: &Credential,
+        rows: Vec<ModelInfo>,
+        fetched_at: Instant,
+        next_promotion_change: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Self {
+        let boundary = next_promotion_change.map(|at| {
+            fetched_at + (at - chrono::Utc::now()).to_std().unwrap_or_default()
+        });
+        let ttl = fetched_at + MODELS_TTL;
+        let expires_at = boundary.map_or(ttl, |at| at.min(ttl));
+        // Grace never moves on retry, and cannot cross a known rate boundary.
+        let grace = ttl + Duration::from_secs(60);
+        let stale_until = boundary.map_or(grace, |at| at.min(grace));
+        Self {
+            owner: owner.catalog_session(),
+            fetched_at,
+            stale_until,
+            warning: None,
+            rows,
+            expires_at,
+        }
+    }
+
+    fn fresh(owner: &Credential, rows: Vec<ModelInfo>) -> Self {
+        Self::new(owner, rows, Instant::now(), None)
+    }
+
+    fn is_fresh(&self, now: Instant) -> bool {
+        now < self.expires_at
+    }
 }
 
 impl WorkBuddy {
@@ -1366,7 +1431,9 @@ impl WorkBuddy {
             http: reqwest::Client::new(),
             version: DEFAULT_VERSION.into(),
             models: Mutex::new(None),
-            membership_cache: Mutex::new(None),
+            models_refresh: Mutex::new(None),
+            updates: Default::default(),
+            membership_cache: Default::default(),
             pool_switch: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
@@ -1374,7 +1441,7 @@ impl WorkBuddy {
     #[cfg(test)]
     pub(super) fn cached_for_test(models: Vec<ModelInfo>) -> Self {
         Self {
-            models: Mutex::new(Some(models)),
+            models: Mutex::new(Some(CachedModels::fresh(&Credential::default(), models))),
             ..Self::unconfigured_for_test()
         }
     }
@@ -1459,7 +1526,9 @@ impl WorkBuddy {
                 .unwrap_or_default(),
             version,
             models: Mutex::new(None),
-            membership_cache: Mutex::new(None),
+            models_refresh: Mutex::new(None),
+            updates: Default::default(),
+            membership_cache: Default::default(),
             pool_switch: Arc::new(tokio::sync::Mutex::new(())),
         };
         if cloud_loaded {
@@ -1825,6 +1894,7 @@ impl WorkBuddy {
     pub async fn add_cloud_account(&self, login: &LoginResult) -> Result<(), WorkBuddyError> {
         let key = account_key(&login.auth);
         let _switch = self.account.write().await;
+        let mut cache = self.models.lock().await;
         let mut state = self.state.lock().await;
         let active_was_usable = state.active.auth.is_usable();
         let was_current_session = active_was_usable && account_key(&state.active.auth) == key;
@@ -1897,8 +1967,9 @@ impl WorkBuddy {
         }
         drop(state);
         if was_current_session {
-            self.models.lock().await.take();
+            cache.take();
         }
+        drop(cache);
         self.invalidate_cloud_usage(&key).await;
         Ok(())
     }
@@ -2646,7 +2717,15 @@ impl WorkBuddy {
             .filter(|c| c.generation == target.generation())
             .ok_or_else(|| WorkBuddyError::Other("账号登录已更新，请重新切换。".into()))?;
         let (verified, response) = self.probe_cloud_auth(&target.uid, &observed).await?;
-        let models = Self::read_catalog(response, verified.auth.global()).await?;
+        // The switch is an appropriate refresh point: read the incoming
+        // account's live models and rates now, not when someone next looks.
+        let snapshot = match self.read_live_models_for(&verified.auth).await {
+            Ok(live) => CachedModels::new(&verified, live.models, Instant::now(), live.next_change),
+            Err(error) => {
+                super::log::write(&format!("workbuddy switch: live catalog unavailable, using /v3/config: {error}"));
+                CachedModels::fresh(&verified, Self::read_catalog(response, verified.auth.global()).await?)
+            }
+        };
         let _switch = self.account.write().await;
         let mut cache = self.models.lock().await;
         let mut state = self.state.lock().await;
@@ -2664,7 +2743,7 @@ impl WorkBuddy {
             ));
         }
         if previous.auth.is_usable() && previous_uid == target.uid {
-            *cache = Some(models);
+            *cache = Some(snapshot);
             return Ok(());
         }
         let previous_cloud = state.cloud.clone();
@@ -2689,7 +2768,7 @@ impl WorkBuddy {
         }
         state.warning = None;
         drop(state);
-        *cache = Some(models);
+        *cache = Some(snapshot);
         Ok(())
     }
 
@@ -2937,8 +3016,9 @@ impl WorkBuddy {
         expected: Option<&Credential>,
     ) -> Result<CloudAccountsView, WorkBuddyError> {
         let uid = uid.trim();
-        let mut promoted: Option<Credential> = None;
         {
+            let mut cache = self.models.lock().await;
+            let mut promoted: Option<Credential> = None;
             let mut state = self.state.lock().await;
             if expected.is_some_and(|c| !state.same_session(uid, c)) {
                 return Err(WorkBuddyError::Other("登录状态已更新，已跳过清理。".into()));
@@ -2995,15 +3075,11 @@ impl WorkBuddy {
             state.cloud = cloud;
             if let Some(next) = &promoted {
                 state.active = next.clone();
+                cache.take();
                 if !self.path.as_os_str().is_empty() {
                     let _ = wb_session::save(&self.path, &state.active.auth, self.encrypted);
                 }
             }
-        }
-        if promoted.is_some() {
-            // The live session changed (or was cleared); cached model catalogs
-            // belong to the previous session.
-            self.models.lock().await.take();
         }
         self.invalidate_cloud_usage(uid).await;
         self.cloud_accounts().await
@@ -3130,7 +3206,8 @@ impl WorkBuddy {
         // Validate an isolated login, including an expired-access-token recovery,
         // without spending or replacing the current account's refresh token.
         let candidate = self.clone_for_validation(auth);
-        let verified = candidate.models(true).await?;
+        candidate.models(true).await?;
+        let verified_snapshot = candidate.models.lock().await.clone();
         let validated = candidate.state.lock().await.active.clone();
         if !validated.auth.is_usable() {
             return Err(WorkBuddyError::Other("登录验证未产生可用凭据。".into()));
@@ -3156,8 +3233,10 @@ impl WorkBuddy {
             return Err(WorkBuddyError::Other(error));
         }
         state.warning = None;
-        drop(state);
-        *cached_models = Some(verified);
+        *cached_models = verified_snapshot.map(|mut snapshot| {
+            snapshot.owner = state.active.catalog_session();
+            snapshot
+        });
         Ok(())
     }
 
@@ -3184,6 +3263,8 @@ impl WorkBuddy {
             CloudAccountsFile::default(),
             None,
         )));
+        let active = client.state.try_lock().unwrap().active.catalog_session();
+        client.models.get_mut().as_mut().unwrap().owner = active;
         client
     }
 
@@ -3434,7 +3515,9 @@ impl WorkBuddy {
             http: self.http.clone(),
             version: self.version.clone(),
             models: Mutex::new(None),
-            membership_cache: Mutex::new(None),
+            models_refresh: Mutex::new(None),
+            updates: Default::default(),
+            membership_cache: Default::default(),
             pool_switch: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
@@ -3639,12 +3722,9 @@ impl WorkBuddy {
     }
 
     /// `GET` twin of `post`, with the same refresh-and-retry on 401/403.
-    async fn get(&self, path: &str) -> Result<reqwest::Response, WorkBuddyError> {
+    async fn get(&self, path: &str, before: &Credential) -> Result<reqwest::Response, WorkBuddyError> {
         let _account = self.account.read().await;
-        if !self.configured().await {
-            return Err(WorkBuddyError::NotConfigured(self.auth_path()));
-        }
-        let url = format!("{}{}", self.chat_base().await, path);
+        let url = format!("{}{}", self.chat_base_for(&before.auth), path);
         let attempt = |headers: Vec<(String, String)>| {
             let mut builder = self.http.get(&url).timeout(Duration::from_secs(30));
             for (name, value) in headers {
@@ -3656,6 +3736,9 @@ impl WorkBuddy {
             .credential(None)
             .await
             .ok_or_else(|| WorkBuddyError::NotConfigured(self.auth_path()))?;
+        if credential.generation != before.generation || account_key(&credential.auth) != account_key(&before.auth) {
+            return Err(WorkBuddyError::Other("WorkBuddy 登录已更改，请刷新。".into()));
+        }
         let mut response = attempt(self.headers_for(&credential.auth))
             .await
             .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
@@ -3676,6 +3759,11 @@ impl WorkBuddy {
         response: reqwest::Response,
         global: bool,
     ) -> Result<Vec<ModelInfo>, WorkBuddyError> {
+        let payload = Self::read_catalog_payload(response).await?;
+        Self::catalog_from_payload(payload, global).await
+    }
+
+    async fn read_catalog_payload(response: reqwest::Response) -> Result<Value, WorkBuddyError> {
         let status = response.status().as_u16();
         let payload: Value = response.json().await.map_err(|_| {
             WorkBuddyError::Catalog(format!("HTTP {status}，模型目录未返回有效 JSON。"))
@@ -3685,6 +3773,13 @@ impl WorkBuddy {
                 "模型目录请求失败（HTTP {status}）。"
             )));
         }
+        Ok(payload)
+    }
+
+    async fn catalog_from_payload(
+        payload: Value,
+        global: bool,
+    ) -> Result<Vec<ModelInfo>, WorkBuddyError> {
         let product = tokio::task::spawn_blocking(move || {
             let Some(home) = std::env::var_os("USERPROFILE") else {
                 return Vec::new();
@@ -3699,31 +3794,176 @@ impl WorkBuddy {
         catalog::checked_catalog(&payload, &product, global)
     }
 
-    /// Model ids advertised by the upstream config endpoint.
+    /// Models and current multipliers from the account's live personal-model
+    /// directory. Returns the rows plus the next promotion boundary, if any.
+    async fn read_live_models(
+        &self,
+        before: &Credential,
+    ) -> Result<catalog::LiveCatalog, WorkBuddyError> {
+        let response = self.get(LIVE_MODELS_PATH, before).await?;
+        Self::live_catalog_from_response(response, before.auth.global()).await
+    }
+
+    /// Live directory read for an explicit credential (account switch), with
+    /// the same headers and host selection as the active account.
+    async fn read_live_models_for(
+        &self,
+        auth: &WorkBuddyAuth,
+    ) -> Result<catalog::LiveCatalog, WorkBuddyError> {
+        let url = format!("{}{}", self.chat_base_for(auth), LIVE_MODELS_PATH);
+        let mut request = self.http.get(&url).timeout(Duration::from_secs(30));
+        for (name, value) in self.headers_for(auth) {
+            request = request.header(name, value);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| WorkBuddyError::Transport(e.to_string()))?;
+        Self::live_catalog_from_response(response, auth.global()).await
+    }
+
+    async fn live_catalog_from_response(
+        response: reqwest::Response,
+        global: bool,
+    ) -> Result<catalog::LiveCatalog, WorkBuddyError> {
+        let status = response.status().as_u16();
+        let payload: Value = response.json().await.map_err(|_| {
+            WorkBuddyError::Catalog(format!("HTTP {status}，模型目录未返回有效 JSON。"))
+        })?;
+        if status >= 400 {
+            return Err(WorkBuddyError::Catalog(format!(
+                "模型目录请求失败（HTTP {status}）。"
+            )));
+        }
+        catalog::checked_live_catalog(&payload, chrono::Utc::now(), !global)
+    }
+
+    /// Model ids and current credit multipliers advertised by the upstream.
+    ///
+    /// Read-through cache: a fresh snapshot is served without I/O; once its
+    /// TTL (or a promotion boundary) passes the next call reloads from the
+    /// account's live directory. A failed reload keeps serving the previous
+    /// snapshot when one exists, so a transient upstream error never empties
+    /// the model list; `force` is the explicit user refresh.
     pub async fn models(&self, force: bool) -> Result<Vec<ModelInfo>, WorkBuddyError> {
-        if force {
-            *self.membership_cache.lock().await = None;
-        }
+        Ok(self.model_snapshot(force).await?.rows)
+    }
+
+    async fn model_snapshot(&self, force: bool) -> Result<CachedModels, WorkBuddyError> {
+        let started = Instant::now();
+        let session = self.catalog_session().await;
         if !force {
-            if let Some(cached) = self.models.lock().await.as_ref() {
-                return Ok(cached.clone());
+            let cache = self.models.lock().await;
+            if let Some(entry) = cache.as_ref().filter(|entry| entry.owner == session && entry.is_fresh(started)) {
+                return Ok(entry.clone());
             }
         }
-        let before = self.credential(None).await;
-        let response = self.get("/v3/config").await?;
-        let Some(responded) = self.credential(None).await else {
-            return Err(WorkBuddyError::Catalog("模型目录返回时凭据已更改。".into()));
+        let mut failed = self.models_refresh.lock().await;
+        let (before, cold) = {
+            let mut cache = self.models.lock().await;
+            if self.catalog_session().await != session {
+                return Err(WorkBuddyError::Other("WorkBuddy 账号已变更，已丢弃旧请求。".into()));
+            }
+            if cache.as_ref().is_some_and(|entry| entry.owner != session) {
+                cache.take();
+            }
+            if let Some(entry) = cache.as_ref() {
+                if entry.is_fresh(Instant::now()) && (!force || entry.fetched_at >= started) {
+                    return Ok(entry.clone());
+                }
+            }
+            let before = self.credential(None).await
+                .ok_or_else(|| WorkBuddyError::NotConfigured(self.auth_path()))?;
+            (before, cache.is_none())
         };
-        let models = Self::read_catalog(response, responded.auth.global()).await?;
+        let global = before.auth.global();
+        if let Some(error) = failed.as_ref().and_then(|f| f.shared(&session, started, force)) {
+            return Err(error);
+        }
+        let result = match self.read_live_models(&before).await {
+            Ok(live) => Ok(CachedModels::new(&before, live.models, Instant::now(), live.next_change)),
+            Err(error) if cold && matches!(error, WorkBuddyError::Catalog(_) | WorkBuddyError::Transport(_)) => {
+                super::log::write(&format!(
+                    "workbuddy live models unavailable, falling back to /v3/config: {error}"
+                ));
+                match self.get("/v3/config", &before).await {
+                    Ok(response) => Self::read_catalog(response, global).await.map(|rows| CachedModels::fresh(&before, rows)),
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        let outcome = self.finish_models_refresh(&before, result, force).await;
+        *failed = outcome.as_ref().err().map(|error| super::directory::FailedRead {
+            key: session, error: error.clone(), at: Instant::now(),
+        });
+        if let Some(feed) = self.updates.get() {
+            feed.directory_changed("workbuddy");
+        }
+        outcome
+    }
+
+    pub async fn catalog_session(&self) -> (String, u64) {
+        self.state.lock().await.active.catalog_session()
+    }
+
+    pub async fn directory(&self, force: bool) -> Result<super::directory::Directory, WorkBuddyError> {
+        let session = self.catalog_session().await;
+        let snapshot = match self.model_snapshot(force).await {
+            Ok(snapshot) => snapshot,
+            Err(error) if force && matches!(error, WorkBuddyError::Catalog(_) | WorkBuddyError::Transport(_)) => {
+                let cache = self.models.lock().await;
+                cache.as_ref().filter(|entry| entry.owner == session && entry.warning.is_some() && Instant::now() < entry.stale_until)
+                    .cloned().ok_or(error)?
+            }
+            Err(error) => return Err(error),
+        };
+        let membership = self.membership(force).await?;
+        let tiers = self.membership_tiers_from_local();
+        if session != self.catalog_session().await {
+            return Err(WorkBuddyError::Other("WorkBuddy 账号已变更，已丢弃旧目录。".into()));
+        }
+        Ok(super::directory::Directory::new(snapshot.rows, membership,
+            |m, plan| model_membership(&m.config_name, &tiers, plan), snapshot.warning))
+    }
+
+    async fn finish_models_refresh(
+        &self,
+        before: &Credential,
+        result: Result<CachedModels, WorkBuddyError>,
+        force: bool,
+    ) -> Result<CachedModels, WorkBuddyError> {
+        // Account changes also take models before state. Token rotation within
+        // this login keeps the generation, a new login or switch does not.
         let mut cache = self.models.lock().await;
-        if let Some(current) = self.credential(None).await {
-            // A refresh in the same login keeps the catalog; installing another
-            // login while the request was in flight must not repopulate its cache.
-            if before.is_none() || before.is_some_and(|old| old.generation == current.generation) {
-                *cache = Some(models.clone());
+        let state = self.state.lock().await;
+        let active = &state.active;
+        if !active.auth.is_usable() || active.generation != before.generation
+            || account_key(&active.auth) != account_key(&before.auth)
+        {
+            return Err(WorkBuddyError::Other("模型目录返回时账号已变更。".into()));
+        }
+        drop(state);
+        match result {
+            Ok(snapshot) => {
+                *cache = Some(snapshot.clone());
+                Ok(snapshot)
+            }
+            Err(error) => {
+                let Some(entry) = cache.as_mut() else { return Err(error) };
+                if !matches!(error, WorkBuddyError::Catalog(_) | WorkBuddyError::Transport(_)) {
+                    return Err(error);
+                }
+                super::log::write(&format!("workbuddy live models refresh failed: {error}"));
+                let now = Instant::now();
+                if now >= entry.stale_until {
+                    return Err(error);
+                }
+                entry.warning = Some(format!("模型目录刷新失败，暂用上次结果。{error}"));
+                entry.expires_at = (now + MODELS_RETRY).min(entry.stale_until);
+                if force { Err(error) } else { Ok(entry.clone()) }
             }
         }
-        Ok(models)
     }
 
     /// A literal chat request must not wait for a directory refresh.
@@ -3748,6 +3988,7 @@ impl WorkBuddy {
         let options = cache
             .as_deref()
             .and_then(Option::as_ref)
+            .map(|cached| &cached.rows)
             .and_then(|rows| rows.iter().find(|row| row.config_name == id))
             .and_then(|row| row.efforts.as_deref())
             .or_else(|| {
@@ -3822,22 +4063,19 @@ impl WorkBuddy {
         &self,
         force: bool,
     ) -> Result<super::gateway::MembershipInfo, WorkBuddyError> {
-        let uid = self.active_uid().await.unwrap_or_default();
-        if !force {
-            if let Some((cached_uid, info, at)) = self.membership_cache.lock().await.clone() {
-                if cached_uid == uid && at.elapsed() < std::time::Duration::from_secs(120) {
-                    return Ok(info);
-                }
+        let session = self.catalog_session().await;
+        let info = self.membership_cache.get(session.clone(), Duration::from_secs(120), force, async {
+            let payload = self.billing("/billing/meter/get-user-resource-summary").await?;
+            let data = payload.get("data")
+                .ok_or_else(|| WorkBuddyError::Other("WorkBuddy 套餐摘要没有 data。".into()))?;
+            if self.catalog_session().await != session {
+                return Err(WorkBuddyError::Other("WorkBuddy 账号已变更，丢弃套餐结果。".into()));
             }
+            membership_from_summary(data, &session.0)
+        }).await;
+        if session != self.catalog_session().await {
+            return Err(WorkBuddyError::Other("WorkBuddy 会员查询期间账号已变更。".into()));
         }
-        let payload = self
-            .billing("/billing/meter/get-user-resource-summary")
-            .await?;
-        let data = payload
-            .get("data")
-            .ok_or_else(|| WorkBuddyError::Other("WorkBuddy 套餐摘要没有 data。".into()))?;
-        let info = membership_from_summary(data, &uid)?;
-        *self.membership_cache.lock().await = Some((uid, info.clone(), std::time::Instant::now()));
         Ok(info)
     }
 
@@ -4025,7 +4263,6 @@ pub fn chat_body(model: &str, messages: Vec<Value>, mut extra: Map<String, Value
 
 #[cfg(test)]
 mod tests {
-    use super::catalog::AGENT_MODEL_SEED;
     use super::*;
     use serde_json::json;
 
@@ -4825,19 +5062,17 @@ mod tests {
             let row = rows.iter().find(|r| r.config_name == name).unwrap();
             (row.context, row.max_output)
         };
+        // Seed rows fill limits only for IDs the catalog actually returned.
         assert_eq!(
             caps("deepseek-v4.1-flash"),
             (Some(1_000_000), Some(128_000))
         );
-        assert_eq!(caps("hy4std"), (Some(960_000), Some(64_000)));
-        assert_eq!(caps("balanced-model"), (Some(300_000), Some(48_000)));
+        assert_eq!(caps("new-unknown"), (None, None));
         assert_eq!(caps("glm-5.4"), (Some(200_000), Some(32_768)));
         assert_eq!(caps("kimi-k2-instruct-taiji"), (Some(31_000), Some(8_192)));
-        assert_eq!(caps("new-unknown"), (None, None));
-        for &(id, _, _, _) in AGENT_MODEL_SEED {
-            let (input, output) = caps(id);
-            assert!(input.unwrap() > 0 && output.unwrap() > 0);
-        }
+        // No seed-only IDs are fabricated when upstream did not list them.
+        assert!(!rows.iter().any(|r| r.config_name == "hy4std"));
+        assert!(!rows.iter().any(|r| r.config_name == "balanced-model"));
     }
 
     #[test]
@@ -4889,11 +5124,10 @@ mod tests {
         assert_eq!(ids.iter().filter(|id| **id == "fast-model").count(), 1);
     }
 
-    /// The catalog is not the whole story: `/v3/config` omits ids that the chat
-    /// endpoint happily serves. If the list only reflects the catalog, those
-    /// models disappear from every client.
+    /// A partial catalog must not be padded with local seed IDs: the list a
+    /// client sees is exactly what upstream returned for this account.
     #[test]
-    fn seed_ids_survive_an_incomplete_catalog() {
+    fn incomplete_catalog_is_not_padded_with_seed_ids() {
         let payload = json!({
             "data": {
                 "models": [
@@ -4907,11 +5141,7 @@ mod tests {
         let models = checked_catalog(&payload).unwrap();
         let ids: Vec<&str> = models.iter().map(|m| m.config_name.as_str()).collect();
 
-        assert!(
-            ids.contains(&"deepseek-v4.1-flash"),
-            "seed id must be offered"
-        );
-        assert!(ids.contains(&"glm-5.3-flash"), "seed id must be offered");
+        assert_eq!(ids, vec!["glm-5.4"]);
 
         // The catalog entry for glm-5.4 wins on metadata and is not duplicated.
         let glm = models.iter().find(|m| m.config_name == "glm-5.4").unwrap();
@@ -4919,7 +5149,6 @@ mod tests {
         assert_eq!(glm.context, Some(200000));
         assert_eq!(ids.iter().filter(|id| **id == "glm-5.4").count(), 1);
 
-        assert_eq!(ids.len(), 1 + AGENT_MODEL_SEED.len() - 1);
     }
 
     #[test]
@@ -5906,4 +6135,253 @@ fn workbuddy_membership_uses_paid_flag_and_only_paywall_is_locked() {
         membership_from_summary(&json!({"IsPaidUser": false, "uid": "different"}), "uid-1")
             .is_err()
     );
+}
+
+/// Serves the live personal directory from a switchable handler and counts
+/// each request, so cache behaviour can be observed without the network.
+#[cfg(test)]
+async fn spawn_live_models_upstream(
+    live: impl Fn() -> (u16, Value) + Send + Sync + 'static,
+) -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    use axum::{http::StatusCode, response::IntoResponse, routing::get, Json, Router};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fail_live = Arc::new(AtomicBool::new(false));
+    let counter = calls.clone();
+    let failing = fail_live.clone();
+    let live = Arc::new(live);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route(
+            LIVE_MODELS_PATH,
+            get(move || {
+                let counter = counter.clone();
+                let failing = failing.clone();
+                let live = live.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    if failing.load(Ordering::SeqCst) {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, "unavailable").into_response();
+                    }
+                    let (status, body) = live();
+                    (
+                        StatusCode::from_u16(status).unwrap(),
+                        Json(body),
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/v3/config",
+            get(|| async {
+                Json(json!({"data":{"agents":[{"models":["legacy-model"]}]}}))
+            }),
+        );
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let _ = task;
+    (base, calls, fail_live)
+}
+
+#[cfg(test)]
+fn live_models_payload(credits: &str, next_credits: &str) -> Value {
+    json!({"code":0,"msg":"ok","data":{
+        "models":[
+            {"id":"freebie","name":"Freebie","supportsToolCall":true,"credits":credits,
+             "reasoning":{"canDisableThinking":true,"supportedEfforts":["low","high","max"]},
+             "maxInputTokens":1000000,"maxOutputTokens":128000},
+            {"id":"steady","name":"Steady","supportsToolCall":true,"credits":next_credits}
+        ]
+    }})
+}
+
+#[cfg(test)]
+async fn live_models_client(base: &str) -> (WorkBuddy, tempfile::TempDir) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("test-app");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(AUTH_FILE_NAME);
+    let auth = fake_auth(base, "acct-live", "live");
+    wb_session::save(&path, &auth, false).unwrap();
+    (WorkBuddy::from_path(&dir, path), root)
+}
+
+#[tokio::test]
+async fn live_models_cache_serves_ttl_expires_refreshes_and_keeps_last_snapshot_on_failure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let step = Arc::new(AtomicUsize::new(0));
+    let tick = step.clone();
+    let (base, calls, fail_live) = spawn_live_models_upstream(move || {
+        match tick.load(Ordering::SeqCst) {
+            0 => (200, live_models_payload("x0.11", "x0.29")),
+            _ => (200, live_models_payload("x0.11", "x0.55")),
+        }
+    })
+    .await;
+    let (client, _root) = live_models_client(&base).await;
+
+    let read = |rows: &[ModelInfo], id: &str| {
+        rows.iter().find(|row| row.config_name == id).unwrap().credit_multiplier
+    };
+    // Temporal promotion rules are tested with a fixed clock in catalog.rs.
+    let first = client.models(false).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(read(&first, "freebie"), Some(0.11));
+    assert_eq!(read(&first, "steady"), Some(0.29));
+
+    // Fresh cache: no upstream call, upstream changes are not visible yet.
+    step.store(1, Ordering::SeqCst);
+    let cached = client.models(false).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(read(&cached, "steady"), Some(0.29));
+
+    // Explicit refresh bypasses TTL and sees the new multiplier.
+    let forced = client.models(true).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(read(&forced, "steady"), Some(0.55));
+
+    // Expiry (TTL or promotion boundary) makes the next read reload.
+    {
+        let mut cache = client.models.lock().await;
+        cache.as_mut().unwrap().expires_at = Instant::now() - Duration::from_secs(1);
+    }
+    let renewed = client.models(false).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(read(&renewed, "steady"), Some(0.55));
+
+    // A failed background refresh serves the previous snapshot and retries
+    // only after the short backoff; an explicit refresh reports the error.
+    fail_live.store(true, Ordering::SeqCst);
+    {
+        let mut cache = client.models.lock().await;
+        cache.as_mut().unwrap().expires_at = Instant::now() - Duration::from_secs(1);
+    }
+    let stale_ok = client.models(false).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(read(&stale_ok, "steady"), Some(0.55));
+    let backoff = client.models(false).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 4, "backoff suppresses immediate retries");
+    assert_eq!(read(&backoff, "steady"), Some(0.55));
+    assert!(client.models(true).await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    let directory = client.directory(true).await.unwrap();
+    assert_eq!(directory.models.len(), 2);
+    assert!(directory.warning.is_some());
+    let before = client.credential(None).await.unwrap();
+    assert!(!WorkBuddyError::Catalog("HTTP 403".into()).is_terminal_refresh());
+    assert!(WorkBuddyError::RenewalRevoked.is_terminal_refresh());
+    assert!(matches!(
+        client.finish_models_refresh(&before, Err(WorkBuddyError::RenewalRevoked), false).await,
+        Err(WorkBuddyError::RenewalRevoked)
+    ));
+    // The explicit failure still left the snapshot in place for readers.
+    let still_there = client.models(false).await.unwrap();
+    assert_eq!(read(&still_there, "steady"), Some(0.55));
+    assert!(!still_there.iter().any(|row| row.config_name == "legacy-model"));
+    {
+        let mut cache = client.models.lock().await;
+        let entry = cache.as_mut().unwrap();
+        entry.stale_until = Instant::now();
+        entry.expires_at = entry.stale_until;
+    }
+    assert!(client.directory(false).await.is_err());
+    assert!(client.directory(true).await.is_err());
+}
+
+#[tokio::test]
+async fn live_models_cold_failure_falls_back_to_config_catalog() {
+    let (base, calls, fail_live) =
+        spawn_live_models_upstream(|| (200, live_models_payload("x0.11", "x0.29"))).await;
+    fail_live.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (client, _root) = live_models_client(&base).await;
+    let rows = client.models(false).await.unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(rows.iter().any(|m| m.config_name == "legacy-model"));
+    // The legacy fallback is cached too, so the next read does not hammer the
+    // failing directory; it expires on the normal TTL (no promotion metadata).
+    assert!(client.models.lock().await.is_some());
+    let _ = client.models(false).await.unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn cached_models_expire_at_ttl_or_promotion_boundary() {
+    let rows = Vec::new();
+    let base = Instant::now();
+    let plain = CachedModels::new(&Credential::default(), rows.clone(), base, None);
+    assert!(plain.is_fresh(base + Duration::from_secs(299)));
+    assert!(!plain.is_fresh(base + MODELS_TTL));
+    let soon = chrono::Utc::now() + chrono::Duration::seconds(1);
+    let boundary = CachedModels::new(&Credential::default(), rows, base, Some(soon));
+    assert!(!boundary.is_fresh(base + Duration::from_secs(3)));
+}
+
+#[tokio::test]
+async fn late_model_refresh_cannot_replace_another_login() {
+    let (client, _root) = live_models_client("http://127.0.0.1:1").await;
+    let before = client.credential(None).await.unwrap();
+    let rows = catalog::models_from_config(&json!({"data":{"agents":[{"models":["new-model"]}]}}));
+    assert_eq!(rows.len(), 1);
+    for same_uid in [false, true] {
+        let mut next = before.clone();
+        if same_uid {
+            next.generation += 1;
+        } else {
+            next.auth.uid = "another".into();
+        }
+        let snapshot = CachedModels::fresh(&next, rows.clone());
+        client.state.lock().await.active = next;
+        let expiry = snapshot.expires_at;
+        *client.models.lock().await = Some(snapshot);
+        for result in [Ok(CachedModels::fresh(&before, Vec::new())), Err(WorkBuddyError::Catalog("late".into()))] {
+            assert!(client.finish_models_refresh(&before, result, false).await.is_err());
+            let cache = client.models.lock().await;
+            let current = cache.as_ref().unwrap();
+            assert_eq!(current.rows[0].config_name, "new-model");
+            assert_eq!(current.expires_at, expiry);
+        }
+    }
+}
+
+#[tokio::test]
+async fn concurrent_forced_directories_share_success_and_failure() {
+    use std::sync::atomic::Ordering;
+    let (base, calls, fail) =
+        spawn_live_models_upstream(|| (200, live_models_payload("x0.11", "x0.29"))).await;
+    let (client, _root) = live_models_client(&base).await;
+    let (one, two) = tokio::join!(client.models(true), client.models(true));
+    assert_eq!(one.unwrap().len(), 2);
+    assert_eq!(two.unwrap().len(), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    fail.store(true, Ordering::SeqCst);
+    let (one, two) = tokio::join!(client.models(true), client.models(true));
+    assert!(one.is_err() && two.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn promotion_boundary_forbids_stale_rate_grace() {
+    let now = Instant::now();
+    let boundary = chrono::Utc::now() + chrono::Duration::seconds(10);
+    let entry = CachedModels::new(&Credential::default(), vec![], now, Some(boundary));
+    assert_eq!(entry.stale_until, entry.expires_at);
+}
+
+#[tokio::test]
+async fn fresh_directory_cache_is_scoped_to_login() {
+    use std::sync::atomic::Ordering;
+    let (base, calls, _) =
+        spawn_live_models_upstream(|| (200, live_models_payload("x0.11", "x0.29"))).await;
+    let (client, _root) = live_models_client(&base).await;
+    client.models(false).await.unwrap();
+    client.state.lock().await.active.generation += 1;
+    client.models(false).await.unwrap();
+    client.state.lock().await.active.auth.uid = "different".into();
+    client.models(false).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
 }

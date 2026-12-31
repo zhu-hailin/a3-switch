@@ -44,7 +44,7 @@ pub(super) fn trae_http_denial(status: u16, body: &str) -> Option<ApiError> {
     trae_denial(&serde_json::from_str(body).ok()?)
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ApiError {
     pub status: StatusCode,
     pub message: String,
